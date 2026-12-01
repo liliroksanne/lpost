@@ -1,0 +1,602 @@
+<!--
+  Main Desktop Workspace View: slim titlebar, Project Tabs (with pinned Settings/License tab & compact expandable menu), and bold left-aligned project section tabs.
+  Owner: Liliana Roksanne Diaz Maldonado
+  Modified: 2026-12-01
+-->
+<script setup lang="ts">
+import { computed, onBeforeUnmount, onMounted, ref } from 'vue';
+import { useWorkspaceStore } from '@/controllers/workspaceStore';
+import { useI18n } from '@/services/i18nService';
+import { wailsBridge } from '@/services/wailsBridge';
+import LPostLogo from '@/components/LPostLogo.vue';
+import ProjectTabBar from '@/components/ProjectTabBar.vue';
+import BaseUrlCombobox from '@/components/BaseUrlCombobox.vue';
+import ApiSidebar from '@/components/ApiSidebar.vue';
+import RequestEditor from '@/components/RequestEditor.vue';
+import ResponseViewer from '@/components/ResponseViewer.vue';
+import FlowBuilderView from '@/views/FlowBuilderView.vue';
+import StressTestView from '@/views/StressTestView.vue';
+import DbPromptView from '@/views/DbPromptView.vue';
+import DashboardView from '@/views/DashboardView.vue';
+import SettingsHubView from '@/views/SettingsHubView.vue';
+import ImportExportModal from '@/components/ImportExportModal.vue';
+import DriveBackupModal from '@/components/DriveBackupModal.vue';
+import SyncConflictModal from '@/components/SyncConflictModal.vue';
+import AboutCreditsModal from '@/components/AboutCreditsModal.vue';
+import AlertConfirmModal from '@/components/AlertConfirmModal.vue';
+import BootSplashOverlay from '@/components/BootSplashOverlay.vue';
+import HttpLogDock from '@/components/HttpLogDock.vue';
+
+const store = useWorkspaceStore();
+const { t } = useI18n();
+const isMaximized = ref(false);
+const booting = ref(true);
+const bootStep = ref(1);
+
+// Interactive draggable panel splitter state (Sidebar <-> RequestEditor <-> ResponseViewer).
+const workbenchRef = ref<HTMLElement | null>(null);
+const resizingHandle = ref<'left' | 'right' | null>(null);
+let dragStartX = 0;
+let dragStartWidth = 0;
+
+const sidebarWidth = computed(() => store.uiState.sidebarWidthPx || 250);
+const responseWidth = computed(() => store.uiState.responseWidthPx || 360);
+
+const workbenchGridStyle = computed(() => {
+  const s = `${sidebarWidth.value}px`;
+  const r = `${responseWidth.value}px`;
+  if (store.sidebarCollapsed && store.editorExpanded) {
+    return { gridTemplateColumns: '1fr' };
+  }
+  if (store.sidebarCollapsed) {
+    return { gridTemplateColumns: `minmax(280px, 1fr) 8px ${r}` };
+  }
+  if (store.editorExpanded) {
+    return { gridTemplateColumns: `${s} 8px minmax(280px, 1fr)` };
+  }
+  return { gridTemplateColumns: `${s} 8px minmax(280px, 1fr) 8px ${r}` };
+});
+
+// startResize initiates live horizontal pointer resizing for the left or right workbench divider.
+// Owner: Liliana Roksanne Diaz Maldonado
+// Modified: 2026-12-01
+function startResize(side: 'left' | 'right', event: MouseEvent): void {
+  event.preventDefault();
+  resizingHandle.value = side;
+  dragStartX = event.clientX;
+  dragStartWidth = side === 'left' ? sidebarWidth.value : responseWidth.value;
+  window.addEventListener('mousemove', onResizeMove);
+  window.addEventListener('mouseup', stopResize);
+  document.body.style.cursor = 'col-resize';
+  document.body.style.userSelect = 'none';
+}
+
+// onResizeMove clamps panel widths cleanly so the center editor always stays spacious.
+// Owner: Liliana Roksanne Diaz Maldonado
+// Modified: 2026-12-01
+function onResizeMove(event: MouseEvent): void {
+  if (!resizingHandle.value) return;
+  const delta = event.clientX - dragStartX;
+  const containerW = workbenchRef.value?.clientWidth || 1100;
+  if (resizingHandle.value === 'left') {
+    const maxW = Math.max(240, Math.min(480, containerW - 420));
+    store.uiState.sidebarWidthPx = Math.round(Math.min(maxW, Math.max(170, dragStartWidth + delta)));
+  } else {
+    const maxW = Math.max(260, Math.min(680, containerW - 420));
+    store.uiState.responseWidthPx = Math.round(Math.min(maxW, Math.max(220, dragStartWidth - delta)));
+  }
+}
+
+// stopResize completes drag resizing and persists chosen widths to SQLite app_settings.
+// Owner: Liliana Roksanne Diaz Maldonado
+// Modified: 2026-12-01
+function stopResize(): void {
+  if (!resizingHandle.value) return;
+  resizingHandle.value = null;
+  window.removeEventListener('mousemove', onResizeMove);
+  window.removeEventListener('mouseup', stopResize);
+  document.body.style.cursor = '';
+  document.body.style.userSelect = '';
+  void store.persistUIState();
+}
+
+// resetPanelWidth restores the default column width on double-click of a splitter.
+// Owner: Liliana Roksanne Diaz Maldonado
+// Modified: 2026-12-01
+function resetPanelWidth(side: 'left' | 'right'): void {
+  if (side === 'left') {
+    store.uiState.sidebarWidthPx = 250;
+  } else {
+    store.uiState.responseWidthPx = 360;
+  }
+  void store.persistUIState();
+}
+
+// handleMinimize triggers native OS window minimize via Wails runtime.
+// Owner: Liliana Roksanne Diaz Maldonado
+// Modified: 2026-12-01
+async function handleMinimize(): Promise<void> {
+  await wailsBridge.windowMinimize();
+}
+
+// handleToggleMaximize switches between maximized and restored desktop window states.
+// Owner: Liliana Roksanne Diaz Maldonado
+// Modified: 2026-12-01
+async function handleToggleMaximize(): Promise<void> {
+  isMaximized.value = await wailsBridge.windowToggleMaximize();
+}
+
+// handleClose flushes all pending UI selections and drafts to SQLite before terminating the app.
+// Owner: Liliana Roksanne Diaz Maldonado
+// Modified: 2026-12-01
+async function handleClose(): Promise<void> {
+  await store.flushStateBeforeClose();
+  await wailsBridge.windowClose();
+}
+
+// onBeforeUnload ensures state is flushed if closed via OS shortcut (Alt+F4 / taskbar close).
+// Owner: Liliana Roksanne Diaz Maldonado
+// Modified: 2026-12-01
+function onBeforeUnload(): void {
+  void store.flushStateBeforeClose();
+}
+
+onMounted(async () => {
+  window.addEventListener('beforeunload', onBeforeUnload);
+  bootStep.value = 1;
+  const step2Timer = setTimeout(() => {
+    bootStep.value = Math.max(bootStep.value, 2);
+  }, 180);
+  const step3Timer = setTimeout(() => {
+    bootStep.value = Math.max(bootStep.value, 3);
+  }, 420);
+
+  try {
+    isMaximized.value = await wailsBridge.windowIsMaximized();
+  } catch {
+    isMaximized.value = false;
+  }
+
+  const startMs = Date.now();
+  await store.initialize();
+  clearTimeout(step2Timer);
+  clearTimeout(step3Timer);
+  bootStep.value = 4;
+
+  const remaining = Math.max(0, 820 - (Date.now() - startMs));
+  setTimeout(async () => {
+    booting.value = false;
+    // Recommend Cloud Backup exactly once on first launch when not yet configured.
+    if (!store.cloudDriveStatus.connected && !store.uiState.cloudBackupPromptShown) {
+      store.uiState.cloudBackupPromptShown = true;
+      await store.persistUIState();
+      const openNow = await store.askConfirm(
+        t('boot.cloudRecommendTitle'),
+        t('boot.cloudRecommendBody'),
+        t('boot.cloudRecommendBtn'),
+      );
+      if (openNow) {
+        store.showDriveBackupModal = true;
+      }
+    }
+  }, remaining);
+});
+
+onBeforeUnmount(() => {
+  window.removeEventListener('beforeunload', onBeforeUnload);
+  window.removeEventListener('mousemove', onResizeMove);
+  window.removeEventListener('mouseup', stopResize);
+});
+</script>
+
+<template>
+  <div class="shell">
+    <!-- Custom frameless Windows titlebar with pink Linux-console L logo and native-style controls -->
+    <div class="win-titlebar" @dblclick="handleToggleMaximize">
+      <div class="win-titlebar-left">
+        <LPostLogo :size="24" />
+        <span class="lp-section-header brand-title">{{ t('app.header') }}</span>
+        <span class="lp-badge">{{ t('app.phaseBadge') }}</span>
+      </div>
+
+      <div class="win-controls" @dblclick.stop>
+        <button
+          type="button"
+          class="win-ctrl-btn"
+          :title="t('window.minimize')"
+          :aria-label="t('window.minimize')"
+          @click="handleMinimize"
+        >
+          <svg width="12" height="12" viewBox="0 0 12 12" fill="none">
+            <path d="M1.5 6H10.5" stroke="currentColor" stroke-width="1.6" stroke-linecap="round" />
+          </svg>
+        </button>
+
+        <button
+          type="button"
+          class="win-ctrl-btn"
+          :title="isMaximized ? t('window.restore') : t('window.maximize')"
+          :aria-label="isMaximized ? t('window.restore') : t('window.maximize')"
+          @click="handleToggleMaximize"
+        >
+          <svg v-if="!isMaximized" width="12" height="12" viewBox="0 0 12 12" fill="none">
+            <rect x="1.5" y="1.5" width="9" height="9" stroke="currentColor" stroke-width="1.5" />
+          </svg>
+          <svg v-else width="12" height="12" viewBox="0 0 12 12" fill="none">
+            <path d="M3.5 3.5V1.5H10.5V8.5H8.5" stroke="currentColor" stroke-width="1.4" />
+            <rect x="1.5" y="3.5" width="7" height="7" stroke="currentColor" stroke-width="1.4" />
+          </svg>
+        </button>
+
+        <button
+          type="button"
+          class="win-ctrl-btn win-ctrl-close"
+          :title="t('window.close')"
+          :aria-label="t('window.close')"
+          @click="handleClose"
+        >
+          <svg width="12" height="12" viewBox="0 0 12 12" fill="none">
+            <path d="M2 2L10 10M10 2L2 10" stroke="currentColor" stroke-width="1.6" stroke-linecap="round" />
+          </svg>
+        </button>
+      </div>
+    </div>
+
+    <!-- Single Unified Project Bar (includes pinned ⚙ Settings/License tab + compact ☰ expandable menu) -->
+    <ProjectTabBar />
+
+    <main class="workspace-main">
+      <SettingsHubView v-if="store.showSettingsTab" />
+
+      <template v-else-if="store.activeProject">
+        <!-- Prominent, left-aligned, vertically centered Project Section Tabs -->
+        <nav class="project-tabs-strip" aria-label="Project Sections">
+          <button
+            type="button"
+            class="section-tab lp-mono"
+            :class="store.uiState.activeSection === 'apis' ? 'tab-selected' : 'tab-pink'"
+            @click="store.setActiveSection('apis')"
+          >
+            <span class="tab-ico">⚡</span>
+            <span>{{ t('app.navApis') }}</span>
+          </button>
+          <button
+            type="button"
+            class="section-tab lp-mono"
+            :class="store.uiState.activeSection === 'dashboard' ? 'tab-selected' : 'tab-pink'"
+            @click="store.setActiveSection('dashboard')"
+          >
+            <span class="tab-ico">📊</span>
+            <span>{{ t('app.navDashboard') }}</span>
+          </button>
+          <button
+            type="button"
+            class="section-tab lp-mono"
+            :class="store.uiState.activeSection === 'flows' ? 'tab-selected' : 'tab-pink'"
+            @click="store.setActiveSection('flows')"
+          >
+            <span class="tab-ico">🔀</span>
+            <span>{{ t('app.navFlows') }}</span>
+          </button>
+          <button
+            type="button"
+            class="section-tab lp-mono"
+            :class="store.uiState.activeSection === 'stress' ? 'tab-selected' : 'tab-pink'"
+            @click="store.setActiveSection('stress')"
+          >
+            <span class="tab-ico">🔥</span>
+            <span>{{ t('app.navStress') }}</span>
+          </button>
+          <button
+            type="button"
+            class="section-tab lp-mono"
+            :class="store.uiState.activeSection === 'db-prompt' ? 'tab-selected' : 'tab-pink'"
+            @click="store.setActiveSection('db-prompt')"
+          >
+            <span class="tab-ico">🗄️</span>
+            <span>{{ t('app.navDbPrompt') }}</span>
+          </button>
+        </nav>
+
+        <BaseUrlCombobox />
+
+        <div
+          v-if="store.uiState.activeSection === 'apis'"
+          ref="workbenchRef"
+          class="workbench-grid"
+          :class="{
+            'sidebar-collapsed': store.sidebarCollapsed,
+            'editor-expanded': store.editorExpanded,
+          }"
+          :style="workbenchGridStyle"
+        >
+          <ApiSidebar v-if="!store.sidebarCollapsed" />
+          <div
+            v-if="!store.sidebarCollapsed"
+            class="panel-resizer"
+            :class="{ active: resizingHandle === 'left' }"
+            :title="t('workspace.resizeHint')"
+            @mousedown="startResize('left', $event)"
+            @dblclick="resetPanelWidth('left')"
+          />
+          <RequestEditor />
+          <div
+            v-if="!store.editorExpanded"
+            class="panel-resizer"
+            :class="{ active: resizingHandle === 'right' }"
+            :title="t('workspace.resizeHint')"
+            @mousedown="startResize('right', $event)"
+            @dblclick="resetPanelWidth('right')"
+          />
+          <ResponseViewer v-if="!store.editorExpanded" />
+        </div>
+
+        <DashboardView v-else-if="store.uiState.activeSection === 'dashboard'" />
+
+        <FlowBuilderView v-else-if="store.uiState.activeSection === 'flows'" />
+
+        <StressTestView v-else-if="store.uiState.activeSection === 'stress'" />
+
+        <DbPromptView v-else />
+      </template>
+
+      <section v-else class="lp-card empty-state">
+        <span class="lp-section-header">{{ t('workspace.emptyTitle') }}</span>
+        <p>{{ t('workspace.emptyHint') }}</p>
+      </section>
+    </main>
+
+    <!-- Collapsible Bottom HTTP Wire & Error Log Console -->
+    <HttpLogDock />
+
+    <footer class="footer lp-mono">
+      <div class="footer-brand">
+        <LPostLogo :size="18" />
+        <span>{{ t('app.ownerCredit', { owner: store.appInfo.owner }) }}</span>
+      </div>
+      <span>{{ store.appInfo.name }} {{ store.appInfo.version }}</span>
+    </footer>
+
+    <ImportExportModal v-if="store.showImportExportModal" />
+    <DriveBackupModal v-if="store.showDriveBackupModal" />
+    <SyncConflictModal />
+    <AboutCreditsModal v-if="store.showAboutModal" />
+    <AlertConfirmModal />
+    <BootSplashOverlay
+      :visible="booting"
+      :step="bootStep"
+      :version="store.appInfo.version"
+      :owner="store.appInfo.owner"
+    />
+  </div>
+</template>
+
+<style scoped>
+.shell {
+  width: 100%;
+  height: 100%;
+  display: flex;
+  flex-direction: column;
+  background: var(--lp-canvas);
+  border: 1px solid var(--lp-border);
+  overflow: hidden;
+}
+
+.win-titlebar {
+  position: relative;
+  z-index: 90;
+  width: 100%;
+  display: flex;
+  align-items: center;
+  justify-content: space-between;
+  gap: 8px;
+  height: 38px;
+  min-height: 38px;
+  padding-left: 12px;
+  background: var(--lp-surface-elevated);
+  border-bottom: 1px solid var(--lp-border);
+  user-select: none;
+  flex-shrink: 0;
+  --wails-draggable: drag;
+}
+
+.win-titlebar-left {
+  display: flex;
+  align-items: center;
+  gap: 10px;
+  min-width: 0;
+  overflow: hidden;
+  white-space: nowrap;
+}
+
+.win-controls {
+  display: flex;
+  align-items: stretch;
+  height: 100%;
+  flex-shrink: 0;
+  --wails-draggable: no-drag;
+}
+
+.win-ctrl-btn {
+  width: 46px;
+  min-width: 46px;
+  height: 100%;
+  flex-shrink: 0;
+  border: none;
+  border-left: 1px solid var(--lp-border);
+  background: var(--lp-surface);
+  color: var(--lp-text);
+  display: inline-flex;
+  align-items: center;
+  justify-content: center;
+  cursor: pointer;
+  transition: background-color 0.12s ease, color 0.12s ease;
+}
+
+.win-ctrl-btn:hover {
+  background: var(--lp-accent-soft);
+  color: var(--lp-accent-hover);
+}
+
+.win-ctrl-close:hover {
+  background: var(--lp-error);
+  color: var(--lp-surface-elevated);
+}
+
+.brand-title {
+  font-size: 13px;
+}
+
+.workspace-main {
+  flex: 1;
+  min-height: 0;
+  padding: 8px 12px 10px 12px;
+  display: flex;
+  flex-direction: column;
+  gap: 8px;
+  overflow: hidden;
+}
+
+/* Bold, crisp, left-aligned section tabs clearly scoped to the active project */
+.project-tabs-strip {
+  display: flex;
+  align-items: center;
+  justify-content: flex-start;
+  gap: 6px;
+  padding: 0 2px;
+  border-bottom: 2px solid var(--lp-border);
+  flex-shrink: 0;
+  flex-wrap: wrap;
+}
+
+.section-tab {
+  display: inline-flex;
+  align-items: center;
+  justify-content: center;
+  gap: 7px;
+  min-height: 36px;
+  padding: 8px 16px;
+  margin-bottom: -2px;
+  border: 1px solid transparent;
+  border-bottom: 2px solid transparent;
+  border-radius: 6px 6px 0 0;
+  font-size: 12px;
+  font-weight: 800;
+  letter-spacing: 0.05em;
+  cursor: pointer;
+  transition: background-color 0.15s ease, color 0.15s ease, border-color 0.15s ease;
+}
+
+.tab-ico {
+  font-size: 13px;
+  line-height: 1;
+}
+
+.section-tab.tab-pink {
+  background: var(--lp-accent);
+  border-color: var(--lp-accent);
+  border-bottom-color: var(--lp-accent-hover);
+  color: #FFFFFF;
+}
+
+.section-tab.tab-pink:hover {
+  background: var(--lp-accent-hover);
+  border-color: var(--lp-accent-hover);
+  color: #FFFFFF;
+}
+
+.section-tab.tab-selected {
+  background: var(--lp-selected-bg);
+  border-color: var(--lp-selected-border);
+  border-bottom-color: var(--lp-selected-bg);
+  color: var(--lp-selected-text);
+  box-shadow: inset 0 3px 0 var(--lp-accent);
+}
+
+.workbench-grid {
+  flex: 1;
+  min-height: 0;
+  display: grid;
+  gap: 0;
+  overflow: hidden;
+}
+
+.panel-resizer {
+  width: 8px;
+  cursor: col-resize;
+  position: relative;
+  display: flex;
+  align-items: center;
+  justify-content: center;
+  user-select: none;
+}
+
+.panel-resizer::after {
+  content: '';
+  width: 2px;
+  height: 44px;
+  border-radius: 2px;
+  background: var(--lp-border);
+  transition: background-color 0.12s ease, height 0.12s ease, width 0.12s ease;
+}
+
+.panel-resizer:hover::after,
+.panel-resizer.active::after {
+  width: 3px;
+  height: 76px;
+  background: var(--lp-accent);
+}
+
+@media (max-width: 860px) {
+  .workspace-main {
+    overflow-y: auto;
+  }
+  .workbench-grid,
+  .workbench-grid.sidebar-collapsed,
+  .workbench-grid.editor-expanded {
+    grid-template-columns: 1fr !important;
+    gap: 8px;
+    overflow: visible;
+    flex: none;
+  }
+  .panel-resizer {
+    display: none;
+  }
+  .project-tabs-strip {
+    gap: 4px;
+  }
+  .section-tab {
+    padding: 6px 10px;
+    font-size: 11px;
+    min-height: 32px;
+  }
+  .footer {
+    flex-direction: column;
+    align-items: flex-start;
+    gap: 4px;
+  }
+}
+
+.empty-state {
+  text-align: center;
+  padding: 40px 20px;
+}
+
+.footer {
+  display: flex;
+  align-items: center;
+  justify-content: space-between;
+  padding: 6px 14px;
+  background: var(--lp-surface);
+  border-top: 1px solid var(--lp-border);
+  color: var(--lp-text-muted);
+  font-size: 11px;
+  flex-shrink: 0;
+}
+
+.footer-brand {
+  display: inline-flex;
+  align-items: center;
+  gap: 8px;
+}
+</style>

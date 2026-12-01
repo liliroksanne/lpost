@@ -1,0 +1,37 @@
+<?xml version="1.0" encoding="utf-8"?>
+<resources>
+    <string name="app_name">LPost</string>
+    <string name="boot_line_1">Iniciando núcleo móvil LPost — Liliana Roksanne Diaz Maldonado</string>
+    <string name="boot_line_2">Restaurando proyectos locales, ambientes y Auth Global...</string>
+    <string name="boot_line_3">Preparando motor HTTP, Flujos QA y Respaldo en la Nube...</string>
+    <string name="boot_loading">Cargando LPost...</string>
+    <string name="boot_title">LPOST // BOOT MÓVIL</string>
+    <string name="cloud_import_json">IMPORTAR lpost.project JSON</string>
+    <string name="cloud_pick_folder">ELEGIR CARPETA NUBE (DRIVE / ONEDRIVE / LOCAL)</string>
+    <string name="cloud_sync_now">SINCRONIZAR Y RESPALDAR AHORA</string>
+    <string name="dash_empty">Aún no hay ejecuciones registradas. Envía una API para ver tiempos, éxitos y errores.</string>
+    <string name="dash_title">LPOST // DASHBOARD DE APIS</string>
+    <string name="env_label">AMBIENTE Y URL BASE</string>
+    <string name="flow_empty">Sin flujos QA en este proyecto todavía. Sincroniza tu carpeta de Drive/OneDrive desde escritorio.</string>
+    <string name="flow_run">EJECUTAR FLUJO QA</string>
+    <string name="flow_title">LPOST // FLUJO AUTOMATIZADO QA</string>
+    <string name="global_auth_btn">AUTH GLOBAL APIS</string>
+    <string name="license_title">ACERCA Y LICENCIA OBLIGATORIA</string>
+    <string name="midi_sounds">Sonidos MIDI de Interfaz</string>
+    <string name="nav_apis">APIs</string>
+    <string name="nav_dashboard">Stats</string>
+    <string name="nav_flows">Flujo QA</string>
+    <string name="nav_settings">Config</string>
+    <string name="new_api_btn">+ API</string>
+    <string name="new_project_btn">+ PROYECTO</string>
+    <string name="owner_credit">Autora y Propietaria Única: Liliana Roksanne Diaz Maldonado</string>
+    <string name="project_label">PROYECTO ACTIVO</string>
+    <string name="save_btn">GUARDAR</string>
+    <string name="send_btn">ENVIAR</string>
+    <string name="sending_wait">Enviando petición... espere</string>
+    <string name="settings_title">LPOST // RESPALDO EN LA NUBE Y CONFIG</string>
+    <string name="tab_auth">AUTH</string>
+    <string name="tab_form">FORMULARIO</string>
+    <string name="tab_raw">JSON CRUDO</string>
+    <string name="tab_response">RESPUESTA</string>
+</resources>

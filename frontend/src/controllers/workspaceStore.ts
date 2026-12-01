@@ -1,0 +1,1767 @@
+// Pinia workspace controller coordinating strict lazy project loading, SQLite UI state persistence, pop-up dialogs, Phase 2 APIs, Phase 3 Workflows, and DB Prompt AI.
+// Owner: Liliana Roksanne Diaz Maldonado
+// Modified: 2026-12-01
+
+import { computed, ref, watch } from 'vue';
+import { defineStore } from 'pinia';
+import type {
+  APIDefinition,
+  APIImportResult,
+  APIOrderItem,
+  APISummary,
+  AppInfo,
+  AuthConfig,
+  BootstrapInput,
+  BootstrapStatus,
+  CloudDriveConfigInput,
+  CloudDriveFolder,
+  CloudDriveStatus,
+  DashboardAnalytics,
+  DBPromptRequest,
+  DBPromptResult,
+  DetectedCloudFolder,
+  DialogState,
+  ExecutionRecord,
+  FlowBatchRunResult,
+  FlowDefinition,
+  FlowImportResult,
+  FlowRunResult,
+  FlowSummary,
+  HTTPWireLog,
+  ImportMode,
+  ImportResult,
+  LocaleInfo,
+  PostmanImportResult,
+  Project,
+  ProjectTabSummary,
+  RequestEditorTab,
+  ResponseViewerTab,
+  SchemaFieldDef,
+  StressImportResult,
+  StressMetricsTick,
+  StressProfile,
+  StressProfileSummary,
+  StressRunResult,
+  SyncConflict,
+  SyncRunResult,
+  ThemeMode,
+  WorkspaceSection,
+  WorkspaceUIState,
+} from '@/models/workspace';
+import { wailsBridge } from '@/services/wailsBridge';
+import { setActiveLocale } from '@/services/i18nService';
+import { midiSound } from '@/services/midiSoundService';
+
+const defaultUIState = (): WorkspaceUIState => ({
+  activeProjectId: '',
+  activeSection: 'apis',
+  requestTab: 'form',
+  responseTab: 'body',
+  themeMode: 'light',
+  selectedApiByProject: {},
+  selectedFlowByProject: {},
+  selectedStressByProject: {},
+  collapsedFoldersByProject: {},
+  folderOrderByProject: {},
+  midiSoundEnabled: true,
+  cloudBackupPromptShown: false,
+  sidebarWidthPx: 250,
+  responseWidthPx: 360,
+  dbPromptDialect: 'sqlite',
+  dbPromptSeedFormat: 'sql',
+});
+
+// useWorkspaceStore manages lazy-loaded project state, persistent UI selections, pop-up dialogs, APIs, workflows, and DB prompts.
+// Owner: Liliana Roksanne Diaz Maldonado
+// Modified: 2026-12-01
+export const useWorkspaceStore = defineStore('workspace', () => {
+  const appInfo = ref<AppInfo>({
+    name: 'LPost',
+    version: '0.5.0-phase5',
+    owner: 'Liliana Roksanne Diaz Maldonado',
+    licenseText: '',
+    dataDir: '',
+    phase: 5,
+  });
+
+  const localeInfo = ref<LocaleInfo>({
+    osLocale: 'en-US',
+    preference: 'auto',
+    effective: 'en',
+    supported: ['en', 'es'],
+  });
+
+  const bootstrapStatus = ref<BootstrapStatus>({
+    initialized: false,
+    language: 'auto',
+    configPath: '',
+    keyPath: '',
+  });
+
+  const uiState = ref<WorkspaceUIState>(defaultUIState());
+
+  // Global validation error / confirmation pop-up state.
+  const dialog = ref<DialogState>({
+    open: false,
+    kind: 'info',
+    title: '',
+    message: '',
+  });
+  let dialogResolver: ((accepted: boolean) => void) | null = null;
+
+  const openTabs = ref<ProjectTabSummary[]>([]);
+  const allProjects = ref<ProjectTabSummary[]>([]);
+  const activeProject = ref<Project | null>(null);
+
+  // Phase 2 lazy-loaded state strictly scoped to activeProject.
+  const apiSummaries = ref<APISummary[]>([]);
+  const activeApi = ref<APIDefinition | null>(null);
+  const copiedApiDraft = ref<APIDefinition | null>(null);
+  const lastRun = ref<ExecutionRecord | null>(null);
+  const executionHistory = ref<ExecutionRecord[]>([]);
+  const executing = ref(false);
+  const savingApi = ref(false);
+
+  // Phase 4 lazy-loaded stress testing state strictly scoped to activeProject.
+  const stressSummaries = ref<StressProfileSummary[]>([]);
+  const activeStress = ref<StressProfile | null>(null);
+  const liveStressTick = ref<StressMetricsTick | null>(null);
+  const liveStressTimeline = ref<StressMetricsTick[]>([]);
+  const lastStressResult = ref<StressRunResult | null>(null);
+  const executingStress = ref(false);
+  const savingStress = ref(false);
+
+  // Guard flag preventing debounced auto-save from firing while hydrating records from disk.
+  let hydratingEntities = false;
+  let apiAutoSaveTimer: ReturnType<typeof setTimeout> | null = null;
+  let flowAutoSaveTimer: ReturnType<typeof setTimeout> | null = null;
+  let stressAutoSaveTimer: ReturnType<typeof setTimeout> | null = null;
+
+  // Phase 3 lazy-loaded workflow & DB prompt state strictly scoped to activeProject.
+  const flowSummaries = ref<FlowSummary[]>([]);
+  const activeFlow = ref<FlowDefinition | null>(null);
+  const lastFlowRun = ref<FlowRunResult | null>(null);
+  const lastFlowBatch = ref<FlowBatchRunResult | null>(null);
+  const executingFlow = ref(false);
+  const savingFlow = ref(false);
+  const lastDBPrompt = ref<DBPromptResult | null>(null);
+
+  const loading = ref(false);
+  const errorMessage = ref('');
+
+  const showImportExportModal = ref(false);
+  const showAboutModal = ref(false);
+  const showBootstrapModal = ref(false);
+  const showDriveBackupModal = ref(false);
+  const showSettingsTab = ref(false);
+  const sidebarCollapsed = ref(false);
+  const editorExpanded = ref(false);
+
+  // Phase 5 Cloud Drive backup & synchronization state.
+  const cloudDriveStatus = ref<CloudDriveStatus>({
+    provider: 'google-drive',
+    providers: [],
+    hasClientId: false,
+    hasClientSecret: false,
+    connected: false,
+    autoSync: true,
+    scrubSecrets: false,
+    pendingCount: 0,
+    state: 'disconnected',
+  });
+  const syncingDrive = ref(false);
+  const loggingInDrive = ref(false);
+  const lastSyncResult = ref<SyncRunResult | null>(null);
+  const pendingSyncConflicts = ref<SyncConflict[]>([]);
+  let unsubSyncStatus: (() => void) | null = null;
+
+  // Real-time bottom HTTP Wire & Error Log console state (newest first, capped at 100 entries).
+  const httpLogs = ref<HTTPWireLog[]>([]);
+  const httpLogOpen = ref(false);
+  const selectedHttpLogId = ref('');
+  let unsubHttpLog: (() => void) | null = null;
+
+  // Dashboard analytics state for activeProject.
+  const dashboardAnalytics = ref<DashboardAnalytics | null>(null);
+  const loadingAnalytics = ref(false);
+
+  const closedProjects = computed(() => allProjects.value.filter((p) => !p.isOpen));
+
+  const existingFolders = computed(() => {
+    const set = new Set<string>();
+    for (const a of apiSummaries.value) {
+      const f = a.folder.trim();
+      if (f) set.add(f);
+    }
+    return Array.from(set).sort((a, b) => a.localeCompare(b));
+  });
+
+  // scheduleApiAutoSave debounces edits to activeApi so every change persists automatically.
+  // Owner: Liliana Roksanne Diaz Maldonado
+  // Modified: 2026-12-01
+  watch(
+    activeApi,
+    (val) => {
+      if (hydratingEntities || !val) return;
+      if (apiAutoSaveTimer) clearTimeout(apiAutoSaveTimer);
+      apiAutoSaveTimer = setTimeout(async () => {
+        if (!activeApi.value || hydratingEntities) return;
+        try {
+          savingApi.value = true;
+          await wailsBridge.saveAPI(activeApi.value);
+          apiSummaries.value = await wailsBridge.listAPIs(activeApi.value.projectId);
+        } catch {
+          // Silent background save; explicit actions still report errors via pop-up.
+        } finally {
+          savingApi.value = false;
+        }
+      }, 450);
+    },
+    { deep: true },
+  );
+
+  // scheduleFlowAutoSave debounces edits to activeFlow so workflow blocks never vanish on restart.
+  // Owner: Liliana Roksanne Diaz Maldonado
+  // Modified: 2026-12-01
+  watch(
+    activeFlow,
+    (val) => {
+      if (hydratingEntities || !val) return;
+      if (flowAutoSaveTimer) clearTimeout(flowAutoSaveTimer);
+      flowAutoSaveTimer = setTimeout(async () => {
+        if (!activeFlow.value || hydratingEntities) return;
+        try {
+          savingFlow.value = true;
+          await wailsBridge.saveFlow(activeFlow.value);
+          flowSummaries.value = await wailsBridge.listFlows(activeFlow.value.projectId);
+        } catch {
+          // Silent background save.
+        } finally {
+          savingFlow.value = false;
+        }
+      }, 450);
+    },
+    { deep: true },
+  );
+
+  // scheduleStressAutoSave debounces edits to activeStress so stress profiles persist automatically.
+  // Owner: Liliana Roksanne Diaz Maldonado
+  // Modified: 2026-12-01
+  watch(
+    activeStress,
+    (val) => {
+      if (hydratingEntities || !val) return;
+      if (stressAutoSaveTimer) clearTimeout(stressAutoSaveTimer);
+      stressAutoSaveTimer = setTimeout(async () => {
+        if (!activeStress.value || hydratingEntities) return;
+        try {
+          savingStress.value = true;
+          await wailsBridge.saveStressProfile(activeStress.value);
+          stressSummaries.value = await wailsBridge.listStressProfiles(activeStress.value.projectId);
+        } catch {
+          // Silent background save.
+        } finally {
+          savingStress.value = false;
+        }
+      }, 450);
+    },
+    { deep: true },
+  );
+
+  // isFolderCollapsed reports whether folderName is collapsed in the active project's sidebar.
+  // Owner: Liliana Roksanne Diaz Maldonado
+  // Modified: 2026-12-01
+  function isFolderCollapsed(folderName: string): boolean {
+    const projId = activeProject.value?.id;
+    if (!projId) return false;
+    const list = uiState.value.collapsedFoldersByProject[projId] ?? [];
+    return list.includes(folderName);
+  }
+
+  // toggleFolderCollapsed expands or collapses a sidebar folder and persists the choice.
+  // Owner: Liliana Roksanne Diaz Maldonado
+  // Modified: 2026-12-01
+  async function toggleFolderCollapsed(folderName: string): Promise<void> {
+    const projId = activeProject.value?.id;
+    if (!projId) return;
+    midiSound.play('click');
+    const current = new Set(uiState.value.collapsedFoldersByProject[projId] ?? []);
+    if (current.has(folderName)) {
+      current.delete(folderName);
+    } else {
+      current.add(folderName);
+    }
+    uiState.value.collapsedFoldersByProject[projId] = Array.from(current);
+    await persistUIState();
+  }
+
+  // getFolderOrder returns the persisted custom folder display sequence for activeProject.
+  // Owner: Liliana Roksanne Diaz Maldonado
+  // Modified: 2026-12-01
+  function getFolderOrder(): string[] {
+    const projId = activeProject.value?.id;
+    if (!projId) return [];
+    return uiState.value.folderOrderByProject[projId] ?? [];
+  }
+
+  // saveFolderOrder persists a drag-and-drop folder sequence for activeProject in SQLite app_settings.
+  // Owner: Liliana Roksanne Diaz Maldonado
+  // Modified: 2026-12-01
+  async function saveFolderOrder(order: string[]): Promise<void> {
+    const projId = activeProject.value?.id;
+    if (!projId) return;
+    uiState.value.folderOrderByProject[projId] = order;
+    midiSound.play('drop');
+    await persistUIState();
+  }
+
+  // reorderProjectApis persists drag-and-drop API sortOrder and folder moves atomically in SQLite.
+  // Owner: Liliana Roksanne Diaz Maldonado
+  // Modified: 2026-12-01
+  async function reorderProjectApis(items: APIOrderItem[]): Promise<void> {
+    if (!activeProject.value) return;
+    try {
+      apiSummaries.value = await wailsBridge.reorderAPIs(activeProject.value.id, items);
+      if (activeApi.value) {
+        const moved = items.find((it) => it.id === activeApi.value?.id);
+        if (moved) {
+          activeApi.value.folder = moved.folder;
+          activeApi.value.sortOrder = moved.sortOrder;
+        }
+      }
+      midiSound.play('drop');
+    } catch (err) {
+      showError('LPOST // ERROR', err instanceof Error ? err.message : String(err));
+    }
+  }
+
+  // applyThemeMode updates the root data-theme attribute for Light/Dark CSS tokens.
+  // Owner: Liliana Roksanne Diaz Maldonado
+  // Modified: 2026-12-01
+  function applyThemeMode(mode: ThemeMode): void {
+    if (typeof document !== 'undefined') {
+      document.documentElement.setAttribute('data-theme', mode);
+    }
+  }
+
+  // setThemeMode switches explicitly between light and dark workspace themes and persists the choice.
+  // Owner: Liliana Roksanne Diaz Maldonado
+  // Modified: 2026-12-01
+  async function setThemeMode(mode: ThemeMode): Promise<void> {
+    uiState.value.themeMode = mode;
+    applyThemeMode(mode);
+    midiSound.play('toggle');
+    await persistUIState();
+  }
+
+  // toggleThemeMode flips between Light Mode and Dark Mode and persists the preference.
+  // Owner: Liliana Roksanne Diaz Maldonado
+  // Modified: 2026-12-01
+  async function toggleThemeMode(): Promise<void> {
+    const next: ThemeMode = uiState.value.themeMode === 'dark' ? 'light' : 'dark';
+    await setThemeMode(next);
+  }
+
+  // toggleMidiSound switches MIDI UX feedback tones on/off and persists the preference.
+  // Owner: Liliana Roksanne Diaz Maldonado
+  // Modified: 2026-12-01
+  async function toggleMidiSound(): Promise<void> {
+    const next = !uiState.value.midiSoundEnabled;
+    uiState.value.midiSoundEnabled = next;
+    midiSound.setEnabled(next);
+    if (next) {
+      midiSound.play('toggle');
+    }
+    await persistUIState();
+  }
+
+  // loadDashboardAnalytics fetches aggregated latency, approval, and error statistics for activeProject.
+  // Owner: Liliana Roksanne Diaz Maldonado
+  // Modified: 2026-12-01
+  async function loadDashboardAnalytics(filterApiId = ''): Promise<void> {
+    if (!activeProject.value) {
+      dashboardAnalytics.value = null;
+      return;
+    }
+    loadingAnalytics.value = true;
+    try {
+      dashboardAnalytics.value = await wailsBridge.getProjectAnalytics(activeProject.value.id, filterApiId);
+    } catch (err) {
+      showError('LPOST // DASHBOARD ERROR', err instanceof Error ? err.message : String(err));
+    } finally {
+      loadingAnalytics.value = false;
+    }
+  }
+
+  // saveProjectGlobalAuth persists project-wide API authentication inherited automatically by project endpoints.
+  // Owner: Liliana Roksanne Diaz Maldonado
+  // Modified: 2026-12-01
+  async function saveProjectGlobalAuth(auth: AuthConfig): Promise<void> {
+    if (!activeProject.value) return;
+    try {
+      const updated = await wailsBridge.saveProjectGlobalAuth(activeProject.value.id, auth);
+      activeProject.value = updated;
+      midiSound.play('save');
+    } catch (err) {
+      showError('LPOST // ERROR', err instanceof Error ? err.message : String(err));
+    }
+  }
+
+  // copyApiDefinition copies a full API definition (excluding history) into the internal clipboard.
+  // Owner: Liliana Roksanne Diaz Maldonado
+  // Modified: 2026-12-01
+  async function copyApiDefinition(apiID?: string): Promise<APIDefinition | null> {
+    if (!activeProject.value) return null;
+    let source: APIDefinition | null = null;
+    if (apiID && apiID !== activeApi.value?.id) {
+      source = await wailsBridge.getAPI(activeProject.value.id, apiID);
+    } else if (activeApi.value) {
+      source = JSON.parse(JSON.stringify(activeApi.value));
+    }
+    if (!source) return null;
+    copiedApiDraft.value = source;
+    return source;
+  }
+
+  // pasteCopiedApi creates a new API inside activeProject from copiedApiDraft (with all config except history).
+  // Owner: Liliana Roksanne Diaz Maldonado
+  // Modified: 2026-12-01
+  async function pasteCopiedApi(customName = ''): Promise<APIDefinition | null> {
+    if (!activeProject.value || !copiedApiDraft.value) return null;
+    const pasted = await wailsBridge.pasteAPIDefinition(
+      activeProject.value.id,
+      copiedApiDraft.value,
+      customName,
+    );
+    uiState.value.selectedApiByProject[activeProject.value.id] = pasted.id;
+    await refreshActiveProjectEntities(pasted.id, activeFlow.value?.id);
+    await persistUIState();
+    return pasted;
+  }
+
+  // copySchemaFieldsToTarget sends selected schema field definitions (with advanced rules) to another API.
+  // Owner: Liliana Roksanne Diaz Maldonado
+  // Modified: 2026-12-01
+  async function copySchemaFieldsToTarget(
+    targetApiId: string,
+    fields: SchemaFieldDef[],
+  ): Promise<APIDefinition | null> {
+    if (!activeProject.value) return null;
+    return wailsBridge.copySchemaFieldsToAPI(activeProject.value.id, targetApiId, fields);
+  }
+
+  const effectiveBaseUrl = computed(() => {
+    const proj = activeProject.value;
+    if (!proj) return '';
+    if (proj.customBaseUrl.trim() !== '') return proj.customBaseUrl.trim();
+    const env = proj.environments.find((e) => e.id === proj.activeEnvId) ?? proj.environments[0];
+    return env?.baseUrl ?? '';
+  });
+
+  // persistUIState writes current tab, section, and selection preferences into SQLite app_settings.
+  // Owner: Liliana Roksanne Diaz Maldonado
+  // Modified: 2026-12-01
+  async function persistUIState(): Promise<void> {
+    try {
+      await wailsBridge.saveUIState(JSON.stringify(uiState.value));
+    } catch {
+      // Non-fatal if invoked before Wails binding is ready.
+    }
+  }
+
+  // setActiveSection switches between APIs, Dashboard, QA Flows, Stress Testing, and DB Prompt views and persists the choice.
+  // Owner: Liliana Roksanne Diaz Maldonado
+  // Modified: 2026-12-01
+  async function setActiveSection(section: WorkspaceSection): Promise<void> {
+    midiSound.play('click');
+    uiState.value.activeSection = section;
+    if (section === 'dashboard') {
+      void loadDashboardAnalytics('');
+    }
+    await persistUIState();
+  }
+
+  // setRequestTab persists the active RequestEditor tab choice.
+  // Owner: Liliana Roksanne Diaz Maldonado
+  // Modified: 2026-12-01
+  async function setRequestTab(tab: RequestEditorTab): Promise<void> {
+    midiSound.play('click');
+    uiState.value.requestTab = tab;
+    await persistUIState();
+  }
+
+  // setResponseTab persists the active ResponseViewer tab choice.
+  // Owner: Liliana Roksanne Diaz Maldonado
+  // Modified: 2026-12-01
+  async function setResponseTab(tab: ResponseViewerTab): Promise<void> {
+    midiSound.play('click');
+    uiState.value.responseTab = tab;
+    await persistUIState();
+  }
+
+  // setDBPromptPrefs persists the chosen SQL dialect and seed format in SQLite.
+  // Owner: Liliana Roksanne Diaz Maldonado
+  // Modified: 2026-12-01
+  async function setDBPromptPrefs(dialect: string, seedFormat: string): Promise<void> {
+    uiState.value.dbPromptDialect = dialect;
+    uiState.value.dbPromptSeedFormat = seedFormat;
+    await persistUIState();
+  }
+
+  // showError opens a blocking error/validation pop-up modal.
+  // Owner: Liliana Roksanne Diaz Maldonado
+  // Modified: 2026-12-01
+  function showError(title: string, message: string): void {
+    midiSound.play('error');
+    errorMessage.value = message;
+    dialog.value = {
+      open: true,
+      kind: 'error',
+      title,
+      message,
+    };
+  }
+
+  // showInfo opens an informational pop-up modal.
+  // Owner: Liliana Roksanne Diaz Maldonado
+  // Modified: 2026-12-01
+  function showInfo(title: string, message: string): void {
+    midiSound.play('save');
+    dialog.value = {
+      open: true,
+      kind: 'info',
+      title,
+      message,
+    };
+  }
+
+  // askConfirm displays a confirmation pop-up and resolves true only when the user explicitly confirms.
+  // Owner: Liliana Roksanne Diaz Maldonado
+  // Modified: 2026-12-01
+  function askConfirm(title: string, message: string, confirmLabel?: string): Promise<boolean> {
+    return new Promise((resolve) => {
+      dialogResolver = resolve;
+      dialog.value = {
+        open: true,
+        kind: 'confirm',
+        title,
+        message,
+        confirmLabel,
+      };
+    });
+  }
+
+  // resolveDialog closes the active alert/confirm modal and fulfills any pending confirmation promise.
+  // Owner: Liliana Roksanne Diaz Maldonado
+  // Modified: 2026-12-01
+  function resolveDialog(accepted: boolean): void {
+    dialog.value.open = false;
+    if (dialogResolver) {
+      const fn = dialogResolver;
+      dialogResolver = null;
+      fn(accepted);
+    }
+  }
+
+  // flushStateBeforeClose saves any active API/flow draft plus UI state before closing or switching context.
+  // Owner: Liliana Roksanne Diaz Maldonado
+  // Modified: 2026-12-01
+  async function flushStateBeforeClose(): Promise<void> {
+    if (apiAutoSaveTimer) {
+      clearTimeout(apiAutoSaveTimer);
+      apiAutoSaveTimer = null;
+    }
+    if (flowAutoSaveTimer) {
+      clearTimeout(flowAutoSaveTimer);
+      flowAutoSaveTimer = null;
+    }
+    if (stressAutoSaveTimer) {
+      clearTimeout(stressAutoSaveTimer);
+      stressAutoSaveTimer = null;
+    }
+    try {
+      if (activeApi.value) {
+        await wailsBridge.saveAPI(activeApi.value);
+      }
+      if (activeFlow.value) {
+        await wailsBridge.saveFlow(activeFlow.value);
+      }
+      if (activeStress.value) {
+        await wailsBridge.saveStressProfile(activeStress.value);
+      }
+      await persistUIState();
+    } catch {
+      // Never block application quit on persistence error.
+    }
+  }
+
+  // refreshTabHeaders reloads only lightweight tab metadata from SQLite without hydrating inactive tabs.
+  // Owner: Liliana Roksanne Diaz Maldonado
+  // Modified: 2026-12-01
+  async function refreshTabHeaders(): Promise<void> {
+    const [open, all] = await Promise.all([wailsBridge.listOpenTabs(), wailsBridge.listAllProjects()]);
+    openTabs.value = open;
+    allProjects.value = all;
+  }
+
+  // refreshActiveProjectEntities loads lightweight APIs, flows, stress profiles, and history strictly for activeProject.
+  // Owner: Liliana Roksanne Diaz Maldonado
+  // Modified: 2026-12-01
+  async function refreshActiveProjectEntities(
+    keepApiId?: string,
+    keepFlowId?: string,
+    keepStressId?: string,
+  ): Promise<void> {
+    hydratingEntities = true;
+    try {
+      if (!activeProject.value) {
+        apiSummaries.value = [];
+        activeApi.value = null;
+        flowSummaries.value = [];
+        activeFlow.value = null;
+        stressSummaries.value = [];
+        activeStress.value = null;
+        executionHistory.value = [];
+        return;
+      }
+      const projId = activeProject.value.id;
+      const [apis, flows, stresses, hist] = await Promise.all([
+        wailsBridge.listAPIs(projId),
+        wailsBridge.listFlows(projId),
+        wailsBridge.listStressProfiles(projId),
+        wailsBridge.listExecutionHistory(projId, '', 60),
+      ]);
+      apiSummaries.value = apis;
+      flowSummaries.value = flows;
+      stressSummaries.value = stresses;
+      executionHistory.value = hist;
+
+      const rememberedApi = uiState.value.selectedApiByProject[projId];
+      const targetApiId = keepApiId ?? activeApi.value?.id ?? rememberedApi;
+      if (targetApiId && apis.some((a) => a.id === targetApiId)) {
+        activeApi.value = await wailsBridge.getAPI(projId, targetApiId);
+      } else if (apis.length > 0) {
+        activeApi.value = await wailsBridge.getAPI(projId, apis[0].id);
+      } else {
+        activeApi.value = null;
+      }
+
+      const rememberedFlow = uiState.value.selectedFlowByProject[projId];
+      const targetFlowId = keepFlowId ?? activeFlow.value?.id ?? rememberedFlow;
+      if (targetFlowId && flows.some((f) => f.id === targetFlowId)) {
+        activeFlow.value = await wailsBridge.getFlow(projId, targetFlowId);
+      } else if (flows.length > 0) {
+        activeFlow.value = await wailsBridge.getFlow(projId, flows[0].id);
+      } else {
+        activeFlow.value = null;
+      }
+
+      const rememberedStress = uiState.value.selectedStressByProject[projId];
+      const targetStressId = keepStressId ?? activeStress.value?.id ?? rememberedStress;
+      if (targetStressId && stresses.some((s) => s.id === targetStressId)) {
+        activeStress.value = await wailsBridge.getStressProfile(projId, targetStressId);
+      } else if (stresses.length > 0) {
+        activeStress.value = await wailsBridge.getStressProfile(projId, stresses[0].id);
+      } else {
+        activeStress.value = null;
+      }
+    } finally {
+      hydratingEntities = false;
+    }
+  }
+
+  // initialize restores persisted UI state, OS locale, bootstrap status, and lazily hydrates the remembered active tab.
+  // Owner: Liliana Roksanne Diaz Maldonado
+  // Modified: 2026-12-01
+  async function initialize(): Promise<void> {
+    loading.value = true;
+    errorMessage.value = '';
+    try {
+      const [info, loc, boot, driveSt, rawState] = await Promise.all([
+        wailsBridge.getAppInfo(),
+        wailsBridge.getLocaleInfo(),
+        wailsBridge.getBootstrapStatus(),
+        wailsBridge.getCloudDriveStatus(),
+        wailsBridge.getUIState(),
+      ]);
+      appInfo.value = info;
+      localeInfo.value = loc;
+      bootstrapStatus.value = boot;
+      cloudDriveStatus.value = driveSt;
+      setActiveLocale(loc.effective);
+
+      if (unsubSyncStatus) unsubSyncStatus();
+      unsubSyncStatus = wailsBridge.onSyncStatus((st) => {
+        cloudDriveStatus.value = st;
+      });
+      if (unsubHttpLog) unsubHttpLog();
+      unsubHttpLog = wailsBridge.onHttpLog((entry) => {
+        httpLogs.value = [entry, ...httpLogs.value].slice(0, 100);
+        selectedHttpLogId.value = entry.id;
+      });
+
+      try {
+        const parsed = JSON.parse(rawState || '{}');
+        uiState.value = {
+          ...defaultUIState(),
+          ...parsed,
+          selectedApiByProject: parsed.selectedApiByProject ?? {},
+          selectedFlowByProject: parsed.selectedFlowByProject ?? {},
+          selectedStressByProject: parsed.selectedStressByProject ?? {},
+          collapsedFoldersByProject: parsed.collapsedFoldersByProject ?? {},
+          folderOrderByProject: parsed.folderOrderByProject ?? {},
+          themeMode: parsed.themeMode === 'dark' ? 'dark' : 'light',
+          midiSoundEnabled: parsed.midiSoundEnabled !== undefined ? Boolean(parsed.midiSoundEnabled) : true,
+          cloudBackupPromptShown: Boolean(parsed.cloudBackupPromptShown),
+        };
+      } catch {
+        uiState.value = defaultUIState();
+      }
+      applyThemeMode(uiState.value.themeMode);
+      midiSound.setEnabled(uiState.value.midiSoundEnabled);
+
+      await refreshTabHeaders();
+      const rememberedProj = uiState.value.activeProjectId;
+      if (rememberedProj && openTabs.value.some((tab) => tab.id === rememberedProj)) {
+        await selectTab(rememberedProj);
+      } else if (openTabs.value.length > 0) {
+        await selectTab(openTabs.value[0].id);
+      } else {
+        activeProject.value = null;
+      }
+    } catch (err) {
+      const msg = err instanceof Error ? err.message : String(err);
+      errorMessage.value = msg;
+    } finally {
+      loading.value = false;
+    }
+  }
+
+  // openSettingsTab switches the main canvas to the pinned Settings, Cloud Backup & License tab.
+  // Owner: Liliana Roksanne Diaz Maldonado
+  // Modified: 2026-12-01
+  async function openSettingsTab(): Promise<void> {
+    midiSound.play('click');
+    await flushStateBeforeClose();
+    showSettingsTab.value = true;
+  }
+
+  // selectTab flushes pending drafts, discards previous project data, and lazily hydrates projectID.
+  // Owner: Liliana Roksanne Diaz Maldonado
+  // Modified: 2026-12-01
+  async function selectTab(projectID: string): Promise<void> {
+    showSettingsTab.value = false;
+    if (activeProject.value && activeProject.value.id !== projectID) {
+      await flushStateBeforeClose();
+    }
+    loading.value = true;
+    errorMessage.value = '';
+    hydratingEntities = true;
+    apiSummaries.value = [];
+    activeApi.value = null;
+    flowSummaries.value = [];
+    activeFlow.value = null;
+    lastRun.value = null;
+    lastFlowRun.value = null;
+    lastFlowBatch.value = null;
+    executionHistory.value = [];
+    try {
+      activeProject.value = await wailsBridge.loadProject(projectID);
+      uiState.value.activeProjectId = activeProject.value.id;
+      await refreshTabHeaders();
+      await refreshActiveProjectEntities();
+      await persistUIState();
+    } catch (err) {
+      showError('LPOST // ERROR', err instanceof Error ? err.message : String(err));
+    } finally {
+      hydratingEntities = false;
+      loading.value = false;
+    }
+  }
+
+  // createProject creates a new name-keyed project tab and switches directly to it.
+  // Owner: Liliana Roksanne Diaz Maldonado
+  // Modified: 2026-12-01
+  async function createProject(name: string, description = '', initialBaseURL = ''): Promise<void> {
+    loading.value = true;
+    errorMessage.value = '';
+    try {
+      const created = await wailsBridge.createProject(name, description, initialBaseURL);
+      activeProject.value = created;
+      uiState.value.activeProjectId = created.id;
+      lastRun.value = null;
+      lastFlowRun.value = null;
+      lastFlowBatch.value = null;
+      await refreshTabHeaders();
+      await refreshActiveProjectEntities();
+      await persistUIState();
+    } catch (err) {
+      const msg = err instanceof Error ? err.message : String(err);
+      showError('LPOST // ERROR', msg);
+      throw err;
+    } finally {
+      loading.value = false;
+    }
+  }
+
+  // renameProject safely updates the canonical name-ID and refreshes tab headers and scoped entities.
+  // Owner: Liliana Roksanne Diaz Maldonado
+  // Modified: 2026-12-01
+  async function renameProject(oldID: string, newName: string): Promise<void> {
+    loading.value = true;
+    errorMessage.value = '';
+    try {
+      const renamed = await wailsBridge.renameProject(oldID, newName);
+      if (activeProject.value?.id === oldID) {
+        activeProject.value = renamed;
+        uiState.value.activeProjectId = renamed.id;
+        await refreshActiveProjectEntities(activeApi.value?.id, activeFlow.value?.id);
+        await persistUIState();
+      }
+      await refreshTabHeaders();
+    } catch (err) {
+      const msg = err instanceof Error ? err.message : String(err);
+      showError('LPOST // ERROR', msg);
+      throw err;
+    } finally {
+      loading.value = false;
+    }
+  }
+
+  // closeTab hides a project tab from the top bar and lazily loads the adjacent open tab if needed.
+  // Owner: Liliana Roksanne Diaz Maldonado
+  // Modified: 2026-12-01
+  async function closeTab(projectID: string): Promise<void> {
+    loading.value = true;
+    errorMessage.value = '';
+    try {
+      await wailsBridge.closeProjectTab(projectID);
+      await refreshTabHeaders();
+      if (activeProject.value?.id === projectID) {
+        if (openTabs.value.length > 0) {
+          await selectTab(openTabs.value[0].id);
+        } else {
+          activeProject.value = null;
+          uiState.value.activeProjectId = '';
+          apiSummaries.value = [];
+          activeApi.value = null;
+          flowSummaries.value = [];
+          activeFlow.value = null;
+          lastRun.value = null;
+          executionHistory.value = [];
+          await persistUIState();
+        }
+      }
+    } catch (err) {
+      showError('LPOST // ERROR', err instanceof Error ? err.message : String(err));
+    } finally {
+      loading.value = false;
+    }
+  }
+
+  // selectBaseUrl persists either a saved environment selection or an inline custom Base URL override.
+  // Owner: Liliana Roksanne Diaz Maldonado
+  // Modified: 2026-12-01
+  async function selectBaseUrl(envID: string, customBaseURL: string): Promise<void> {
+    if (!activeProject.value) return;
+    errorMessage.value = '';
+    try {
+      activeProject.value = await wailsBridge.selectActiveBaseURL(
+        activeProject.value.id,
+        envID,
+        customBaseURL,
+      );
+    } catch (err) {
+      showError('LPOST // ERROR', err instanceof Error ? err.message : String(err));
+    }
+  }
+
+  // saveEnvironment creates or updates a user-defined Environment Name + Base URL in SQLite.
+  // Owner: Liliana Roksanne Diaz Maldonado
+  // Modified: 2026-12-01
+  async function saveEnvironment(name: string, baseURL: string, activate = true): Promise<void> {
+    if (!activeProject.value) return;
+    errorMessage.value = '';
+    try {
+      activeProject.value = await wailsBridge.upsertEnvironment(
+        activeProject.value.id,
+        name,
+        baseURL,
+        activate,
+      );
+    } catch (err) {
+      const msg = err instanceof Error ? err.message : String(err);
+      showError('LPOST // ERROR', msg);
+      throw err;
+    }
+  }
+
+  // renameEnvironment updates an existing user-defined Environment Name and Base URL in SQLite.
+  // Owner: Liliana Roksanne Diaz Maldonado
+  // Modified: 2026-12-01
+  async function renameEnvironment(oldEnvID: string, newName: string, newBaseURL: string): Promise<void> {
+    if (!activeProject.value) return;
+    errorMessage.value = '';
+    try {
+      activeProject.value = await wailsBridge.renameEnvironment(
+        activeProject.value.id,
+        oldEnvID,
+        newName,
+        newBaseURL,
+      );
+    } catch (err) {
+      const msg = err instanceof Error ? err.message : String(err);
+      showError('LPOST // ERROR', msg);
+      throw err;
+    }
+  }
+
+  // removeEnvironment soft-deletes an environment profile from SQLite.
+  // Owner: Liliana Roksanne Diaz Maldonado
+  // Modified: 2026-12-01
+  async function removeEnvironment(envID: string): Promise<void> {
+    if (!activeProject.value) return;
+    errorMessage.value = '';
+    try {
+      activeProject.value = await wailsBridge.deleteEnvironment(activeProject.value.id, envID);
+    } catch (err) {
+      showError('LPOST // ERROR', err instanceof Error ? err.message : String(err));
+    }
+  }
+
+  // selectApi saves any pending edits on the current API before lazily loading apiID.
+  // Owner: Liliana Roksanne Diaz Maldonado
+  // Modified: 2026-12-01
+  async function selectApi(apiID: string): Promise<void> {
+    if (!activeProject.value) return;
+    if (activeApi.value && activeApi.value.id !== apiID) {
+      await flushStateBeforeClose();
+    }
+    errorMessage.value = '';
+    hydratingEntities = true;
+    try {
+      activeApi.value = await wailsBridge.getAPI(activeProject.value.id, apiID);
+      uiState.value.selectedApiByProject[activeProject.value.id] = apiID;
+      await persistUIState();
+    } catch (err) {
+      showError('LPOST // ERROR', err instanceof Error ? err.message : String(err));
+    } finally {
+      hydratingEntities = false;
+    }
+  }
+
+  // createApi creates a new name-keyed API inside activeProject and selects it.
+  // Owner: Liliana Roksanne Diaz Maldonado
+  // Modified: 2026-12-01
+  async function createApi(name: string, folder: string, method: string, path: string): Promise<void> {
+    if (!activeProject.value) return;
+    errorMessage.value = '';
+    try {
+      const created = await wailsBridge.createAPI(activeProject.value.id, name, folder, method, path);
+      activeApi.value = created;
+      uiState.value.selectedApiByProject[activeProject.value.id] = created.id;
+      await refreshActiveProjectEntities(created.id, activeFlow.value?.id);
+      await persistUIState();
+    } catch (err) {
+      const msg = err instanceof Error ? err.message : String(err);
+      showError('LPOST // ERROR', msg);
+      throw err;
+    }
+  }
+
+  // saveActiveApi persists the currently edited APIDefinition to SQLite.
+  // Owner: Liliana Roksanne Diaz Maldonado
+  // Modified: 2026-12-01
+  async function saveActiveApi(): Promise<void> {
+    if (!activeApi.value) return;
+    savingApi.value = true;
+    errorMessage.value = '';
+    try {
+      const saved = await wailsBridge.saveAPI(activeApi.value);
+      activeApi.value = saved;
+      apiSummaries.value = await wailsBridge.listAPIs(saved.projectId);
+    } catch (err) {
+      const msg = err instanceof Error ? err.message : String(err);
+      showError('LPOST // ERROR', msg);
+      throw err;
+    } finally {
+      savingApi.value = false;
+    }
+  }
+
+  // duplicateApi clones an API inside activeProject with a -copy suffix.
+  // Owner: Liliana Roksanne Diaz Maldonado
+  // Modified: 2026-12-01
+  async function duplicateApi(apiID: string): Promise<void> {
+    if (!activeProject.value) return;
+    errorMessage.value = '';
+    try {
+      const clone = await wailsBridge.duplicateAPI(activeProject.value.id, apiID);
+      uiState.value.selectedApiByProject[activeProject.value.id] = clone.id;
+      await refreshActiveProjectEntities(clone.id, activeFlow.value?.id);
+      await persistUIState();
+    } catch (err) {
+      showError('LPOST // ERROR', err instanceof Error ? err.message : String(err));
+    }
+  }
+
+  // renameApi updates an API's display name and canonical name-ID safely.
+  // Owner: Liliana Roksanne Diaz Maldonado
+  // Modified: 2026-12-01
+  async function renameApi(oldID: string, newName: string): Promise<void> {
+    if (!activeProject.value) return;
+    errorMessage.value = '';
+    try {
+      const renamed = await wailsBridge.renameAPI(activeProject.value.id, oldID, newName);
+      uiState.value.selectedApiByProject[activeProject.value.id] = renamed.id;
+      await refreshActiveProjectEntities(renamed.id, activeFlow.value?.id);
+      await persistUIState();
+    } catch (err) {
+      showError('LPOST // ERROR', err instanceof Error ? err.message : String(err));
+    }
+  }
+
+  // deleteApi soft-deletes an API from activeProject.
+  // Owner: Liliana Roksanne Diaz Maldonado
+  // Modified: 2026-12-01
+  async function deleteApi(apiID: string): Promise<void> {
+    if (!activeProject.value) return;
+    errorMessage.value = '';
+    try {
+      await wailsBridge.deleteAPI(activeProject.value.id, apiID);
+      const nextKeep = activeApi.value?.id === apiID ? undefined : activeApi.value?.id;
+      await refreshActiveProjectEntities(nextKeep, activeFlow.value?.id);
+    } catch (err) {
+      showError('LPOST // ERROR', err instanceof Error ? err.message : String(err));
+    }
+  }
+
+  // deleteFolder soft-deletes every API inside folderName for activeProject and cleans folder UI metadata.
+  // Owner: Liliana Roksanne Diaz Maldonado
+  // Modified: 2026-12-01
+  async function deleteFolder(folderName: string): Promise<void> {
+    if (!activeProject.value) return;
+    const projId = activeProject.value.id;
+    const cleanFolder = folderName.trim();
+    if (!cleanFolder) return;
+    errorMessage.value = '';
+    try {
+      const targets = apiSummaries.value.filter((a) => a.folder.trim() === cleanFolder);
+      for (const api of targets) {
+        await wailsBridge.deleteAPI(projId, api.id);
+      }
+
+      const collapsed = uiState.value.collapsedFoldersByProject[projId];
+      if (collapsed) {
+        uiState.value.collapsedFoldersByProject[projId] = collapsed.filter((f) => f !== cleanFolder);
+      }
+      const order = uiState.value.folderOrderByProject[projId];
+      if (order) {
+        uiState.value.folderOrderByProject[projId] = order.filter((f) => f !== cleanFolder);
+      }
+
+      const deletedActive = targets.some((a) => a.id === activeApi.value?.id);
+      const nextKeep = deletedActive ? undefined : activeApi.value?.id;
+      await refreshActiveProjectEntities(nextKeep, activeFlow.value?.id);
+      await persistUIState();
+    } catch (err) {
+      showError('LPOST // ERROR', err instanceof Error ? err.message : String(err));
+    }
+  }
+
+  // executeActiveApi saves and runs activeApi against activeProject's resolved Base URL and refreshes history.
+  // Owner: Liliana Roksanne Diaz Maldonado
+  // Modified: 2026-12-01
+  async function executeActiveApi(): Promise<void> {
+    if (!activeApi.value || !activeProject.value) return;
+    executing.value = true;
+    errorMessage.value = '';
+    midiSound.play('send');
+    try {
+      const rec = await wailsBridge.executeAPI(activeApi.value, '', '');
+      lastRun.value = rec;
+      executionHistory.value = await wailsBridge.listExecutionHistory(activeProject.value.id, '', 60);
+      apiSummaries.value = await wailsBridge.listAPIs(activeProject.value.id);
+      if (rec.error) {
+        showError('LPOST // REQUEST ERROR', rec.error);
+      } else if (rec.statusCode >= 200 && rec.statusCode < 400 && rec.assertionsPass) {
+        midiSound.play('success');
+      } else {
+        midiSound.play('error');
+      }
+    } catch (err) {
+      showError('LPOST // REQUEST ERROR', err instanceof Error ? err.message : String(err));
+    } finally {
+      executing.value = false;
+    }
+  }
+
+  // restoreHistoryRun loads a past request & response snapshot back into the active editor and response viewer.
+  // Owner: Liliana Roksanne Diaz Maldonado
+  // Modified: 2026-12-01
+  async function restoreHistoryRun(rec: ExecutionRecord): Promise<void> {
+    lastRun.value = rec;
+    if (rec.apiId && activeProject.value && apiSummaries.value.some((a) => a.id === rec.apiId)) {
+      const api = await wailsBridge.getAPI(activeProject.value.id, rec.apiId);
+      api.method = rec.method;
+      if (rec.requestBody) {
+        api.rawBody = rec.requestBody;
+      }
+      activeApi.value = api;
+    } else if (activeApi.value) {
+      activeApi.value.method = rec.method;
+      activeApi.value.rawBody = rec.requestBody;
+    }
+  }
+
+  // clearHistory deletes one history record or clears all history for activeProject.
+  // Owner: Liliana Roksanne Diaz Maldonado
+  // Modified: 2026-12-01
+  async function clearHistory(recordID = ''): Promise<void> {
+    if (!activeProject.value) return;
+    await wailsBridge.deleteExecutionHistory(activeProject.value.id, recordID);
+    executionHistory.value = await wailsBridge.listExecutionHistory(activeProject.value.id, '', 60);
+  }
+
+  // selectFlow saves pending edits on the current flow before lazily loading flowID.
+  // Owner: Liliana Roksanne Diaz Maldonado
+  // Modified: 2026-12-01
+  async function selectFlow(flowID: string): Promise<void> {
+    if (!activeProject.value) return;
+    if (activeFlow.value && activeFlow.value.id !== flowID) {
+      await flushStateBeforeClose();
+    }
+    errorMessage.value = '';
+    hydratingEntities = true;
+    try {
+      activeFlow.value = await wailsBridge.getFlow(activeProject.value.id, flowID);
+      uiState.value.selectedFlowByProject[activeProject.value.id] = flowID;
+      lastFlowRun.value = null;
+      lastFlowBatch.value = null;
+      await persistUIState();
+    } catch (err) {
+      showError('LPOST // ERROR', err instanceof Error ? err.message : String(err));
+    } finally {
+      hydratingEntities = false;
+    }
+  }
+
+  // createFlow creates a new visual workflow inside activeProject and selects it.
+  // Owner: Liliana Roksanne Diaz Maldonado
+  // Modified: 2026-12-01
+  async function createFlow(name: string, description = ''): Promise<void> {
+    if (!activeProject.value) return;
+    errorMessage.value = '';
+    try {
+      const created = await wailsBridge.createFlow(activeProject.value.id, name, description);
+      activeFlow.value = created;
+      uiState.value.selectedFlowByProject[activeProject.value.id] = created.id;
+      await refreshActiveProjectEntities(activeApi.value?.id, created.id);
+      await persistUIState();
+    } catch (err) {
+      const msg = err instanceof Error ? err.message : String(err);
+      showError('LPOST // ERROR', msg);
+      throw err;
+    }
+  }
+
+  // saveActiveFlow persists workflow blocks, input params, and batch scenarios to SQLite.
+  // Owner: Liliana Roksanne Diaz Maldonado
+  // Modified: 2026-12-01
+  async function saveActiveFlow(): Promise<void> {
+    if (!activeFlow.value) return;
+    savingFlow.value = true;
+    errorMessage.value = '';
+    try {
+      const saved = await wailsBridge.saveFlow(activeFlow.value);
+      activeFlow.value = saved;
+      flowSummaries.value = await wailsBridge.listFlows(saved.projectId);
+    } catch (err) {
+      const msg = err instanceof Error ? err.message : String(err);
+      showError('LPOST // ERROR', msg);
+      throw err;
+    } finally {
+      savingFlow.value = false;
+    }
+  }
+
+  // renameFlow updates a workflow's display name and canonical name-ID safely.
+  // Owner: Liliana Roksanne Diaz Maldonado
+  // Modified: 2026-12-01
+  async function renameFlow(oldID: string, newName: string): Promise<void> {
+    if (!activeProject.value) return;
+    errorMessage.value = '';
+    try {
+      const renamed = await wailsBridge.renameFlow(activeProject.value.id, oldID, newName);
+      uiState.value.selectedFlowByProject[activeProject.value.id] = renamed.id;
+      await refreshActiveProjectEntities(activeApi.value?.id, renamed.id);
+      await persistUIState();
+    } catch (err) {
+      showError('LPOST // ERROR', err instanceof Error ? err.message : String(err));
+    }
+  }
+
+  // deleteFlow soft-deletes a workflow from SQLite.
+  // Owner: Liliana Roksanne Diaz Maldonado
+  // Modified: 2026-12-01
+  async function deleteFlow(flowID: string): Promise<void> {
+    if (!activeProject.value) return;
+    errorMessage.value = '';
+    try {
+      await wailsBridge.deleteFlow(activeProject.value.id, flowID);
+      const nextKeep = activeFlow.value?.id === flowID ? undefined : activeFlow.value?.id;
+      await refreshActiveProjectEntities(activeApi.value?.id, nextKeep);
+    } catch (err) {
+      showError('LPOST // ERROR', err instanceof Error ? err.message : String(err));
+    }
+  }
+
+  // executeActiveFlow saves and executes activeFlow with optional runtime variable and environment/Base URL overrides.
+  // Owner: Liliana Roksanne Diaz Maldonado
+  // Modified: 2026-12-01
+  async function executeActiveFlow(
+    envOverride = '',
+    baseURLOverride = '',
+    varOverrides: Record<string, string> = {},
+  ): Promise<void> {
+    if (!activeFlow.value || !activeProject.value) return;
+    executingFlow.value = true;
+    lastFlowBatch.value = null;
+    errorMessage.value = '';
+    try {
+      const res = await wailsBridge.executeFlow(activeFlow.value, envOverride, baseURLOverride, varOverrides);
+      lastFlowRun.value = res;
+      flowSummaries.value = await wailsBridge.listFlows(activeProject.value.id);
+      executionHistory.value = await wailsBridge.listExecutionHistory(activeProject.value.id, '', 60);
+    } catch (err) {
+      showError('LPOST // FLOW ERROR', err instanceof Error ? err.message : String(err));
+    } finally {
+      executingFlow.value = false;
+    }
+  }
+
+  // executeActiveFlowBatch saves and runs activeFlow sequentially across all enabled batch scenarios.
+  // Owner: Liliana Roksanne Diaz Maldonado
+  // Modified: 2026-12-01
+  async function executeActiveFlowBatch(envOverride = '', baseURLOverride = ''): Promise<void> {
+    if (!activeFlow.value || !activeProject.value) return;
+    executingFlow.value = true;
+    lastFlowRun.value = null;
+    errorMessage.value = '';
+    try {
+      const res = await wailsBridge.executeFlowBatch(activeFlow.value, envOverride, baseURLOverride);
+      lastFlowBatch.value = res;
+      executionHistory.value = await wailsBridge.listExecutionHistory(activeProject.value.id, '', 60);
+    } catch (err) {
+      showError('LPOST // BATCH ERROR', err instanceof Error ? err.message : String(err));
+    } finally {
+      executingFlow.value = false;
+    }
+  }
+
+  // generateDBPrompt invokes the Phase 3 AI database & seed prompt generator.
+  // Owner: Liliana Roksanne Diaz Maldonado
+  // Modified: 2026-12-01
+  async function generateDBPrompt(req: DBPromptRequest): Promise<DBPromptResult> {
+    const res = await wailsBridge.generateDBPrompt(req);
+    lastDBPrompt.value = res;
+    return res;
+  }
+
+  // selectStressProfile saves pending edits before lazily loading profileID.
+  // Owner: Liliana Roksanne Diaz Maldonado
+  // Modified: 2026-12-01
+  async function selectStressProfile(profileID: string): Promise<void> {
+    if (!activeProject.value) return;
+    if (activeStress.value && activeStress.value.id !== profileID) {
+      await flushStateBeforeClose();
+    }
+    hydratingEntities = true;
+    try {
+      activeStress.value = await wailsBridge.getStressProfile(activeProject.value.id, profileID);
+      uiState.value.selectedStressByProject[activeProject.value.id] = profileID;
+      await persistUIState();
+    } catch (err) {
+      showError('LPOST // ERROR', err instanceof Error ? err.message : String(err));
+    } finally {
+      hydratingEntities = false;
+    }
+  }
+
+  // createStressProfile creates a new stress profile inside activeProject and activates it.
+  // Owner: Liliana Roksanne Diaz Maldonado
+  // Modified: 2026-12-01
+  async function createStressProfile(name: string, targetType = 'api', targetID = ''): Promise<void> {
+    if (!activeProject.value) return;
+    const defaultTarget = targetID || (targetType === 'flow' ? flowSummaries.value[0]?.id ?? '' : apiSummaries.value[0]?.id ?? '');
+    const created = await wailsBridge.createStressProfile(activeProject.value.id, name, targetType, defaultTarget);
+    uiState.value.selectedStressByProject[activeProject.value.id] = created.id;
+    await refreshActiveProjectEntities(activeApi.value?.id, activeFlow.value?.id, created.id);
+    await persistUIState();
+  }
+
+  // deleteStressProfile soft-deletes a stress profile from activeProject.
+  // Owner: Liliana Roksanne Diaz Maldonado
+  // Modified: 2026-12-01
+  async function deleteStressProfile(profileID: string): Promise<void> {
+    if (!activeProject.value) return;
+    await wailsBridge.deleteStressProfile(activeProject.value.id, profileID);
+    const keepStress = activeStress.value?.id === profileID ? undefined : activeStress.value?.id;
+    await refreshActiveProjectEntities(activeApi.value?.id, activeFlow.value?.id, keepStress);
+  }
+
+  // executeActiveStress runs the active stress profile in Go goroutines while streaming live metrics.
+  // Owner: Liliana Roksanne Diaz Maldonado
+  // Modified: 2026-12-01
+  async function executeActiveStress(): Promise<void> {
+    if (!activeStress.value || !activeProject.value) return;
+    executingStress.value = true;
+    liveStressTick.value = null;
+    liveStressTimeline.value = [];
+    lastStressResult.value = null;
+    const unsubscribe = wailsBridge.onStressMetrics((tick) => {
+      liveStressTick.value = tick;
+      liveStressTimeline.value = [...liveStressTimeline.value, tick].slice(-60);
+    });
+    try {
+      const res = await wailsBridge.executeStress(activeStress.value);
+      lastStressResult.value = res;
+      if (res.timeline && res.timeline.length > 0) {
+        liveStressTimeline.value = res.timeline.slice(-60);
+        liveStressTick.value = res.timeline[res.timeline.length - 1];
+      }
+      stressSummaries.value = await wailsBridge.listStressProfiles(activeProject.value.id);
+      executionHistory.value = await wailsBridge.listExecutionHistory(activeProject.value.id, '', 60);
+    } catch (err) {
+      showError('LPOST // STRESS ERROR', err instanceof Error ? err.message : String(err));
+    } finally {
+      unsubscribe();
+      executingStress.value = false;
+    }
+  }
+
+  // stopActiveStress cancels the currently running Go load engine.
+  // Owner: Liliana Roksanne Diaz Maldonado
+  // Modified: 2026-12-01
+  async function stopActiveStress(): Promise<void> {
+    await wailsBridge.stopStressRun();
+  }
+
+  // exportActiveStress returns formatted lpost.stress v1 JSON for activeStress.
+  // Owner: Liliana Roksanne Diaz Maldonado
+  // Modified: 2026-12-01
+  async function exportActiveStress(): Promise<string> {
+    if (!activeProject.value || !activeStress.value) return '';
+    return wailsBridge.exportStressJSON(activeProject.value.id, activeStress.value.id);
+  }
+
+  // importStress imports an lpost.stress v1 JSON bundle into activeProject.
+  // Owner: Liliana Roksanne Diaz Maldonado
+  // Modified: 2026-12-01
+  async function importStress(rawJSON: string, mode: ImportMode): Promise<StressImportResult> {
+    if (!activeProject.value) {
+      throw new Error('Select or create a project before importing lpost.stress');
+    }
+    const res = await wailsBridge.importStressJSON(activeProject.value.id, rawJSON, mode);
+    await refreshActiveProjectEntities(activeApi.value?.id, activeFlow.value?.id, res.profileId);
+    return res;
+  }
+
+  // exportActiveProject returns formatted lpost.project v1 JSON (including APIs and flows).
+  // Owner: Liliana Roksanne Diaz Maldonado
+  // Modified: 2026-12-01
+  async function exportActiveProject(): Promise<string> {
+    if (!activeProject.value) return '';
+    return wailsBridge.exportProjectJSON(activeProject.value.id);
+  }
+
+  // exportActiveApi returns formatted lpost.api v1 JSON with optional secret scrubbing.
+  // Owner: Liliana Roksanne Diaz Maldonado
+  // Modified: 2026-12-01
+  async function exportActiveApi(scrubSecrets = false): Promise<string> {
+    if (!activeProject.value || !activeApi.value) return '';
+    return wailsBridge.exportAPIJSON(activeProject.value.id, activeApi.value.id, scrubSecrets);
+  }
+
+  // exportActiveSchema returns standalone lpost.schema v1 JSON for activeApi.
+  // Owner: Liliana Roksanne Diaz Maldonado
+  // Modified: 2026-12-01
+  async function exportActiveSchema(): Promise<string> {
+    if (!activeProject.value || !activeApi.value) return '';
+    return wailsBridge.exportSchemaJSON(activeProject.value.id, activeApi.value.id);
+  }
+
+  // exportActiveFlow returns formatted lpost.flow v1 JSON with optional embedded APIs.
+  // Owner: Liliana Roksanne Diaz Maldonado
+  // Modified: 2026-12-01
+  async function exportActiveFlow(includeAPIs = true): Promise<string> {
+    if (!activeProject.value || !activeFlow.value) return '';
+    return wailsBridge.exportFlowJSON(activeProject.value.id, activeFlow.value.id, includeAPIs);
+  }
+
+  // exportRunSnapshot returns lpost.run v1 JSON for an execution history record.
+  // Owner: Liliana Roksanne Diaz Maldonado
+  // Modified: 2026-12-01
+  async function exportRunSnapshot(recordID: string): Promise<string> {
+    return wailsBridge.exportRunJSON(recordID);
+  }
+
+  // importProject applies name-based upsert or copy import and activates the resulting tab.
+  // Owner: Liliana Roksanne Diaz Maldonado
+  // Modified: 2026-12-01
+  async function importProject(rawJSON: string, mode: ImportMode): Promise<ImportResult> {
+    errorMessage.value = '';
+    const res = await wailsBridge.importProjectJSON(rawJSON, mode);
+    activeProject.value = res.project;
+    uiState.value.activeProjectId = res.projectId;
+    await refreshTabHeaders();
+    await refreshActiveProjectEntities();
+    await persistUIState();
+    return res;
+  }
+
+  // importApi imports an lpost.api v1 bundle into activeProject using upsert or copy mode.
+  // Owner: Liliana Roksanne Diaz Maldonado
+  // Modified: 2026-12-01
+  async function importApi(rawJSON: string, mode: ImportMode): Promise<APIImportResult> {
+    if (!activeProject.value) {
+      throw new Error('Select or create a project before importing lpost.api');
+    }
+    const res = await wailsBridge.importAPIJSON(activeProject.value.id, rawJSON, mode);
+    await refreshActiveProjectEntities(res.apiId, activeFlow.value?.id);
+    return res;
+  }
+
+  // importFlow imports an lpost.flow v1 bundle (auto-upserting embedded APIs) into activeProject.
+  // Owner: Liliana Roksanne Diaz Maldonado
+  // Modified: 2026-12-01
+  async function importFlow(rawJSON: string, mode: ImportMode): Promise<FlowImportResult> {
+    if (!activeProject.value) {
+      throw new Error('Select or create a project before importing lpost.flow');
+    }
+    const res = await wailsBridge.importFlowJSON(activeProject.value.id, rawJSON, mode);
+    await refreshActiveProjectEntities(activeApi.value?.id, res.flowId);
+    return res;
+  }
+
+  // importPostman converts a Postman Collection v2.1 JSON into LPost APIs.
+  // Owner: Liliana Roksanne Diaz Maldonado
+  // Modified: 2026-12-01
+  async function importPostman(rawJSON: string): Promise<PostmanImportResult> {
+    const targetProj = activeProject.value?.id ?? '';
+    const res = await wailsBridge.importPostmanCollection(targetProj, rawJSON);
+    await selectTab(res.projectId);
+    return res;
+  }
+
+  // setLanguage updates the persisted language preference ("auto" | "en" | "es").
+  // Owner: Liliana Roksanne Diaz Maldonado
+  // Modified: 2026-12-01
+  async function setLanguage(pref: string): Promise<void> {
+    const updated = await wailsBridge.setLanguagePreference(pref);
+    localeInfo.value = updated;
+    setActiveLocale(updated.effective);
+  }
+
+  // saveBootstrap encrypts and stores first-run credentials, base URL, and local server port.
+  // Owner: Liliana Roksanne Diaz Maldonado
+  // Modified: 2026-12-01
+  async function saveBootstrap(input: BootstrapInput): Promise<BootstrapStatus> {
+    const status = await wailsBridge.initializeBootstrap(input);
+    bootstrapStatus.value = status;
+    await refreshTabHeaders();
+    if (!activeProject.value && openTabs.value.length > 0) {
+      await selectTab(openTabs.value[0].id);
+    }
+    return status;
+  }
+
+  // refreshCloudDriveStatus fetches the latest redacted Cloud Drive backup status from Go.
+  // Owner: Liliana Roksanne Diaz Maldonado
+  // Modified: 2026-12-01
+  async function refreshCloudDriveStatus(): Promise<CloudDriveStatus> {
+    const st = await wailsBridge.getCloudDriveStatus();
+    cloudDriveStatus.value = st;
+    return st;
+  }
+
+  // saveDriveConfig persists Cloud Drive provider, OAuth Client ID/secret, and sync options encrypted locally.
+  // Owner: Liliana Roksanne Diaz Maldonado
+  // Modified: 2026-12-01
+  async function saveDriveConfig(input: CloudDriveConfigInput): Promise<CloudDriveStatus> {
+    const st = await wailsBridge.saveCloudDriveConfig(input);
+    cloudDriveStatus.value = st;
+    return st;
+  }
+
+  // loginDrive launches the OAuth 2.0 PKCE browser sign-in flow for Google Drive.
+  // Owner: Liliana Roksanne Diaz Maldonado
+  // Modified: 2026-12-01
+  async function loginDrive(): Promise<CloudDriveStatus> {
+    loggingInDrive.value = true;
+    try {
+      const st = await wailsBridge.loginCloudDrive();
+      cloudDriveStatus.value = st;
+      return st;
+    } finally {
+      loggingInDrive.value = false;
+    }
+  }
+
+  // disconnectDrive clears stored Cloud Drive OAuth tokens while keeping local projects intact.
+  // Owner: Liliana Roksanne Diaz Maldonado
+  // Modified: 2026-12-01
+  async function disconnectDrive(): Promise<CloudDriveStatus> {
+    const st = await wailsBridge.disconnectCloudDrive();
+    cloudDriveStatus.value = st;
+    return st;
+  }
+
+  // listDriveFolders queries browsable subfolders on the connected Cloud Drive.
+  // Owner: Liliana Roksanne Diaz Maldonado
+  // Modified: 2026-12-01
+  async function listDriveFolders(parentID = 'root', search = ''): Promise<CloudDriveFolder[]> {
+    return wailsBridge.listCloudDriveFolders(parentID, search);
+  }
+
+  // createDriveFolder creates a new folder inside parentID on the connected Cloud Drive.
+  // Owner: Liliana Roksanne Diaz Maldonado
+  // Modified: 2026-12-01
+  async function createDriveFolder(parentID: string, name: string): Promise<CloudDriveFolder> {
+    return wailsBridge.createCloudDriveFolder(parentID, name);
+  }
+
+  // selectDriveFolder sets the user-chosen Drive folder as the active backup destination.
+  // Owner: Liliana Roksanne Diaz Maldonado
+  // Modified: 2026-12-01
+  async function selectDriveFolder(folderID: string, folderName: string, folderPath: string): Promise<CloudDriveStatus> {
+    const st = await wailsBridge.selectCloudDriveFolder(folderID, folderName, folderPath);
+    cloudDriveStatus.value = st;
+    return st;
+  }
+
+  // detectDesktopCloudFolders scans mounted Google Drive (e.g. G:\Mi unidad), OneDrive, and Dropbox desktop folders.
+  // Owner: Liliana Roksanne Diaz Maldonado
+  // Modified: 2026-12-01
+  async function detectDesktopCloudFolders(): Promise<DetectedCloudFolder[]> {
+    return wailsBridge.detectDesktopCloudFolders();
+  }
+
+  // browseLocalBackupFolder opens the native OS directory picker for selecting a desktop cloud folder.
+  // Owner: Liliana Roksanne Diaz Maldonado
+  // Modified: 2026-12-01
+  async function browseLocalBackupFolder(defaultDir = ''): Promise<string> {
+    return wailsBridge.browseLocalBackupFolder(defaultDir);
+  }
+
+  // selectLocalBackupFolder binds a desktop cloud folder (such as G:\Mi unidad\lpost) for zero-OAuth backup.
+  // Owner: Liliana Roksanne Diaz Maldonado
+  // Modified: 2026-12-01
+  async function selectLocalBackupFolder(dirPath: string, autoSync: boolean, scrubSecrets: boolean): Promise<CloudDriveStatus> {
+    const st = await wailsBridge.selectLocalBackupFolder(dirPath, autoSync, scrubSecrets);
+    cloudDriveStatus.value = st;
+    return st;
+  }
+
+  // syncDriveNow flushes active drafts and runs a Drive backup/sync cycle, opening conflict resolution only when both sides diverged.
+  // Owner: Liliana Roksanne Diaz Maldonado
+  // Modified: 2026-12-01
+  async function syncDriveNow(direction: 'sync' | 'push' | 'pull' = 'sync'): Promise<SyncRunResult> {
+    await flushStateBeforeClose();
+    syncingDrive.value = true;
+    try {
+      const res = await wailsBridge.syncCloudDriveNow(direction);
+      lastSyncResult.value = res;
+      pendingSyncConflicts.value = res.conflicts ?? [];
+      cloudDriveStatus.value = await wailsBridge.getCloudDriveStatus();
+      if (res.downloaded.length > 0 || res.deletedLocal.length > 0) {
+        await refreshTabHeaders();
+        if (activeProject.value && openTabs.value.some((t) => t.id === activeProject.value?.id)) {
+          await selectTab(activeProject.value.id);
+        } else if (openTabs.value.length > 0) {
+          await selectTab(openTabs.value[0].id);
+        }
+      }
+      return res;
+    } finally {
+      syncingDrive.value = false;
+    }
+  }
+
+  // resolveSyncConflicts applies the user's per-project local/remote resolution choices and reloads updated projects.
+  // Owner: Liliana Roksanne Diaz Maldonado
+  // Modified: 2026-12-01
+  async function resolveSyncConflicts(resolutions: Record<string, 'local' | 'remote' | 'skip'>): Promise<SyncRunResult> {
+    await flushStateBeforeClose();
+    syncingDrive.value = true;
+    try {
+      const res = await wailsBridge.syncCloudDriveWithResolutions('sync', resolutions);
+      lastSyncResult.value = res;
+      pendingSyncConflicts.value = res.conflicts ?? [];
+      cloudDriveStatus.value = await wailsBridge.getCloudDriveStatus();
+      if (res.downloaded.length > 0 || res.deletedLocal.length > 0) {
+        await refreshTabHeaders();
+        if (activeProject.value && openTabs.value.some((t) => t.id === activeProject.value?.id)) {
+          await selectTab(activeProject.value.id);
+        } else if (openTabs.value.length > 0) {
+          await selectTab(openTabs.value[0].id);
+        }
+      }
+      return res;
+    } finally {
+      syncingDrive.value = false;
+    }
+  }
+
+  // clearHttpLogs resets the live bottom HTTP debug console entries.
+  // Owner: Liliana Roksanne Diaz Maldonado
+  // Modified: 2026-12-01
+  function clearHttpLogs(): void {
+    httpLogs.value = [];
+    selectedHttpLogId.value = '';
+  }
+
+  // dismissSyncConflicts closes the conflict resolution modal without modifying either side.
+  // Owner: Liliana Roksanne Diaz Maldonado
+  // Modified: 2026-12-01
+  function dismissSyncConflicts(): void {
+    pendingSyncConflicts.value = [];
+  }
+
+  return {
+    appInfo,
+    localeInfo,
+    bootstrapStatus,
+    cloudDriveStatus,
+    syncingDrive,
+    loggingInDrive,
+    lastSyncResult,
+    pendingSyncConflicts,
+    httpLogs,
+    httpLogOpen,
+    selectedHttpLogId,
+    clearHttpLogs,
+    dashboardAnalytics,
+    loadingAnalytics,
+    uiState,
+    dialog,
+    openTabs,
+    allProjects,
+    closedProjects,
+    activeProject,
+    apiSummaries,
+    existingFolders,
+    activeApi,
+    copiedApiDraft,
+    lastRun,
+    executionHistory,
+    executing,
+    savingApi,
+    flowSummaries,
+    activeFlow,
+    lastFlowRun,
+    lastFlowBatch,
+    executingFlow,
+    savingFlow,
+    stressSummaries,
+    activeStress,
+    liveStressTick,
+    liveStressTimeline,
+    lastStressResult,
+    executingStress,
+    savingStress,
+    lastDBPrompt,
+    effectiveBaseUrl,
+    loading,
+    errorMessage,
+    showImportExportModal,
+    showAboutModal,
+    showBootstrapModal,
+    showDriveBackupModal,
+    showSettingsTab,
+    sidebarCollapsed,
+    editorExpanded,
+    openSettingsTab,
+    refreshCloudDriveStatus,
+    saveDriveConfig,
+    loginDrive,
+    disconnectDrive,
+    listDriveFolders,
+    createDriveFolder,
+    selectDriveFolder,
+    detectDesktopCloudFolders,
+    browseLocalBackupFolder,
+    selectLocalBackupFolder,
+    syncDriveNow,
+    resolveSyncConflicts,
+    dismissSyncConflicts,
+    persistUIState,
+    setActiveSection,
+    setRequestTab,
+    setResponseTab,
+    setDBPromptPrefs,
+    showError,
+    showInfo,
+    askConfirm,
+    resolveDialog,
+    flushStateBeforeClose,
+    isFolderCollapsed,
+    toggleFolderCollapsed,
+    getFolderOrder,
+    saveFolderOrder,
+    reorderProjectApis,
+    setThemeMode,
+    toggleThemeMode,
+    toggleMidiSound,
+    loadDashboardAnalytics,
+    saveProjectGlobalAuth,
+    copyApiDefinition,
+    pasteCopiedApi,
+    copySchemaFieldsToTarget,
+    initialize,
+    selectTab,
+    createProject,
+    renameProject,
+    closeTab,
+    selectBaseUrl,
+    saveEnvironment,
+    renameEnvironment,
+    removeEnvironment,
+    selectApi,
+    createApi,
+    saveActiveApi,
+    duplicateApi,
+    renameApi,
+    deleteApi,
+    deleteFolder,
+    executeActiveApi,
+    restoreHistoryRun,
+    clearHistory,
+    selectFlow,
+    createFlow,
+    saveActiveFlow,
+    renameFlow,
+    deleteFlow,
+    executeActiveFlow,
+    executeActiveFlowBatch,
+    selectStressProfile,
+    createStressProfile,
+    deleteStressProfile,
+    executeActiveStress,
+    stopActiveStress,
+    exportActiveStress,
+    importStress,
+    generateDBPrompt,
+    exportActiveProject,
+    exportActiveApi,
+    exportActiveSchema,
+    exportActiveFlow,
+    exportRunSnapshot,
+    importProject,
+    importApi,
+    importFlow,
+    importPostman,
+    setLanguage,
+    saveBootstrap,
+  };
+});

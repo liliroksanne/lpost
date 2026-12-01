@@ -1,0 +1,29 @@
+# Owner: Liliana Roksanne Diaz Maldonado
+# Modified: 2026-12-01
+
+# Build artifacts
+build/bin/
+dist/
+*.exe
+lpost
+
+# Local runtime state & encrypted secrets
+.lpost-state/
+data/
+logs/
+*.db
+*.db-wal
+*.db-shm
+*.key
+*.enc
+
+# Frontend dependencies & build output
+frontend/node_modules/
+frontend/dist/
+frontend/wailsjs/
+
+# OS & editor clutter
+.DS_Store
+Thumbs.db
+.vscode/
+.idea/

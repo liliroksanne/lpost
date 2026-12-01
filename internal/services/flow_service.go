@@ -1,0 +1,895 @@
+// Package services implements Phase 3 visual block workflow execution, variable extraction, conditional branching, batch runs, and lpost.flow portability.
+// Owner: Liliana Roksanne Diaz Maldonado
+// Modified: 2026-12-01
+package services
+
+import (
+	"encoding/csv"
+	"encoding/json"
+	"errors"
+	"fmt"
+	"strconv"
+	"strings"
+	"sync/atomic"
+	"time"
+
+	"lpost/internal/models"
+	"lpost/internal/repositories"
+)
+
+// FlowService orchestrates workflow CRUD, parameterized execution, batch scenario runs, and lpost.flow import/export.
+// Owner: Liliana Roksanne Diaz Maldonado
+// Modified: 2026-12-01
+type FlowService struct {
+	flowRepo    *repositories.FlowRepository
+	apiRepo     *repositories.APIRepository
+	projectRepo *repositories.ProjectRepository
+	apiSvc      *APIService
+	logger      *LoggerService
+}
+
+// NewFlowService constructs a FlowService wired to Phase 2 API execution and Phase 3 flow persistence.
+// Owner: Liliana Roksanne Diaz Maldonado
+// Modified: 2026-12-01
+func NewFlowService(
+	flowRepo *repositories.FlowRepository,
+	apiRepo *repositories.APIRepository,
+	projectRepo *repositories.ProjectRepository,
+	apiSvc *APIService,
+	logger *LoggerService,
+) *FlowService {
+	return &FlowService{
+		flowRepo:    flowRepo,
+		apiRepo:     apiRepo,
+		projectRepo: projectRepo,
+		apiSvc:      apiSvc,
+		logger:      logger,
+	}
+}
+
+// ListFlows returns lightweight workflow headers strictly for the active project.
+// Owner: Liliana Roksanne Diaz Maldonado
+// Modified: 2026-12-01
+func (s *FlowService) ListFlows(projectID string) ([]models.FlowSummary, error) {
+	projID := models.SlugifyName(projectID)
+	if projID == "" {
+		return nil, errors.New("project id is required")
+	}
+	return s.flowRepo.ListFlowSummaries(projID)
+}
+
+// GetFlow hydrates a single workflow definition from SQLite.
+// Owner: Liliana Roksanne Diaz Maldonado
+// Modified: 2026-12-01
+func (s *FlowService) GetFlow(projectID, flowID string) (*models.FlowDefinition, error) {
+	projID := models.SlugifyName(projectID)
+	id := models.SlugifyName(flowID)
+	if projID == "" || id == "" {
+		return nil, errors.New("project id and flow id are required")
+	}
+	return s.flowRepo.GetFlow(projID, id)
+}
+
+// CreateFlow creates a new visual workflow uniquely identified by normalized name inside projectID.
+// Owner: Liliana Roksanne Diaz Maldonado
+// Modified: 2026-12-01
+func (s *FlowService) CreateFlow(projectID, name, description string) (*models.FlowDefinition, error) {
+	projID := models.SlugifyName(projectID)
+	cleanName := strings.TrimSpace(name)
+	flowID := models.SlugifyName(cleanName)
+	if projID == "" || flowID == "" {
+		return nil, errors.New("project id and valid workflow name are required")
+	}
+	exists, err := s.flowRepo.FlowExists(projID, flowID)
+	if err != nil {
+		return nil, err
+	}
+	if exists {
+		return nil, fmt.Errorf("workflow %q (%s) already exists in project %q", cleanName, flowID, projID)
+	}
+
+	flow := &models.FlowDefinition{
+		ID:             flowID,
+		ProjectID:      projID,
+		Name:           cleanName,
+		Description:    strings.TrimSpace(description),
+		InputParams:    []models.FlowInputParam{},
+		Blocks:         []models.FlowBlock{},
+		BatchScenarios: []models.BatchScenarioRow{},
+	}
+	if err := s.flowRepo.UpsertFlow(flow); err != nil {
+		return nil, err
+	}
+	return s.flowRepo.GetFlow(projID, flowID)
+}
+
+// SaveFlow persists edits to a workflow definition in SQLite.
+// Owner: Liliana Roksanne Diaz Maldonado
+// Modified: 2026-12-01
+func (s *FlowService) SaveFlow(flow models.FlowDefinition) (*models.FlowDefinition, error) {
+	projID := models.SlugifyName(flow.ProjectID)
+	cleanName := strings.TrimSpace(flow.Name)
+	flowID := models.SlugifyName(flow.ID)
+	if flowID == "" {
+		flowID = models.SlugifyName(cleanName)
+	}
+	if projID == "" || flowID == "" {
+		return nil, errors.New("project id and workflow name are required")
+	}
+	flow.ProjectID = projID
+	flow.ID = flowID
+	if cleanName == "" {
+		flow.Name = flowID
+	} else {
+		flow.Name = cleanName
+	}
+	if err := s.flowRepo.UpsertFlow(&flow); err != nil {
+		return nil, err
+	}
+	return s.flowRepo.GetFlow(projID, flowID)
+}
+
+// RenameFlow updates a workflow's display name and canonical name-ID atomically.
+// Owner: Liliana Roksanne Diaz Maldonado
+// Modified: 2026-12-01
+func (s *FlowService) RenameFlow(projectID, oldID, newName string) (*models.FlowDefinition, error) {
+	projID := models.SlugifyName(projectID)
+	oldCanonical := models.SlugifyName(oldID)
+	cleanName := strings.TrimSpace(newName)
+	newCanonical := models.SlugifyName(cleanName)
+	if projID == "" || oldCanonical == "" || newCanonical == "" {
+		return nil, errors.New("project id, source flow id, and new flow name are required")
+	}
+	if err := s.flowRepo.RenameFlow(projID, oldCanonical, newCanonical, cleanName); err != nil {
+		return nil, err
+	}
+	return s.flowRepo.GetFlow(projID, newCanonical)
+}
+
+// DeleteFlow soft-deletes a workflow from SQLite.
+// Owner: Liliana Roksanne Diaz Maldonado
+// Modified: 2026-12-01
+func (s *FlowService) DeleteFlow(projectID, flowID string) error {
+	return s.flowRepo.SoftDeleteFlow(models.SlugifyName(projectID), models.SlugifyName(flowID))
+}
+
+// ExecuteFlow loads and runs a saved workflow end-to-end with runtime parameter and Base URL overrides.
+// Owner: Liliana Roksanne Diaz Maldonado
+// Modified: 2026-12-01
+func (s *FlowService) ExecuteFlow(
+	projectID string,
+	flowID string,
+	envOverride string,
+	baseURLOverride string,
+	varOverrides map[string]string,
+) (*models.FlowRunResult, error) {
+	projID := models.SlugifyName(projectID)
+	project, err := s.projectRepo.GetProjectByID(projID)
+	if err != nil {
+		return nil, err
+	}
+	flow, err := s.GetFlow(projID, flowID)
+	if err != nil {
+		return nil, err
+	}
+	return s.ExecuteFlowDefinition(project, flow, envOverride, baseURLOverride, varOverrides, "")
+}
+
+// ExecuteFlowDefinition executes a workflow definition in memory without altering saved defaults.
+// Owner: Liliana Roksanne Diaz Maldonado
+// Modified: 2026-12-01
+func (s *FlowService) ExecuteFlowDefinition(
+	project *models.Project,
+	flow *models.FlowDefinition,
+	envOverride string,
+	baseURLOverride string,
+	varOverrides map[string]string,
+	scenarioName string,
+) (*models.FlowRunResult, error) {
+	if project == nil || flow == nil {
+		return nil, errors.New("project and workflow definition are required")
+	}
+
+	_, resolvedBaseURL, baseVars := s.apiSvc.resolveRuntimeEnv(project, envOverride, baseURLOverride)
+	vars := make(map[string]string, len(baseVars)+len(flow.InputParams)+len(varOverrides))
+	for k, v := range baseVars {
+		vars[k] = v
+	}
+	for _, p := range flow.InputParams {
+		if strings.TrimSpace(p.Name) != "" {
+			vars[strings.TrimSpace(p.Name)] = p.DefaultValue
+		}
+	}
+	cleanOverrides := make(map[string]string, len(varOverrides))
+	for k, v := range varOverrides {
+		key := strings.TrimSpace(k)
+		if key != "" {
+			vars[key] = v
+			cleanOverrides[key] = v
+		}
+	}
+
+	blockIndexByID := make(map[string]int, len(flow.Blocks))
+	for i, blk := range flow.Blocks {
+		blockIndexByID[blk.ID] = i
+	}
+
+	started := time.Now()
+	steps := make([]models.FlowStepTrace, 0, len(flow.Blocks))
+	lastHTTPStatus := 0
+	lastRespBody := ""
+	flowSuccess := true
+	flowErr := ""
+
+	maxSteps := len(flow.Blocks)*3 + 10
+	idx := 0
+	executedCount := 0
+
+	for idx < len(flow.Blocks) {
+		if executedCount >= maxSteps {
+			flowSuccess = false
+			flowErr = "workflow exceeded maximum step jump limit"
+			break
+		}
+		executedCount++
+		blk := flow.Blocks[idx]
+
+		if !blk.Enabled {
+			steps = append(steps, models.FlowStepTrace{
+				BlockID:   blk.ID,
+				BlockType: blk.Type,
+				Label:     blk.Label,
+				APIID:     blk.APIID,
+				Status:    "skipped",
+			})
+			idx++
+			continue
+		}
+
+		switch strings.ToLower(strings.TrimSpace(blk.Type)) {
+		case "api":
+			step, rec, err := s.executeAPIBlock(project, blk, envOverride, baseURLOverride, vars)
+			steps = append(steps, step)
+			if err != nil {
+				flowSuccess = false
+				flowErr = err.Error()
+				idx = len(flow.Blocks)
+				continue
+			}
+			lastHTTPStatus = rec.StatusCode
+			lastRespBody = rec.ResponseBody
+			vars["lastStatus"] = strconv.Itoa(lastHTTPStatus)
+			for k, v := range step.ExtractedVariables {
+				vars[k] = v
+			}
+			if step.Status == "failed" {
+				flowSuccess = false
+				if flowErr == "" {
+					flowErr = step.Error
+				}
+			}
+			idx++
+
+		case "condition":
+			step, nextIdx, stop, stopSuccess, stopErr := s.executeConditionBlock(
+				blk, idx, lastHTTPStatus, lastRespBody, vars, blockIndexByID,
+			)
+			steps = append(steps, step)
+			if stop {
+				if !stopSuccess {
+					flowSuccess = false
+					flowErr = stopErr
+				}
+				idx = len(flow.Blocks)
+				continue
+			}
+			idx = nextIdx
+
+		default:
+			steps = append(steps, models.FlowStepTrace{
+				BlockID:   blk.ID,
+				BlockType: blk.Type,
+				Label:     blk.Label,
+				Status:    "failed",
+				Error:     fmt.Sprintf("unsupported block type %q", blk.Type),
+			})
+			flowSuccess = false
+			flowErr = fmt.Sprintf("unsupported block type %q", blk.Type)
+			idx = len(flow.Blocks)
+		}
+	}
+
+	result := &models.FlowRunResult{
+		RunID:          fmt.Sprintf("flow-%d-%d", time.Now().UTC().UnixNano(), atomic.AddUint64(&executionIDSeq, 1)),
+		ScenarioName:   scenarioName,
+		ProjectID:      project.ID,
+		FlowID:         flow.ID,
+		FlowName:       flow.Name,
+		BaseURL:        resolvedBaseURL,
+		Success:        flowSuccess,
+		TotalLatencyMs: time.Since(started).Milliseconds(),
+		InputOverrides: cleanOverrides,
+		FinalVariables: redactStringMap(vars),
+		Steps:          steps,
+		Error:          flowErr,
+		ExecutedAt:     time.Now().UTC().Format(time.RFC3339Nano),
+	}
+
+	if s.logger != nil {
+		s.logger.LogEvent("info", "flow.execute", map[string]any{
+			"projectId":  project.ID,
+			"flowId":     flow.ID,
+			"scenario":   scenarioName,
+			"success":    result.Success,
+			"stepsCount": len(result.Steps),
+			"latencyMs":  result.TotalLatencyMs,
+		})
+		if !result.Success {
+			s.logger.WriteFailureSnapshot("flow.execute", project.ID, resolvedBaseURL, errors.New(flowErr), map[string]any{
+				"flowId": flow.ID,
+				"steps":  result.Steps,
+			})
+		}
+	}
+
+	return result, nil
+}
+
+// executeAPIBlock resolves the referenced API template, applies overrides/variables, executes HTTP, and extracts outputs.
+// Owner: Liliana Roksanne Diaz Maldonado
+// Modified: 2026-12-01
+func (s *FlowService) executeAPIBlock(
+	project *models.Project,
+	blk models.FlowBlock,
+	envOverride string,
+	baseURLOverride string,
+	vars map[string]string,
+) (models.FlowStepTrace, *models.ExecutionRecord, error) {
+	trace := models.FlowStepTrace{
+		BlockID:            blk.ID,
+		BlockType:          "api",
+		Label:              blk.Label,
+		APIID:              blk.APIID,
+		ExtractedVariables: map[string]string{},
+	}
+
+	apiDef, err := s.apiRepo.GetAPI(project.ID, models.SlugifyName(blk.APIID))
+	if err != nil {
+		trace.Status = "failed"
+		trace.Error = fmt.Sprintf("referenced API %q not found: %v", blk.APIID, err)
+		return trace, nil, errors.New(trace.Error)
+	}
+
+	// Build an isolated copy of the API template so runtime overrides never mutate persisted API records.
+	execAPI := *apiDef
+	execAPI.Headers = append([]models.KeyValueItem{}, apiDef.Headers...)
+	execAPI.QueryParams = append([]models.KeyValueItem{}, apiDef.QueryParams...)
+
+	for k, v := range blk.HeaderOverrides {
+		execAPI.Headers = upsertKV(execAPI.Headers, k, InterpolateTemplate(v, vars))
+	}
+	for k, v := range blk.QueryOverrides {
+		execAPI.QueryParams = upsertKV(execAPI.QueryParams, k, InterpolateTemplate(v, vars))
+	}
+
+	execAPI.Path = InterpolateTemplate(execAPI.Path, vars)
+	for i := range execAPI.Headers {
+		execAPI.Headers[i].Value = InterpolateTemplate(execAPI.Headers[i].Value, vars)
+	}
+	for i := range execAPI.QueryParams {
+		execAPI.QueryParams[i].Value = InterpolateTemplate(execAPI.QueryParams[i].Value, vars)
+	}
+
+	interpolatedBody := InterpolateTemplate(execAPI.RawBody, vars)
+	if len(blk.BodyOverrides) > 0 {
+		interpolatedBody = applyJSONOverrides(interpolatedBody, blk.BodyOverrides, vars)
+	}
+	execAPI.RawBody = interpolatedBody
+
+	rec, err := s.apiSvc.ExecuteDefinition(project, &execAPI, envOverride, baseURLOverride)
+	if err != nil {
+		trace.Status = "failed"
+		trace.Error = err.Error()
+		return trace, nil, err
+	}
+
+	trace.HTTPStatus = rec.StatusCode
+	trace.LatencyMs = rec.LatencyMs
+	trace.ResolvedURL = rec.ResolvedURL
+	if len(rec.ResponseBody) > 400 {
+		trace.ResponseSnippet = rec.ResponseBody[:400] + "..."
+	} else {
+		trace.ResponseSnippet = rec.ResponseBody
+	}
+
+	for _, ext := range blk.Extractors {
+		varName := strings.TrimSpace(ext.VariableName)
+		if varName == "" || strings.TrimSpace(ext.JSONPath) == "" {
+			continue
+		}
+		if val, ok := ExtractJSONPathString(rec.ResponseBody, ext.JSONPath); ok {
+			trace.ExtractedVariables[varName] = val
+		}
+	}
+
+	if rec.Error != "" {
+		trace.Status = "failed"
+		trace.Error = rec.Error
+	} else if !rec.AssertionsPass {
+		trace.Status = "failed"
+		trace.Error = fmt.Sprintf("API %q assertions failed (HTTP %d)", execAPI.Name, rec.StatusCode)
+	} else {
+		trace.Status = "passed"
+	}
+
+	return trace, rec, nil
+}
+
+// executeConditionBlock evaluates a visual If/Else rule and determines the next step index or early stop.
+// Owner: Liliana Roksanne Diaz Maldonado
+// Modified: 2026-12-01
+func (s *FlowService) executeConditionBlock(
+	blk models.FlowBlock,
+	currentIdx int,
+	lastHTTPStatus int,
+	lastRespBody string,
+	vars map[string]string,
+	blockIndexByID map[string]int,
+) (models.FlowStepTrace, int, bool, bool, string) {
+	trace := models.FlowStepTrace{
+		BlockID:   blk.ID,
+		BlockType: "condition",
+		Label:     blk.Label,
+		Status:    "passed",
+	}
+
+	if blk.Condition == nil {
+		return trace, currentIdx + 1, false, true, ""
+	}
+	cond := blk.Condition
+
+	leftVal := resolveConditionOperand(cond.LeftOperand, lastHTTPStatus, lastRespBody, vars)
+	rightVal := InterpolateTemplate(cond.RightValue, vars)
+	matched := evaluateConditionOp(leftVal, cond.Operator, rightVal)
+	trace.ConditionResult = &matched
+
+	action := strings.TrimSpace(cond.OnFalse)
+	if matched {
+		action = strings.TrimSpace(cond.OnTrue)
+	}
+	if action == "" {
+		action = "continue"
+	}
+	trace.BranchAction = action
+
+	switch {
+	case action == "continue":
+		return trace, currentIdx + 1, false, true, ""
+	case action == "stop_success":
+		return trace, currentIdx + 1, true, true, ""
+	case action == "stop_fail":
+		trace.Status = "failed"
+		reason := fmt.Sprintf("condition %q triggered stop_fail (left=%q %s right=%q)", blk.Label, leftVal, cond.Operator, rightVal)
+		trace.Error = reason
+		return trace, currentIdx + 1, true, false, reason
+	case strings.HasPrefix(action, "jump:"):
+		targetID := strings.TrimPrefix(action, "jump:")
+		if nextIdx, ok := blockIndexByID[targetID]; ok {
+			return trace, nextIdx, false, true, ""
+		}
+		trace.Status = "failed"
+		reason := fmt.Sprintf("jump target block %q not found", targetID)
+		trace.Error = reason
+		return trace, currentIdx + 1, true, false, reason
+	default:
+		return trace, currentIdx + 1, false, true, ""
+	}
+}
+
+// ExecuteBatch runs a workflow sequentially across multiple parameter scenario rows and summarizes pass/fail.
+// Owner: Liliana Roksanne Diaz Maldonado
+// Modified: 2026-12-01
+func (s *FlowService) ExecuteBatch(
+	projectID string,
+	flowID string,
+	envOverride string,
+	baseURLOverride string,
+	scenarios []models.BatchScenarioRow,
+) (*models.FlowBatchRunResult, error) {
+	projID := models.SlugifyName(projectID)
+	project, err := s.projectRepo.GetProjectByID(projID)
+	if err != nil {
+		return nil, err
+	}
+	flow, err := s.GetFlow(projID, flowID)
+	if err != nil {
+		return nil, err
+	}
+	if len(scenarios) == 0 {
+		scenarios = flow.BatchScenarios
+	}
+
+	batch := &models.FlowBatchRunResult{
+		ProjectID:  project.ID,
+		FlowID:     flow.ID,
+		FlowName:   flow.Name,
+		Results:    make([]models.FlowRunResult, 0, len(scenarios)),
+		ExecutedAt: time.Now().UTC().Format(time.RFC3339Nano),
+	}
+
+	for idx, row := range scenarios {
+		if !row.Enabled {
+			continue
+		}
+		name := strings.TrimSpace(row.Name)
+		if name == "" {
+			name = fmt.Sprintf("Case #%d", idx+1)
+		}
+		runRes, err := s.ExecuteFlowDefinition(project, flow, envOverride, baseURLOverride, row.Variables, name)
+		if err != nil {
+			batch.TotalCases++
+			batch.FailedCases++
+			batch.Results = append(batch.Results, models.FlowRunResult{
+				ScenarioName: name,
+				ProjectID:    project.ID,
+				FlowID:       flow.ID,
+				FlowName:     flow.Name,
+				Success:      false,
+				Error:        err.Error(),
+				ExecutedAt:   time.Now().UTC().Format(time.RFC3339Nano),
+			})
+			continue
+		}
+		batch.TotalCases++
+		if runRes.Success {
+			batch.PassedCases++
+		} else {
+			batch.FailedCases++
+		}
+		batch.Results = append(batch.Results, *runRes)
+	}
+
+	return batch, nil
+}
+
+// ParseBatchScenarios parses a JSON array of variable objects or CSV table into BatchScenarioRow items.
+// Owner: Liliana Roksanne Diaz Maldonado
+// Modified: 2026-12-01
+func ParseBatchScenarios(raw string) ([]models.BatchScenarioRow, error) {
+	trimmed := strings.TrimSpace(raw)
+	if trimmed == "" {
+		return nil, errors.New("batch scenario input is empty")
+	}
+	if strings.HasPrefix(trimmed, "[") {
+		var rows []map[string]any
+		if err := json.Unmarshal([]byte(trimmed), &rows); err != nil {
+			return nil, fmt.Errorf("parse json batch scenarios: %w", err)
+		}
+		out := make([]models.BatchScenarioRow, 0, len(rows))
+		for i, r := range rows {
+			vars := make(map[string]string, len(r))
+			name := fmt.Sprintf("Row %d", i+1)
+			for k, v := range r {
+				strVal := stringifyJSONValue(v)
+				if strings.EqualFold(k, "_name") || strings.EqualFold(k, "scenario") {
+					name = strVal
+					continue
+				}
+				vars[k] = strVal
+			}
+			out = append(out, models.BatchScenarioRow{Name: name, Variables: vars, Enabled: true})
+		}
+		return out, nil
+	}
+
+	reader := csv.NewReader(strings.NewReader(trimmed))
+	records, err := reader.ReadAll()
+	if err != nil {
+		return nil, fmt.Errorf("parse csv batch scenarios: %w", err)
+	}
+	if len(records) < 2 {
+		return nil, errors.New("csv batch requires header row plus at least one data row")
+	}
+	headers := records[0]
+	out := make([]models.BatchScenarioRow, 0, len(records)-1)
+	for i := 1; i < len(records); i++ {
+		vars := make(map[string]string, len(headers))
+		name := fmt.Sprintf("Case %d", i)
+		for colIdx, h := range headers {
+			if colIdx >= len(records[i]) {
+				continue
+			}
+			key := strings.TrimSpace(h)
+			val := strings.TrimSpace(records[i][colIdx])
+			if strings.EqualFold(key, "scenario") || strings.EqualFold(key, "_name") {
+				if val != "" {
+					name = val
+				}
+				continue
+			}
+			if key != "" {
+				vars[key] = val
+			}
+		}
+		out = append(out, models.BatchScenarioRow{Name: name, Variables: vars, Enabled: true})
+	}
+	return out, nil
+}
+
+// ExportFlowJSON serializes a workflow as lpost.flow v1 JSON, optionally embedding referenced API definitions.
+// Owner: Liliana Roksanne Diaz Maldonado
+// Modified: 2026-12-01
+func (s *FlowService) ExportFlowJSON(projectID, flowID string, includeAPIs bool) (string, error) {
+	flow, err := s.GetFlow(projectID, flowID)
+	if err != nil {
+		return "", err
+	}
+
+	var embedded []models.APIDefinition
+	if includeAPIs {
+		seen := map[string]bool{}
+		for _, blk := range flow.Blocks {
+			if blk.Type != "api" || blk.APIID == "" || seen[blk.APIID] {
+				continue
+			}
+			seen[blk.APIID] = true
+			if apiDef, gErr := s.apiRepo.GetAPI(flow.ProjectID, models.SlugifyName(blk.APIID)); gErr == nil {
+				embedded = append(embedded, *apiDef)
+			}
+		}
+	}
+
+	bundle := models.FlowExportBundle{
+		Kind:          models.KindFlow,
+		SchemaVersion: models.SchemaVersion,
+		ExportedAt:    time.Now().UTC().Format(time.RFC3339),
+		Attribution:   fmt.Sprintf("%s by %s", models.AppName, models.AppOwner),
+		Flow:          *flow,
+		EmbeddedAPIs:  embedded,
+	}
+	raw, err := json.MarshalIndent(bundle, "", "  ")
+	if err != nil {
+		return "", err
+	}
+	return string(raw), nil
+}
+
+// ImportFlowJSON imports an lpost.flow v1 bundle, auto-upserting any embedded APIs and applying upsert/copy mode.
+// Owner: Liliana Roksanne Diaz Maldonado
+// Modified: 2026-12-01
+func (s *FlowService) ImportFlowJSON(projectID, rawJSON string, mode models.ImportMode) (*models.FlowImportResult, error) {
+	projID := models.SlugifyName(projectID)
+	if projID == "" {
+		return nil, errors.New("project id is required")
+	}
+	if mode == "" {
+		mode = models.ImportModeUpsert
+	}
+
+	var bundle models.FlowExportBundle
+	if err := json.Unmarshal([]byte(rawJSON), &bundle); err != nil {
+		return nil, fmt.Errorf("parse lpost.flow json: %w", err)
+	}
+	if bundle.Kind != models.KindFlow {
+		return nil, fmt.Errorf("unsupported bundle kind %q: expected %q", bundle.Kind, models.KindFlow)
+	}
+	if bundle.SchemaVersion != models.SchemaVersion {
+		return nil, fmt.Errorf("unsupported schemaVersion %d", bundle.SchemaVersion)
+	}
+
+	upsertedAPIs := 0
+	for _, apiDef := range bundle.EmbeddedAPIs {
+		apiCopy := apiDef
+		apiCopy.ProjectID = projID
+		if apiCopy.ID == "" {
+			apiCopy.ID = models.SlugifyName(apiCopy.Name)
+		}
+		if apiCopy.ID == "" {
+			continue
+		}
+		if err := s.apiRepo.UpsertAPI(&apiCopy); err != nil {
+			return nil, err
+		}
+		upsertedAPIs++
+	}
+
+	flowName := strings.TrimSpace(bundle.Flow.Name)
+	if flowName == "" {
+		flowName = strings.TrimSpace(bundle.Flow.ID)
+	}
+	flowID := models.SlugifyName(flowName)
+	if flowID == "" {
+		return nil, errors.New("imported flow must have a valid name or id")
+	}
+
+	exists, err := s.flowRepo.FlowExists(projID, flowID)
+	if err != nil {
+		return nil, err
+	}
+
+	action := "created"
+	if exists {
+		if mode == models.ImportModeCopy {
+			flowID, flowName, err = s.allocateCopyFlowName(projID, flowID, flowName)
+			if err != nil {
+				return nil, err
+			}
+			action = "copied"
+		} else {
+			action = "updated"
+		}
+	}
+
+	target := bundle.Flow
+	target.ProjectID = projID
+	target.ID = flowID
+	target.Name = flowName
+	if err := s.flowRepo.UpsertFlow(&target); err != nil {
+		return nil, err
+	}
+	saved, err := s.flowRepo.GetFlow(projID, flowID)
+	if err != nil {
+		return nil, err
+	}
+	return &models.FlowImportResult{
+		Action:           action,
+		FlowID:           saved.ID,
+		UpsertedAPICount: upsertedAPIs,
+		Flow:             *saved,
+	}, nil
+}
+
+// allocateCopyFlowName appends -copy suffixes until a unique flow ID within projectID is found.
+// Owner: Liliana Roksanne Diaz Maldonado
+// Modified: 2026-12-01
+func (s *FlowService) allocateCopyFlowName(projectID, baseID, baseName string) (string, string, error) {
+	candID := baseID + "-copy"
+	candName := baseName + " Copy"
+	for i := 2; ; i++ {
+		exists, err := s.flowRepo.FlowExists(projectID, candID)
+		if err != nil {
+			return "", "", err
+		}
+		if !exists {
+			return candID, candName, nil
+		}
+		candID = fmt.Sprintf("%s-copy-%d", baseID, i)
+		candName = fmt.Sprintf("%s Copy %d", baseName, i)
+	}
+}
+
+// resolveConditionOperand extracts a runtime string for status, JSONPath, or variable operands.
+// Owner: Liliana Roksanne Diaz Maldonado
+// Modified: 2026-12-01
+func resolveConditionOperand(operand string, lastHTTPStatus int, lastRespBody string, vars map[string]string) string {
+	trimmed := strings.TrimSpace(operand)
+	if strings.EqualFold(trimmed, "status") || strings.EqualFold(trimmed, "{{status}}") {
+		return strconv.Itoa(lastHTTPStatus)
+	}
+	if strings.HasPrefix(trimmed, "$.") {
+		if val, ok := ExtractJSONPathString(lastRespBody, trimmed); ok {
+			return val
+		}
+		return ""
+	}
+	if strings.Contains(trimmed, "{{") {
+		return InterpolateTemplate(trimmed, vars)
+	}
+	if val, ok := vars[trimmed]; ok {
+		return val
+	}
+	return trimmed
+}
+
+// evaluateConditionOp evaluates visual conditional operators cleanly.
+// Owner: Liliana Roksanne Diaz Maldonado
+// Modified: 2026-12-01
+func evaluateConditionOp(left, op, right string) bool {
+	switch strings.ToLower(strings.TrimSpace(op)) {
+	case "eq", "==":
+		return left == right
+	case "neq", "!=":
+		return left != right
+	case "contains":
+		return strings.Contains(left, right)
+	case "not_empty":
+		return strings.TrimSpace(left) != ""
+	case "empty":
+		return strings.TrimSpace(left) == ""
+	case "gt", ">":
+		lf, lErr := strconv.ParseFloat(left, 64)
+		rf, rErr := strconv.ParseFloat(right, 64)
+		return lErr == nil && rErr == nil && lf > rf
+	case "lt", "<":
+		lf, lErr := strconv.ParseFloat(left, 64)
+		rf, rErr := strconv.ParseFloat(right, 64)
+		return lErr == nil && rErr == nil && lf < rf
+	default:
+		return false
+	}
+}
+
+// applyJSONOverrides sets dot-path JSON fields in rawJSON using interpolated block override values.
+// Owner: Liliana Roksanne Diaz Maldonado
+// Modified: 2026-12-01
+func applyJSONOverrides(rawJSON string, overrides map[string]string, vars map[string]string) string {
+	obj := map[string]any{}
+	if strings.TrimSpace(rawJSON) != "" {
+		_ = json.Unmarshal([]byte(rawJSON), &obj)
+	}
+	for dotPath, rawVal := range overrides {
+		cleanPath := strings.TrimSpace(dotPath)
+		if cleanPath == "" {
+			continue
+		}
+		valStr := InterpolateTemplate(rawVal, vars)
+		var typedVal any = valStr
+		var parsed any
+		if err := json.Unmarshal([]byte(valStr), &parsed); err == nil {
+			// Preserve numeric/boolean/object JSON literals while keeping plain strings intact.
+			switch parsed.(type) {
+			case float64, bool, map[string]any, []any:
+				typedVal = parsed
+			}
+		}
+		setNestedJSONKey(obj, cleanPath, typedVal)
+	}
+	out, err := json.MarshalIndent(obj, "", "  ")
+	if err != nil {
+		return rawJSON
+	}
+	return string(out)
+}
+
+// setNestedJSONKey writes a value into a dot-delimited path within a JSON map.
+// Owner: Liliana Roksanne Diaz Maldonado
+// Modified: 2026-12-01
+func setNestedJSONKey(root map[string]any, dotPath string, val any) {
+	parts := strings.Split(dotPath, ".")
+	curr := root
+	for i := 0; i < len(parts)-1; i++ {
+		seg := strings.TrimSpace(parts[i])
+		if seg == "" {
+			continue
+		}
+		next, ok := curr[seg].(map[string]any)
+		if !ok {
+			next = map[string]any{}
+			curr[seg] = next
+		}
+		curr = next
+	}
+	last := strings.TrimSpace(parts[len(parts)-1])
+	if last != "" {
+		curr[last] = val
+	}
+}
+
+// upsertKV updates an existing KeyValueItem by key (case-insensitive) or appends a new enabled item.
+// Owner: Liliana Roksanne Diaz Maldonado
+// Modified: 2026-12-01
+func upsertKV(items []models.KeyValueItem, key, value string) []models.KeyValueItem {
+	for i := range items {
+		if strings.EqualFold(items[i].Key, key) {
+			items[i].Value = value
+			items[i].Enabled = true
+			return items
+		}
+	}
+	return append(items, models.KeyValueItem{Key: key, Value: value, Enabled: true})
+}
+
+// redactStringMap masks sensitive variable keys before returning final workflow traces.
+// Owner: Liliana Roksanne Diaz Maldonado
+// Modified: 2026-12-01
+func redactStringMap(in map[string]string) map[string]string {
+	out := make(map[string]string, len(in))
+	for k, v := range in {
+		if isSensitiveKey(strings.ToLower(k)) {
+			out[k] = "[REDACTED]"
+		} else {
+			out[k] = v
+		}
+	}
+	return out
+}

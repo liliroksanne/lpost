@@ -1,0 +1,13 @@
+<?xml version="1.0" encoding="utf-8"?>
+<!--
+  LPost Android Theme Base (Light Cyberpunk Console #F6F3F6)
+  Owner: Liliana Roksanne Diaz Maldonado
+  Modified: 2026-12-01
+-->
+<resources>
+    <style name="Theme.LPost" parent="android:Theme.Material.Light.NoActionBar">
+        <item name="android:statusBarColor">#F6F3F6</item>
+        <item name="android:navigationBarColor">#EFEAEF</item>
+        <item name="android:windowBackground">#F6F3F6</item>
+    </style>
+</resources>

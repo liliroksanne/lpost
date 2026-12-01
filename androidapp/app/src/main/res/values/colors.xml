@@ -1,0 +1,10 @@
+<?xml version="1.0" encoding="utf-8"?>
+<!--
+  LPost Canonical Light Cyberpunk Console Colors
+  Owner: Liliana Roksanne Diaz Maldonado
+  Modified: 2026-12-01
+-->
+<resources>
+    <color name="lpost_canvas">#F6F3F6</color>
+    <color name="lpost_accent">#EB5E9B</color>
+</resources>

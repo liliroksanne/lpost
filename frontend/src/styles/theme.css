@@ -1,0 +1,339 @@
+/*
+ * LPost Canonical Light & Dark Cyberpunk Console Design System
+ * Owner: Liliana Roksanne Diaz Maldonado
+ * Modified: 2026-12-01
+ */
+
+:root {
+  --lp-canvas: #F6F3F6;
+  --lp-surface: #EFEAEF;
+  --lp-surface-elevated: #FAF8FA;
+  --lp-border: #D6CAD3;
+  --lp-accent: #EB5E9B;
+  --lp-accent-hover: #D94686;
+  --lp-accent-muted: #9E3B6B;
+  --lp-accent-soft: rgba(235, 94, 155, 0.14);
+  --lp-text: #1E161B;
+  --lp-text-contrast: #1B1318;
+  --lp-text-muted: #6E5D68;
+  --lp-selected-bg: #DFD8DE;
+  --lp-selected-border: #B4A5B1;
+  --lp-selected-text: #2E232B;
+  --lp-overlay-backdrop: rgba(246, 243, 246, 0.78);
+  --lp-shadow: rgba(30, 22, 27, 0.18);
+  --lp-success: #1F8A5B;
+  --lp-warning: #C87D18;
+  --lp-error: #D6365C;
+
+  --lp-font-sans: 'Segoe UI', 'Inter', system-ui, -apple-system, sans-serif;
+  --lp-font-mono: 'JetBrains Mono', 'Cascadia Code', 'Fira Code', 'Consolas', monospace;
+  --lp-radius-sm: 4px;
+  --lp-radius-md: 6px;
+}
+
+[data-theme="dark"] {
+  --lp-canvas: #161116;
+  --lp-surface: #211A21;
+  --lp-surface-elevated: #2A212A;
+  --lp-border: #463745;
+  --lp-accent: #EB5E9B;
+  --lp-accent-hover: #F273AB;
+  --lp-accent-muted: #F396BE;
+  --lp-accent-soft: rgba(235, 94, 155, 0.22);
+  --lp-text: #F4ECF2;
+  --lp-text-contrast: #FFFFFF;
+  --lp-text-muted: #B6A4B2;
+  --lp-selected-bg: #3D313C;
+  --lp-selected-border: #6F5B6D;
+  --lp-selected-text: #F4ECF2;
+  --lp-overlay-backdrop: rgba(22, 17, 22, 0.78);
+  --lp-shadow: rgba(0, 0, 0, 0.48);
+  --lp-success: #34D399;
+  --lp-warning: #FBBF24;
+  --lp-error: #FB7185;
+}
+
+* {
+  box-sizing: border-box;
+}
+
+html,
+body,
+#app {
+  margin: 0;
+  padding: 0;
+  height: 100%;
+  background-color: var(--lp-canvas);
+  color: var(--lp-text);
+  font-family: var(--lp-font-sans);
+  font-size: 14px;
+  line-height: 1.45;
+  -webkit-font-smoothing: antialiased;
+}
+
+.lp-mono {
+  font-family: var(--lp-font-mono);
+}
+
+.lp-section-header {
+  font-family: var(--lp-font-mono);
+  font-size: 12px;
+  font-weight: 700;
+  letter-spacing: 0.12em;
+  text-transform: uppercase;
+  color: var(--lp-accent-muted);
+  display: inline-flex;
+  align-items: center;
+  gap: 6px;
+}
+
+.lp-section-header::before {
+  content: '//';
+  color: var(--lp-accent);
+  font-weight: 800;
+}
+
+.lp-label {
+  display: block;
+  font-family: var(--lp-font-mono);
+  font-size: 11px;
+  font-weight: 700;
+  letter-spacing: 0.1em;
+  text-transform: uppercase;
+  color: var(--lp-text-muted);
+  margin-bottom: 6px;
+}
+
+.lp-card {
+  background: var(--lp-surface-elevated);
+  border: 1px solid var(--lp-border);
+  border-radius: var(--lp-radius-md);
+  padding: 16px;
+}
+
+.lp-card-muted {
+  background: var(--lp-surface);
+  border: 1px solid var(--lp-border);
+  border-radius: var(--lp-radius-md);
+  padding: 14px;
+}
+
+.lp-input,
+.lp-select,
+.lp-textarea {
+  width: 100%;
+  background: var(--lp-surface);
+  color: var(--lp-text);
+  border: 1px solid var(--lp-border);
+  border-radius: var(--lp-radius-sm);
+  padding: 8px 10px;
+  font-family: var(--lp-font-mono);
+  font-size: 13px;
+  outline: none;
+  transition: border-color 0.15s ease, box-shadow 0.15s ease;
+}
+
+.lp-input::placeholder,
+.lp-textarea::placeholder {
+  color: var(--lp-text-muted);
+}
+
+.lp-input:focus,
+.lp-select:focus,
+.lp-textarea:focus {
+  border-color: var(--lp-accent);
+  box-shadow: 0 0 0 2px var(--lp-accent-soft);
+  background: var(--lp-surface-elevated);
+}
+
+.lp-btn {
+  display: inline-flex;
+  align-items: center;
+  justify-content: center;
+  gap: 6px;
+  padding: 8px 14px;
+  border-radius: var(--lp-radius-sm);
+  border: 1px solid var(--lp-border);
+  background: var(--lp-surface);
+  color: var(--lp-text);
+  font-family: var(--lp-font-mono);
+  font-size: 12px;
+  font-weight: 700;
+  letter-spacing: 0.04em;
+  cursor: pointer;
+  transition: background-color 0.15s ease, border-color 0.15s ease, color 0.15s ease;
+}
+
+.lp-btn:hover:not(:disabled) {
+  border-color: var(--lp-accent-muted);
+  background: var(--lp-surface-elevated);
+}
+
+.lp-btn:disabled {
+  opacity: 0.55;
+  cursor: not-allowed;
+}
+
+.lp-btn-primary {
+  background: var(--lp-accent);
+  border-color: var(--lp-accent);
+  color: #FFFFFF;
+}
+
+.lp-btn-primary:hover:not(:disabled) {
+  background: var(--lp-accent-hover);
+  border-color: var(--lp-accent-hover);
+  color: #FFFFFF;
+}
+
+.lp-btn-primary:active:not(:disabled),
+.lp-btn-selected,
+.lp-btn-selected:hover:not(:disabled) {
+  background: var(--lp-selected-bg);
+  border-color: var(--lp-selected-border);
+  color: var(--lp-selected-text);
+  box-shadow: inset 0 -2px 0 var(--lp-accent);
+}
+
+.lp-btn-danger {
+  border-color: var(--lp-error);
+  color: var(--lp-error);
+  background: var(--lp-surface-elevated);
+}
+
+.lp-btn-danger:hover:not(:disabled) {
+  background: var(--lp-error);
+  color: var(--lp-surface-elevated);
+}
+
+.lp-badge {
+  display: inline-flex;
+  align-items: center;
+  gap: 5px;
+  padding: 3px 8px;
+  border-radius: 3px;
+  border: 1px solid var(--lp-border);
+  background: var(--lp-surface);
+  color: var(--lp-accent-muted);
+  font-family: var(--lp-font-mono);
+  font-size: 11px;
+  font-weight: 700;
+  letter-spacing: 0.05em;
+}
+
+.lp-badge-success {
+  border-color: var(--lp-success);
+  color: var(--lp-success);
+}
+
+.lp-badge-warning {
+  border-color: var(--lp-warning);
+  color: var(--lp-warning);
+}
+
+.lp-badge-error {
+  border-color: var(--lp-error);
+  color: var(--lp-error);
+}
+
+.lp-modal-backdrop {
+  position: fixed;
+  inset: 0;
+  background: rgba(30, 22, 27, 0.45);
+  display: flex;
+  align-items: center;
+  justify-content: center;
+  padding: 20px;
+  z-index: 100;
+}
+
+.lp-modal {
+  width: 100%;
+  max-width: 640px;
+  max-height: 88vh;
+  overflow-y: auto;
+  background: var(--lp-canvas);
+  border: 1px solid var(--lp-accent-muted);
+  border-radius: var(--lp-radius-md);
+  box-shadow: 0 18px 42px rgba(30, 22, 27, 0.22);
+  padding: 20px;
+}
+
+/* JSON & {{variable}} Regex Syntax Highlighting Tokens (Light Cyberpunk Console) */
+.syn-key {
+  color: #9E3B6B;
+  font-weight: 700;
+}
+
+.syn-str {
+  color: #1B7A4E;
+}
+
+.syn-num {
+  color: #B45309;
+  font-weight: 600;
+}
+
+.syn-bool {
+  color: #7C3AED;
+  font-weight: 700;
+}
+
+.syn-null {
+  color: #D6365C;
+  font-style: italic;
+}
+
+.syn-punct {
+  color: #6E5D68;
+}
+
+.syn-var {
+  color: #B81D65;
+  background: rgba(235, 94, 155, 0.22);
+  border-radius: 3px;
+  padding: 0 2px;
+  font-weight: 800;
+}
+
+/* Dark Cyberpunk Console JSON & {{variable}} Syntax Tokens */
+[data-theme="dark"] .syn-key {
+  color: #F48BB9;
+}
+
+[data-theme="dark"] .syn-str {
+  color: #6EE7B7;
+}
+
+[data-theme="dark"] .syn-num {
+  color: #FCD34D;
+}
+
+[data-theme="dark"] .syn-bool {
+  color: #C4B5FD;
+}
+
+[data-theme="dark"] .syn-null {
+  color: #FDA4AF;
+}
+
+[data-theme="dark"] .syn-punct {
+  color: #B6A4B2;
+}
+
+[data-theme="dark"] .syn-var {
+  color: #FF8EC2;
+  background: rgba(235, 94, 155, 0.28);
+}
+
+.syn-search-hit {
+  background: rgba(250, 204, 21, 0.55);
+  color: inherit;
+  border-radius: 2px;
+  box-shadow: 0 0 0 1px rgba(202, 138, 4, 0.55);
+}
+
+[data-theme="dark"] .syn-search-hit {
+  background: rgba(235, 94, 155, 0.45);
+  box-shadow: 0 0 0 1px rgba(244, 114, 182, 0.8);
+}

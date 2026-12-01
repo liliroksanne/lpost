@@ -1,0 +1,44 @@
+<?xml version="1.0" encoding="utf-8"?>
+<resources>
+    <color name="lpost_accent">#EB5E9B</color>
+    <color name="lpost_canvas">#F6F3F6</color>
+    <string name="app_name">LPost</string>
+    <string name="boot_line_1">Starting LPost Mobile Core — Liliana Roksanne Diaz Maldonado</string>
+    <string name="boot_line_2">Restoring local projects, environments &amp; Global Auth...</string>
+    <string name="boot_line_3">Preparing HTTP Runner, QA Flows &amp; Cloud Folder Sync...</string>
+    <string name="boot_loading">Loading LPost...</string>
+    <string name="boot_title">LPOST // MOBILE BOOT</string>
+    <string name="cloud_import_json">IMPORT lpost.project JSON</string>
+    <string name="cloud_pick_folder">PICK CLOUD FOLDER (DRIVE / ONEDRIVE / LOCAL)</string>
+    <string name="cloud_sync_now">SYNC &amp; BACKUP NOW</string>
+    <string name="dash_empty">No executions recorded yet. Send an API request to see latency and reliability metrics.</string>
+    <string name="dash_title">LPOST // API DASHBOARD</string>
+    <string name="env_label">ENVIRONMENT &amp; BASE URL</string>
+    <string name="flow_empty">No QA flows in this project yet. Sync a Desktop project bundle to run flows on mobile.</string>
+    <string name="flow_run">RUN QA FLOW</string>
+    <string name="flow_title">LPOST // QA AUTOMATED FLOW</string>
+    <string name="global_auth_btn">GLOBAL API AUTH</string>
+    <string name="license_title">ABOUT &amp; MANDATORY LICENSE</string>
+    <string name="midi_sounds">MIDI Feedback Sounds</string>
+    <string name="nav_apis">APIs</string>
+    <string name="nav_dashboard">Stats</string>
+    <string name="nav_flows">QA Flow</string>
+    <string name="nav_settings">Settings</string>
+    <string name="new_api_btn">+ API</string>
+    <string name="new_project_btn">+ PROJECT</string>
+    <string name="owner_credit">Author &amp; Sole Owner: Liliana Roksanne Diaz Maldonado</string>
+    <string name="project_label">ACTIVE PROJECT</string>
+    <string name="save_btn">SAVE</string>
+    <string name="send_btn">SEND</string>
+    <string name="sending_wait">Sending request... please wait</string>
+    <string name="settings_title">LPOST // CLOUD BACKUP &amp; SETTINGS</string>
+    <string name="tab_auth">AUTH</string>
+    <string name="tab_form">FORM</string>
+    <string name="tab_raw">RAW JSON</string>
+    <string name="tab_response">RESPONSE</string>
+    <style name="Theme.LPost" parent="android:Theme.Material.Light.NoActionBar">
+        <item name="android:statusBarColor">#F6F3F6</item>
+        <item name="android:navigationBarColor">#EFEAEF</item>
+        <item name="android:windowBackground">#F6F3F6</item>
+    </style>
+</resources>

@@ -1,0 +1,1690 @@
+<!--
+  Phase 2/3 Request Editor with 3 Synchronized Modes, Advanced JSON Field Generators (RRN/Random/Sequential/Enum), Copy Fields to Another API, Folder Combobox, Auth, and Assertions.
+  Owner: Liliana Roksanne Diaz Maldonado
+  Modified: 2026-12-01
+-->
+<script setup lang="ts">
+import { computed, nextTick, ref, watch } from 'vue';
+import type { RequestEditorTab, SchemaFieldAdvanced, SchemaFieldDef } from '@/models/workspace';
+import { useWorkspaceStore } from '@/controllers/workspaceStore';
+import { useI18n } from '@/services/i18nService';
+import { wailsBridge } from '@/services/wailsBridge';
+import { midiSound } from '@/services/midiSoundService';
+import AdvancedFieldModal from '@/components/AdvancedFieldModal.vue';
+import CopyFieldsModal from '@/components/CopyFieldsModal.vue';
+import TerminalSpinnerOverlay from '@/components/TerminalSpinnerOverlay.vue';
+import JsonSyntaxEditor from '@/components/JsonSyntaxEditor.vue';
+
+const store = useWorkspaceStore();
+const { t } = useI18n();
+
+const activeTab = computed<RequestEditorTab>({
+  get: () => store.uiState.requestTab,
+  set: (tab) => {
+    void store.setRequestTab(tab);
+  },
+});
+const savedFlash = ref(false);
+
+const editingAdvancedIndex = ref<number | null>(null);
+const copyModalFields = ref<SchemaFieldDef[] | null>(null);
+
+// Parameter search state for Form View, Raw JSON, and JSON Definition.
+const formSearchOpen = ref(false);
+const formSearchQuery = ref('');
+const formSearchInputRef = ref<HTMLInputElement | null>(null);
+
+const rawSearchOpen = ref(false);
+const rawSearchQuery = ref('');
+const rawSearchMatchIdx = ref(0);
+const rawSearchInputRef = ref<HTMLInputElement | null>(null);
+const rawEditorRef = ref<InstanceType<typeof JsonSyntaxEditor> | null>(null);
+
+const schemaSearchOpen = ref(false);
+const schemaSearchQuery = ref('');
+const schemaSearchInputRef = ref<HTMLInputElement | null>(null);
+const activeSchemaColorIdx = ref<number | null>(null);
+
+const labelColorPresets = [
+  { name: 'Rosa', hex: '#D94686' },
+  { name: 'Morado', hex: '#7C3AED' },
+  { name: 'Azul', hex: '#2563EB' },
+  { name: 'Cian', hex: '#0891B2' },
+  { name: 'Turquesa', hex: '#0F766E' },
+  { name: 'Verde', hex: '#15803D' },
+  { name: 'Ámbar', hex: '#B45309' },
+  { name: 'Naranja', hex: '#EA580C' },
+  { name: 'Rojo', hex: '#DC2626' },
+  { name: 'Fucsia', hex: '#C026D3' },
+  { name: 'Índigo', hex: '#4F46E5' },
+  { name: 'Cielo', hex: '#0284C7' },
+];
+
+// filteredFormFields filters Form View schema fields by label, path, default value, or current body value.
+// Owner: Liliana Roksanne Diaz Maldonado
+// Modified: 2026-12-01
+const filteredFormFields = computed(() => {
+  const all = store.activeApi?.schema ?? [];
+  const q = formSearchQuery.value.trim().toLowerCase();
+  if (!q) return all;
+  return all.filter((f) => {
+    const currVal = readFormFieldString(f).toLowerCase();
+    return (
+      (f.label || '').toLowerCase().includes(q) ||
+      (f.path || '').toLowerCase().includes(q) ||
+      (f.defaultValue || '').toLowerCase().includes(q) ||
+      currVal.includes(q)
+    );
+  });
+});
+
+// filteredSchemaRows preserves original schema indices while filtering rows in JSON Definition view.
+// Owner: Liliana Roksanne Diaz Maldonado
+// Modified: 2026-12-01
+const filteredSchemaRows = computed(() => {
+  const all = store.activeApi?.schema ?? [];
+  const q = schemaSearchQuery.value.trim().toLowerCase();
+  return all
+    .map((field, index) => ({ field, index }))
+    .filter(({ field }) => {
+      if (!q) return true;
+      return (
+        (field.path || '').toLowerCase().includes(q) ||
+        (field.label || '').toLowerCase().includes(q) ||
+        (field.defaultValue || '').toLowerCase().includes(q)
+      );
+    });
+});
+
+// rawSearchMatches locates all case-insensitive occurrences of rawSearchQuery inside rawBody.
+// Owner: Liliana Roksanne Diaz Maldonado
+// Modified: 2026-12-01
+const rawSearchMatches = computed<{ start: number; end: number }[]>(() => {
+  const q = rawSearchQuery.value.trim().toLowerCase();
+  const body = store.activeApi?.rawBody ?? '';
+  if (!q || !body) return [];
+  const lower = body.toLowerCase();
+  const matches: { start: number; end: number }[] = [];
+  let pos = 0;
+  while (pos <= lower.length - q.length) {
+    const found = lower.indexOf(q, pos);
+    if (found === -1) break;
+    matches.push({ start: found, end: found + q.length });
+    pos = found + q.length;
+  }
+  return matches;
+});
+
+watch(rawSearchQuery, () => {
+  rawSearchMatchIdx.value = 0;
+  if (rawSearchMatches.value.length > 0) {
+    const m = rawSearchMatches.value[0];
+    rawEditorRef.value?.scrollToRange(m.start, m.end, false);
+  }
+});
+
+// toggleFormSearch opens or clears the Form View parameter search bar.
+// Owner: Liliana Roksanne Diaz Maldonado
+// Modified: 2026-12-01
+async function toggleFormSearch(): Promise<void> {
+  formSearchOpen.value = !formSearchOpen.value;
+  if (!formSearchOpen.value) {
+    formSearchQuery.value = '';
+    return;
+  }
+  await nextTick();
+  formSearchInputRef.value?.focus();
+}
+
+// toggleRawSearch opens or clears the Raw JSON search bar and focuses the query box.
+// Owner: Liliana Roksanne Diaz Maldonado
+// Modified: 2026-12-01
+async function toggleRawSearch(): Promise<void> {
+  rawSearchOpen.value = !rawSearchOpen.value;
+  if (!rawSearchOpen.value) {
+    rawSearchQuery.value = '';
+    rawSearchMatchIdx.value = 0;
+    return;
+  }
+  await nextTick();
+  rawSearchInputRef.value?.focus();
+}
+
+// jumpRawMatch steps forward or backward through Raw JSON search matches and scrolls directly to the hit.
+// Owner: Liliana Roksanne Diaz Maldonado
+// Modified: 2026-12-01
+function jumpRawMatch(delta: number): void {
+  const list = rawSearchMatches.value;
+  if (list.length === 0) return;
+  const next = (rawSearchMatchIdx.value + delta + list.length) % list.length;
+  rawSearchMatchIdx.value = next;
+  const match = list[next];
+  rawEditorRef.value?.scrollToRange(match.start, match.end, false);
+}
+
+// toggleSchemaSearch opens or clears the JSON Definition field filter bar.
+// Owner: Liliana Roksanne Diaz Maldonado
+// Modified: 2026-12-01
+async function toggleSchemaSearch(): Promise<void> {
+  schemaSearchOpen.value = !schemaSearchOpen.value;
+  if (!schemaSearchOpen.value) {
+    schemaSearchQuery.value = '';
+    return;
+  }
+  await nextTick();
+  schemaSearchInputRef.value?.focus();
+}
+
+// applyPresetColor assigns a quick swatch color to the currently selected schema field (or all fields if none focused).
+// Owner: Liliana Roksanne Diaz Maldonado
+// Modified: 2026-12-01
+function applyPresetColor(hex: string): void {
+  const schema = store.activeApi?.schema;
+  if (!schema || schema.length === 0) return;
+  if (activeSchemaColorIdx.value !== null && schema[activeSchemaColorIdx.value]) {
+    schema[activeSchemaColorIdx.value].labelColor = hex;
+  } else {
+    schema[0].labelColor = hex;
+    activeSchemaColorIdx.value = 0;
+  }
+}
+
+// randomizeLabelColors assigns shuffled high-contrast colors to all schema fields, avoiding identical adjacent colors.
+// Owner: Liliana Roksanne Diaz Maldonado
+// Modified: 2026-12-01
+function randomizeLabelColors(): void {
+  const schema = store.activeApi?.schema;
+  if (!schema || schema.length === 0) return;
+  const pool = labelColorPresets.map((p) => p.hex);
+  const shuffle = (arr: string[]): string[] => {
+    const copy = [...arr];
+    for (let i = copy.length - 1; i > 0; i--) {
+      const j = Math.floor(Math.random() * (i + 1));
+      [copy[i], copy[j]] = [copy[j], copy[i]];
+    }
+    return copy;
+  };
+
+  let bag = shuffle(pool);
+  let lastColor = '';
+  for (const field of schema) {
+    if (bag.length === 0) {
+      bag = shuffle(pool);
+    }
+    let nextColor = bag.pop()!;
+    if (nextColor === lastColor && bag.length > 0) {
+      const alt = bag.pop()!;
+      bag.unshift(nextColor);
+      nextColor = alt;
+    }
+    field.labelColor = nextColor;
+    lastColor = nextColor;
+  }
+  midiSound.play('toggle');
+}
+
+// clearAllLabelColors resets every schema field's label color back to the default workspace theme color.
+// Owner: Liliana Roksanne Diaz Maldonado
+// Modified: 2026-12-01
+function clearAllLabelColors(): void {
+  const schema = store.activeApi?.schema;
+  if (!schema || schema.length === 0) return;
+  for (const field of schema) {
+    field.labelColor = '';
+  }
+  midiSound.play('click');
+}
+
+// resolvedUrlPreview computes the live target URL from active environment Base URL + relative path + enabled query params.
+// Owner: Liliana Roksanne Diaz Maldonado
+// Modified: 2026-12-01
+const resolvedUrlPreview = computed(() => {
+  const api = store.activeApi;
+  if (!api) return '';
+  const base = store.effectiveBaseUrl.replace(/\/+$/, '');
+  const raw = api.path.trim().replaceAll('{{baseUrl}}', base);
+  let target = raw;
+  if (!/^https?:\/\//i.test(raw)) {
+    if (base) {
+      target = raw.startsWith('/') ? `${base}${raw}` : `${base}/${raw}`;
+    }
+  }
+  const activeParams = api.queryParams.filter((q) => q.enabled && q.key.trim() !== '');
+  if (activeParams.length > 0) {
+    const qs = activeParams
+      .map((q) => `${encodeURIComponent(q.key.trim())}=${encodeURIComponent(q.value)}`)
+      .join('&');
+    target += (target.includes('?') ? '&' : '?') + qs;
+  }
+  return target;
+});
+
+// parsedBodyState safely parses rawBody for bidirectional Form View <-> Raw JSON synchronization.
+// Owner: Liliana Roksanne Diaz Maldonado
+// Modified: 2026-12-01
+const parsedBodyState = computed<{ obj: Record<string, unknown>; valid: boolean }>(() => {
+  const raw = store.activeApi?.rawBody?.trim() ?? '';
+  if (!raw) return { obj: {}, valid: true };
+  try {
+    const parsed = JSON.parse(raw);
+    if (parsed && typeof parsed === 'object' && !Array.isArray(parsed)) {
+      return { obj: parsed as Record<string, unknown>, valid: true };
+    }
+    return { obj: {}, valid: true };
+  } catch {
+    return { obj: {}, valid: false };
+  }
+});
+
+// getNestedValue retrieves a value from a nested JSON object using a dot-delimited path.
+// Owner: Liliana Roksanne Diaz Maldonado
+// Modified: 2026-12-01
+function getNestedValue(obj: Record<string, unknown>, dotPath: string): unknown {
+  const parts = dotPath.split('.').filter(Boolean);
+  let curr: unknown = obj;
+  for (const part of parts) {
+    if (curr && typeof curr === 'object' && part in (curr as Record<string, unknown>)) {
+      curr = (curr as Record<string, unknown>)[part];
+    } else {
+      return undefined;
+    }
+  }
+  return curr;
+}
+
+// setNestedValue assigns a value at a dot-delimited path inside a cloned JSON object.
+// Owner: Liliana Roksanne Diaz Maldonado
+// Modified: 2026-12-01
+function setNestedValue(obj: Record<string, unknown>, dotPath: string, value: unknown): Record<string, unknown> {
+  const clone: Record<string, unknown> = JSON.parse(JSON.stringify(obj));
+  const parts = dotPath.split('.').filter(Boolean);
+  if (parts.length === 0) return clone;
+  let curr: Record<string, unknown> = clone;
+  for (let i = 0; i < parts.length - 1; i++) {
+    const k = parts[i];
+    if (!curr[k] || typeof curr[k] !== 'object' || Array.isArray(curr[k])) {
+      curr[k] = {};
+    }
+    curr = curr[k] as Record<string, unknown>;
+  }
+  curr[parts[parts.length - 1]] = value;
+  return clone;
+}
+
+// readFormFieldString formats a nested JSON value for display inside a Form View input.
+// Owner: Liliana Roksanne Diaz Maldonado
+// Modified: 2026-12-01
+function readFormFieldString(field: SchemaFieldDef): string {
+  const val = getNestedValue(parsedBodyState.value.obj, field.path);
+  if (val === undefined || val === null) return '';
+  if (typeof val === 'object') return JSON.stringify(val);
+  return String(val);
+}
+
+// readFormFieldBool extracts a boolean value for Form View checkbox inputs.
+// Owner: Liliana Roksanne Diaz Maldonado
+// Modified: 2026-12-01
+function readFormFieldBool(field: SchemaFieldDef): boolean {
+  const val = getNestedValue(parsedBodyState.value.obj, field.path);
+  return Boolean(val);
+}
+
+// isFieldMissingRequired flags required schema attributes that lack a value (unless auto-generated on send).
+// Owner: Liliana Roksanne Diaz Maldonado
+// Modified: 2026-12-01
+function isFieldMissingRequired(field: SchemaFieldDef): boolean {
+  if (!field.required) return false;
+  if (
+    field.advanced?.autoGenerate &&
+    field.advanced.mode &&
+    field.advanced.mode !== 'none' &&
+    field.advanced.mode !== 'enum'
+  ) {
+    return false;
+  }
+  const val = getNestedValue(parsedBodyState.value.obj, field.path);
+  return val === undefined || val === null || String(val).trim() === '';
+}
+
+// coerceFieldValue converts a Form View string input into its schema-defined JSON type.
+// Owner: Liliana Roksanne Diaz Maldonado
+// Modified: 2026-12-01
+function coerceFieldValue(type: string, rawVal: string): unknown {
+  switch (type) {
+    case 'number': {
+      const n = Number(rawVal);
+      return Number.isNaN(n) ? rawVal : n;
+    }
+    case 'boolean':
+      return rawVal === 'true' || rawVal === '1';
+    case 'object':
+    case 'array':
+      try {
+        return JSON.parse(rawVal);
+      } catch {
+        return rawVal;
+      }
+    default:
+      return rawVal;
+  }
+}
+
+// onFormFieldInput synchronizes a Form View field edit directly back into Raw JSON rawBody.
+// Owner: Liliana Roksanne Diaz Maldonado
+// Modified: 2026-12-01
+function onFormFieldInput(field: SchemaFieldDef, value: string | boolean): void {
+  if (!store.activeApi) return;
+  const coerced = typeof value === 'boolean' ? value : coerceFieldValue(field.type, value);
+  const updated = setNestedValue(parsedBodyState.value.obj, field.path, coerced);
+  store.activeApi.rawBody = JSON.stringify(updated, null, 2);
+}
+
+// generateFieldNow fills a Form View field immediately with a generated random/RRN/sequential value.
+// Owner: Liliana Roksanne Diaz Maldonado
+// Modified: 2026-12-01
+async function generateFieldNow(field: SchemaFieldDef): Promise<void> {
+  const generated = await wailsBridge.previewAdvancedFieldValue(field);
+  onFormFieldInput(field, generated);
+}
+
+// saveAdvancedField updates a schema field's advanced generator/enum settings from AdvancedFieldModal.
+// Owner: Liliana Roksanne Diaz Maldonado
+// Modified: 2026-12-01
+function saveAdvancedField(adv: SchemaFieldAdvanced): void {
+  if (store.activeApi && editingAdvancedIndex.value !== null) {
+    const field = store.activeApi.schema[editingAdvancedIndex.value];
+    if (field) {
+      field.advanced = adv;
+    }
+  }
+  editingAdvancedIndex.value = null;
+}
+
+// advancedBadgeLabel formats a compact badge describing an active advanced field rule.
+// Owner: Liliana Roksanne Diaz Maldonado
+// Modified: 2026-12-01
+function advancedBadgeLabel(field: SchemaFieldDef): string {
+  const adv = field.advanced;
+  if (!adv || !adv.mode || adv.mode === 'none') return '';
+  switch (adv.mode) {
+    case 'random_numeric':
+      return `RND-NUM · ${adv.maxDigits || adv.length || 12}`;
+    case 'random_alphanumeric':
+      return `RND-STR · ${adv.maxDigits || adv.length || 12}`;
+    case 'timestamp_rrn':
+      return `RRN · ${adv.maxDigits || adv.length || 12}`;
+    case 'sequential':
+      return `SEQ · ${adv.maxDigits || adv.length || 6}`;
+    case 'device_model':
+      return `MODEL · ${(adv.devicePlatform || 'any').toUpperCase()}`;
+    case 'device_serial':
+      return `SERIAL · ${adv.maxDigits || adv.length || 16}${adv.includeHyphens ? '-' : ''}`;
+    case 'enum':
+      return `ENUM (${adv.enumValues?.length ?? 0})`;
+    default:
+      return '';
+  }
+}
+
+// formatRawJson pretty-prints the Raw JSON editor payload in place.
+// Owner: Liliana Roksanne Diaz Maldonado
+// Modified: 2026-12-01
+function formatRawJson(): void {
+  if (!store.activeApi || !store.activeApi.rawBody.trim()) return;
+  try {
+    store.activeApi.rawBody = JSON.stringify(JSON.parse(store.activeApi.rawBody), null, 2);
+  } catch {
+    // Keep invalid text untouched so the user can fix syntax.
+  }
+}
+
+// inferSchema derives SchemaFieldDef rows from the current Raw JSON payload.
+// Owner: Liliana Roksanne Diaz Maldonado
+// Modified: 2026-12-01
+async function inferSchema(): Promise<void> {
+  if (!store.activeApi) return;
+  const inferred = await wailsBridge.inferSchemaFromJSON(store.activeApi.rawBody);
+  if (inferred.length > 0) {
+    store.activeApi.schema = inferred;
+    activeTab.value = 'schema';
+  }
+}
+
+// syncDefaultsToJson populates missing schema attributes into rawBody using their configured defaults.
+// Owner: Liliana Roksanne Diaz Maldonado
+// Modified: 2026-12-01
+function syncDefaultsToJson(): void {
+  if (!store.activeApi) return;
+  let obj: Record<string, unknown> = { ...parsedBodyState.value.obj };
+  for (const field of store.activeApi.schema) {
+    if (!field.path.trim()) continue;
+    const current = getNestedValue(obj, field.path);
+    if (current === undefined) {
+      const def =
+        field.advanced?.mode === 'enum' && field.advanced.enumValues?.length
+          ? field.advanced.enumValues[0]
+          : field.defaultValue ?? '';
+      obj = setNestedValue(obj, field.path, coerceFieldValue(field.type, def));
+    }
+  }
+  store.activeApi.rawBody = JSON.stringify(obj, null, 2);
+}
+
+// addQueryParam appends a new enabled query parameter row.
+// Owner: Liliana Roksanne Diaz Maldonado
+// Modified: 2026-12-01
+function addQueryParam(): void {
+  store.activeApi?.queryParams.push({ key: '', value: '', enabled: true });
+}
+
+// addHeader appends a new enabled HTTP header row.
+// Owner: Liliana Roksanne Diaz Maldonado
+// Modified: 2026-12-01
+function addHeader(): void {
+  store.activeApi?.headers.push({ key: '', value: '', enabled: true });
+}
+
+// addSchemaField appends a new attribute definition in JSON Definition View.
+// Owner: Liliana Roksanne Diaz Maldonado
+// Modified: 2026-12-01
+function addSchemaField(): void {
+  store.activeApi?.schema.push({
+    path: '',
+    type: 'string',
+    label: '',
+    required: false,
+    defaultValue: '',
+  });
+}
+
+// addAssertion appends a new expected response assertion rule.
+// Owner: Liliana Roksanne Diaz Maldonado
+// Modified: 2026-12-01
+function addAssertion(): void {
+  store.activeApi?.assertions.push({
+    id: `rule-${Date.now()}`,
+    type: 'json_equals',
+    path: '$.status',
+    expected: '',
+    enabled: true,
+  });
+}
+
+// handleCopyCurrentApi copies the active API definition (without history) to LPost clipboard.
+// Owner: Liliana Roksanne Diaz Maldonado
+// Modified: 2026-12-01
+async function handleCopyCurrentApi(): Promise<void> {
+  const copied = await store.copyApiDefinition();
+  if (copied) {
+    store.showInfo(t('req.section'), t('sidebar.apiCopiedNotice', { name: copied.name }));
+  }
+}
+
+// handleSave persists the active API immediately and flashes SAVED confirmation.
+// Owner: Liliana Roksanne Diaz Maldonado
+// Modified: 2026-12-01
+async function handleSave(): Promise<void> {
+  await store.saveActiveApi();
+  savedFlash.value = true;
+  setTimeout(() => {
+    savedFlash.value = false;
+  }, 1400);
+}
+
+// handleSend validates resolved URL and required JSON schema fields, showing a clear pop-up if incomplete.
+// Owner: Liliana Roksanne Diaz Maldonado
+// Modified: 2026-12-01
+async function handleSend(): Promise<void> {
+  if (!store.activeApi) return;
+  const resolved = resolvedUrlPreview.value.trim();
+  if (!/^https?:\/\/[^/\s]+/i.test(resolved)) {
+    store.showError(t('dialog.validationTitle'), t('dialog.missingRequestUrl'));
+    return;
+  }
+  const missingFields = store.activeApi.schema
+    .filter((f) => f.path.trim() !== '' && isFieldMissingRequired(f))
+    .map((f) => `• ${f.label || f.path} (${f.path})`);
+  if (missingFields.length > 0) {
+    store.showError(
+      t('dialog.validationTitle'),
+      t('dialog.missingRequiredSchema', { fields: missingFields.join('\n') }),
+    );
+    return;
+  }
+  await store.executeActiveApi();
+}
+</script>
+
+<template>
+  <section class="req-panel lp-card">
+    <template v-if="store.activeApi">
+      <div class="req-header">
+        <div class="req-title-group">
+          <button
+            type="button"
+            class="lp-btn mini-btn"
+            :title="t('req.toggleSidebar')"
+            @click="store.sidebarCollapsed = !store.sidebarCollapsed"
+          >
+            {{ store.sidebarCollapsed ? '▶' : '◀' }}
+          </button>
+          <span class="lp-section-header">{{ t('req.section') }}</span>
+          <span class="lp-badge">{{ store.activeApi.id }}</span>
+          <span class="lp-badge" :class="store.savingApi ? 'lp-badge-warning' : 'lp-badge-success'">
+            {{ store.savingApi ? t('req.autoSaving') : t('req.autoSaved') }}
+          </span>
+        </div>
+        <div class="req-top-actions">
+          <button
+            type="button"
+            class="lp-btn mini-btn"
+            :class="store.editorExpanded ? 'lp-btn-selected' : ''"
+            :title="store.editorExpanded ? t('req.restoreEditor') : t('req.expandEditor')"
+            @click="store.editorExpanded = !store.editorExpanded"
+          >
+            {{ store.editorExpanded ? '⤡' : '⤢' }}
+          </button>
+          <input
+            v-model="store.activeApi.folder"
+            list="lpost-existing-folders"
+            class="lp-input folder-input"
+            :placeholder="t('req.folderLabel')"
+          />
+          <datalist id="lpost-existing-folders">
+            <option v-for="folder in store.existingFolders" :key="folder" :value="folder" />
+          </datalist>
+          <button
+            class="lp-btn mini-btn"
+            :title="t('sidebar.copyApi')"
+            @click="handleCopyCurrentApi"
+          >
+            📋
+          </button>
+          <button class="lp-btn mini-btn" :disabled="store.savingApi" @click="handleSave">
+            {{ savedFlash ? t('req.saved') : t('req.save') }}
+          </button>
+          <button
+            class="lp-btn lp-btn-primary mini-btn"
+            :disabled="store.executing"
+            @click="handleSend"
+          >
+            {{ store.executing ? t('req.sending') : t('req.send') }}
+          </button>
+        </div>
+      </div>
+
+      <div class="url-bar">
+        <select v-model="store.activeApi.method" class="lp-select method-select">
+          <option value="GET">GET</option>
+          <option value="POST">POST</option>
+          <option value="PUT">PUT</option>
+          <option value="PATCH">PATCH</option>
+          <option value="DELETE">DELETE</option>
+          <option value="HEAD">HEAD</option>
+          <option value="OPTIONS">OPTIONS</option>
+        </select>
+
+        <input
+          v-model="store.activeApi.path"
+          class="lp-input path-input"
+          :placeholder="t('sidebar.pathPlaceholder')"
+          @keyup.enter="handleSend"
+        />
+      </div>
+
+      <div class="resolved-strip lp-mono">
+        <span class="resolved-label">{{ t('req.resolvedPreview') }}:</span>
+        <span class="resolved-val">{{ resolvedUrlPreview || '—' }}</span>
+      </div>
+
+      <div class="mode-tabs">
+        <button
+          class="mode-tab lp-mono"
+          :class="{ active: activeTab === 'form' }"
+          @click="activeTab = 'form'"
+        >
+          {{ t('req.modeForm') }}
+        </button>
+        <button
+          class="mode-tab lp-mono"
+          :class="{ active: activeTab === 'raw' }"
+          @click="activeTab = 'raw'"
+        >
+          {{ t('req.modeRaw') }}
+        </button>
+        <button
+          class="mode-tab lp-mono"
+          :class="{ active: activeTab === 'schema' }"
+          @click="activeTab = 'schema'"
+        >
+          {{ t('req.modeSchema') }} ({{ store.activeApi.schema.length }})
+        </button>
+        <button
+          class="mode-tab lp-mono"
+          :class="{ active: activeTab === 'auth' }"
+          @click="activeTab = 'auth'"
+        >
+          {{ t('req.modeAuth') }} [{{ store.activeApi.auth.type.toUpperCase() }}]
+        </button>
+        <button
+          class="mode-tab lp-mono"
+          :class="{ active: activeTab === 'assertions' }"
+          @click="activeTab = 'assertions'"
+        >
+          {{ t('req.modeAssertions') }} ({{ store.activeApi.assertions.length }})
+        </button>
+      </div>
+
+      <div class="editor-body">
+        <!-- MODE 1: FORM VIEW -->
+        <div v-if="activeTab === 'form'" class="pane-stack">
+          <div class="sub-block lp-card-muted">
+            <div class="sub-header">
+              <span class="lp-label">{{ t('req.bodyFields') }}</span>
+              <div class="sub-actions">
+                <button
+                  type="button"
+                  class="lp-btn tiny-btn"
+                  :class="formSearchOpen ? 'lp-btn-selected' : ''"
+                  @click="toggleFormSearch"
+                >
+                  🔍 {{ t('req.searchBtn') }}
+                </button>
+                <button
+                  v-if="store.activeApi.schema.length > 0"
+                  type="button"
+                  class="lp-btn tiny-btn"
+                  :title="t('req.schemaColorRandomize')"
+                  @click="randomizeLabelColors"
+                >
+                  🎲 {{ t('req.schemaColorRandomizeShort') }}
+                </button>
+                <button class="lp-btn tiny-btn" @click="inferSchema">{{ t('req.inferSchema') }}</button>
+                <button class="lp-btn tiny-btn" @click="syncDefaultsToJson">{{ t('req.applyDefaults') }}</button>
+              </div>
+            </div>
+
+            <div v-if="formSearchOpen" class="param-search-bar">
+              <input
+                ref="formSearchInputRef"
+                v-model="formSearchQuery"
+                class="lp-input search-in"
+                :placeholder="t('req.searchFormPlaceholder')"
+                @keyup.esc="toggleFormSearch"
+              />
+              <span class="lp-badge search-count">
+                {{ filteredFormFields.length }} / {{ store.activeApi.schema.length }}
+              </span>
+              <button
+                v-if="formSearchQuery"
+                type="button"
+                class="lp-btn tiny-btn"
+                @click="formSearchQuery = ''"
+              >
+                ×
+              </button>
+            </div>
+
+            <div v-if="store.activeApi.schema.length === 0" class="hint-text lp-mono">
+              {{ t('req.noSchemaHint') }}
+            </div>
+            <div v-else-if="filteredFormFields.length === 0" class="hint-text lp-mono">
+              {{ t('req.searchNoMatches') }}
+            </div>
+            <div v-else class="form-fields-grid">
+              <div
+                v-for="(field, idx) in filteredFormFields"
+                :key="field.path || idx"
+                class="dyn-field"
+                :class="{ invalid: isFieldMissingRequired(field), colored: !!field.labelColor }"
+                :style="field.labelColor ? { borderLeftColor: field.labelColor } : undefined"
+              >
+                <div class="dyn-field-top">
+                  <label
+                    class="lp-label dyn-label"
+                    :style="field.labelColor ? { color: field.labelColor } : undefined"
+                  >
+                    {{ field.label || field.path }}
+                    <span class="field-path">({{ field.path }} · {{ field.type }})</span>
+                  </label>
+                  <div class="dyn-badges">
+                    <span v-if="advancedBadgeLabel(field)" class="lp-badge adv-mini-badge">
+                      {{ advancedBadgeLabel(field) }}
+                    </span>
+                    <span v-if="field.required" class="req-pill lp-mono">{{ t('req.requiredTag') }}</span>
+                  </div>
+                </div>
+
+                <!-- Enum Combobox -->
+                <select
+                  v-if="field.advanced?.mode === 'enum' && (field.advanced.enumValues?.length ?? 0) > 0"
+                  class="lp-select"
+                  :value="readFormFieldString(field)"
+                  @change="onFormFieldInput(field, ($event.target as HTMLSelectElement).value)"
+                >
+                  <option value="">--</option>
+                  <option v-for="opt in field.advanced.enumValues" :key="opt" :value="opt">
+                    {{ opt }}
+                  </option>
+                </select>
+
+                <!-- Boolean Checkbox -->
+                <label v-else-if="field.type === 'boolean'" class="bool-check lp-mono">
+                  <input
+                    type="checkbox"
+                    :checked="readFormFieldBool(field)"
+                    @change="onFormFieldInput(field, ($event.target as HTMLInputElement).checked)"
+                  />
+                  <span>{{ readFormFieldBool(field) ? 'true' : 'false' }}</span>
+                </label>
+
+                <!-- Text / Number / Generator Input -->
+                <div v-else class="gen-input-row">
+                  <input
+                    class="lp-input"
+                    :type="field.type === 'number' ? 'number' : 'text'"
+                    :value="readFormFieldString(field)"
+                    :placeholder="field.defaultValue"
+                    @input="onFormFieldInput(field, ($event.target as HTMLInputElement).value)"
+                  />
+                  <button
+                    v-if="
+                      field.advanced?.mode &&
+                      field.advanced.mode !== 'none' &&
+                      field.advanced.mode !== 'enum'
+                    "
+                    class="lp-btn tiny-btn"
+                    :title="t('adv.generateNow')"
+                    @click="generateFieldNow(field)"
+                  >
+                    ⚡
+                  </button>
+                </div>
+
+                <span v-if="isFieldMissingRequired(field)" class="err-hint lp-mono">
+                  {{ t('req.missingRequired') }}
+                </span>
+              </div>
+            </div>
+          </div>
+
+          <div class="sub-block lp-card-muted">
+            <div class="sub-header">
+              <span class="lp-label">{{ t('req.queryParams') }}</span>
+              <button class="lp-btn tiny-btn" @click="addQueryParam">{{ t('req.addRow') }}</button>
+            </div>
+            <div v-for="(item, idx) in store.activeApi.queryParams" :key="idx" class="kv-row">
+              <input v-model="item.enabled" type="checkbox" />
+              <input v-model="item.key" class="lp-input" :placeholder="t('req.keyPlaceholder')" />
+              <input v-model="item.value" class="lp-input" :placeholder="t('req.valuePlaceholder')" />
+              <button class="lp-btn tiny-btn" @click="store.activeApi.queryParams.splice(idx, 1)">×</button>
+            </div>
+          </div>
+
+          <div class="sub-block lp-card-muted">
+            <div class="sub-header">
+              <span class="lp-label">{{ t('req.headers') }}</span>
+              <button class="lp-btn tiny-btn" @click="addHeader">{{ t('req.addRow') }}</button>
+            </div>
+            <div v-for="(item, idx) in store.activeApi.headers" :key="idx" class="kv-row">
+              <input v-model="item.enabled" type="checkbox" />
+              <input v-model="item.key" class="lp-input" :placeholder="t('req.keyPlaceholder')" />
+              <input v-model="item.value" class="lp-input" :placeholder="t('req.valuePlaceholder')" />
+              <button class="lp-btn tiny-btn" @click="store.activeApi.headers.splice(idx, 1)">×</button>
+            </div>
+          </div>
+        </div>
+
+        <!-- MODE 2: RAW JSON VIEW -->
+        <div v-else-if="activeTab === 'raw'" class="pane-stack">
+          <div class="sub-header">
+            <span v-if="!parsedBodyState.valid" class="lp-badge lp-badge-error">
+              {{ t('req.invalidJson') }}
+            </span>
+            <span v-else class="lp-badge lp-badge-success">JSON OK</span>
+            <div class="sub-actions">
+              <button
+                type="button"
+                class="lp-btn tiny-btn"
+                :class="rawSearchOpen ? 'lp-btn-selected' : ''"
+                @click="toggleRawSearch"
+              >
+                🔍 {{ t('req.searchBtn') }}
+              </button>
+              <button class="lp-btn tiny-btn" @click="formatRawJson">{{ t('req.formatJson') }}</button>
+              <button class="lp-btn tiny-btn" @click="inferSchema">{{ t('req.inferSchema') }}</button>
+            </div>
+          </div>
+
+          <div v-if="rawSearchOpen" class="param-search-bar">
+            <input
+              ref="rawSearchInputRef"
+              v-model="rawSearchQuery"
+              class="lp-input search-in"
+              :placeholder="t('req.searchRawPlaceholder')"
+              @keydown.enter.exact.prevent="jumpRawMatch(1)"
+              @keydown.shift.enter.prevent="jumpRawMatch(-1)"
+              @keyup.esc="toggleRawSearch"
+            />
+            <span class="lp-badge search-count">
+              {{ rawSearchMatches.length > 0 ? `${rawSearchMatchIdx + 1} / ${rawSearchMatches.length}` : '0' }}
+            </span>
+            <button
+              type="button"
+              class="lp-btn tiny-btn"
+              :disabled="rawSearchMatches.length === 0"
+              :title="t('req.searchPrev')"
+              @click="jumpRawMatch(-1)"
+            >
+              ▲
+            </button>
+            <button
+              type="button"
+              class="lp-btn tiny-btn"
+              :disabled="rawSearchMatches.length === 0"
+              :title="t('req.searchNext')"
+              @click="jumpRawMatch(1)"
+            >
+              ▼
+            </button>
+            <button
+              v-if="rawSearchQuery"
+              type="button"
+              class="lp-btn tiny-btn"
+              @click="rawSearchQuery = ''"
+            >
+              ×
+            </button>
+          </div>
+
+          <JsonSyntaxEditor
+            ref="rawEditorRef"
+            v-model="store.activeApi.rawBody"
+            :search-query="rawSearchOpen ? rawSearchQuery : ''"
+            placeholder="{}"
+          />
+        </div>
+
+        <!-- MODE 3: JSON DEFINITION (SCHEMA) VIEW -->
+        <div v-else-if="activeTab === 'schema'" class="pane-stack">
+          <div class="sub-header">
+            <button class="lp-btn lp-btn-primary tiny-btn" @click="addSchemaField">
+              {{ t('req.schemaAddField') }}
+            </button>
+            <div class="sub-actions">
+              <button
+                type="button"
+                class="lp-btn tiny-btn"
+                :class="schemaSearchOpen ? 'lp-btn-selected' : ''"
+                @click="toggleSchemaSearch"
+              >
+                🔍 {{ t('req.searchBtn') }}
+              </button>
+              <button
+                v-if="store.activeApi.schema.length > 0"
+                class="lp-btn tiny-btn"
+                @click="copyModalFields = [...store.activeApi.schema]"
+              >
+                📤 {{ t('copyFields.button') }}
+              </button>
+              <button class="lp-btn tiny-btn" @click="inferSchema">{{ t('req.inferSchema') }}</button>
+              <button class="lp-btn tiny-btn" @click="syncDefaultsToJson">{{ t('req.applyDefaults') }}</button>
+            </div>
+          </div>
+
+          <div v-if="schemaSearchOpen" class="param-search-bar">
+            <input
+              ref="schemaSearchInputRef"
+              v-model="schemaSearchQuery"
+              class="lp-input search-in"
+              :placeholder="t('req.searchSchemaPlaceholder')"
+              @keyup.esc="toggleSchemaSearch"
+            />
+            <span class="lp-badge search-count">
+              {{ filteredSchemaRows.length }} / {{ store.activeApi.schema.length }}
+            </span>
+            <button
+              v-if="schemaSearchQuery"
+              type="button"
+              class="lp-btn tiny-btn"
+              @click="schemaSearchQuery = ''"
+            >
+              ×
+            </button>
+          </div>
+
+          <!-- Quick Label Color Presets & Randomize Bar -->
+          <div v-if="store.activeApi.schema.length > 0" class="color-presets-bar lp-mono">
+            <span class="presets-lbl">{{ t('req.schemaColorPaletteLabel') }}</span>
+            <button
+              v-for="swatch in labelColorPresets"
+              :key="swatch.hex"
+              type="button"
+              class="swatch-dot"
+              :style="{ background: swatch.hex }"
+              :title="`${swatch.name} (${swatch.hex})`"
+              @click="applyPresetColor(swatch.hex)"
+            />
+            <button
+              type="button"
+              class="lp-btn tiny-btn"
+              :title="t('req.schemaColorReset')"
+              @click="applyPresetColor('')"
+            >
+              ↺
+            </button>
+            <button
+              type="button"
+              class="lp-btn lp-btn-primary tiny-btn"
+              :title="t('req.schemaColorRandomize')"
+              @click="randomizeLabelColors"
+            >
+              🎲 {{ t('req.schemaColorRandomize') }}
+            </button>
+            <button
+              type="button"
+              class="lp-btn tiny-btn"
+              :title="t('req.schemaColorClearAll')"
+              @click="clearAllLabelColors"
+            >
+              {{ t('req.schemaColorClearAll') }}
+            </button>
+          </div>
+
+          <div class="schema-table">
+            <div class="schema-row schema-head lp-mono">
+              <span>{{ t('req.schemaPath') }}</span>
+              <span>{{ t('req.schemaType') }}</span>
+              <span>{{ t('req.schemaLabel') }}</span>
+              <span>{{ t('req.schemaColor') }}</span>
+              <span>{{ t('req.schemaDefault') }}</span>
+              <span>{{ t('req.schemaRequired') }}</span>
+              <span>{{ t('adv.button') }}</span>
+              <span />
+            </div>
+            <div
+              v-for="{ field, index } in filteredSchemaRows"
+              :key="index"
+              class="schema-row"
+              :class="{ 'schema-row-selected': activeSchemaColorIdx === index }"
+              @click="activeSchemaColorIdx = index"
+            >
+              <input v-model="field.path" class="lp-input" placeholder="rrn" @focus="activeSchemaColorIdx = index" />
+              <select v-model="field.type" class="lp-select" @focus="activeSchemaColorIdx = index">
+                <option value="string">string</option>
+                <option value="number">number</option>
+                <option value="boolean">boolean</option>
+                <option value="object">object</option>
+                <option value="array">array</option>
+              </select>
+              <input
+                v-model="field.label"
+                class="lp-input"
+                :style="field.labelColor ? { color: field.labelColor, borderLeft: `3px solid ${field.labelColor}`, fontWeight: 700 } : undefined"
+                placeholder="RRN"
+                @focus="activeSchemaColorIdx = index"
+              />
+              <div class="color-cell">
+                <input
+                  type="color"
+                  class="color-picker-in"
+                  :value="field.labelColor || '#9E3B6B'"
+                  :title="t('req.schemaColorTitle')"
+                  @input="field.labelColor = ($event.target as HTMLInputElement).value"
+                />
+                <button
+                  v-if="field.labelColor"
+                  type="button"
+                  class="lp-btn tiny-btn color-reset-btn"
+                  :title="t('req.schemaColorReset')"
+                  @click.stop="field.labelColor = ''"
+                >
+                  ↺
+                </button>
+              </div>
+              <input v-model="field.defaultValue" class="lp-input" placeholder="0" @focus="activeSchemaColorIdx = index" />
+              <input v-model="field.required" type="checkbox" class="center-chk" />
+              <button
+                class="lp-btn tiny-btn"
+                :class="{
+                  'lp-btn-primary': field.advanced?.mode && field.advanced.mode !== 'none',
+                }"
+                :title="t('adv.title')"
+                @click="editingAdvancedIndex = index"
+              >
+                ⚙ {{ advancedBadgeLabel(field) || t('adv.button') }}
+              </button>
+              <div class="row-mini-acts">
+                <button
+                  class="lp-btn tiny-btn"
+                  :title="t('copyFields.singleTooltip')"
+                  @click="copyModalFields = [field]"
+                >
+                  →
+                </button>
+                <button class="lp-btn tiny-btn" @click="store.activeApi.schema.splice(index, 1)">×</button>
+              </div>
+            </div>
+            <div v-if="filteredSchemaRows.length === 0 && store.activeApi.schema.length > 0" class="hint-text lp-mono">
+              {{ t('req.searchNoMatches') }}
+            </div>
+          </div>
+        </div>
+
+        <!-- AUTHENTICATION PANEL -->
+        <div v-else-if="activeTab === 'auth'" class="pane-stack">
+          <div
+            v-if="
+              store.activeProject?.globalAuth?.type &&
+              store.activeProject.globalAuth.type !== 'none' &&
+              (store.activeApi.auth.type === 'none' || store.activeApi.auth.type === 'inherit' || !store.activeApi.auth.type)
+            "
+            class="global-inherit-banner lp-mono"
+          >
+            {{ t('globalAuth.inheritBanner', { type: store.activeProject.globalAuth.type.toUpperCase() }) }}
+          </div>
+
+          <div>
+            <label class="lp-label">{{ t('auth.typeLabel') }}</label>
+            <select v-model="store.activeApi.auth.type" class="lp-select">
+              <option value="none">{{ t('auth.inherit') }}</option>
+              <option value="no_auth">{{ t('auth.noAuthOverride') }}</option>
+              <option value="jwt">{{ t('auth.jwt') }}</option>
+              <option value="oauth2">{{ t('auth.oauth2') }}</option>
+              <option value="bearer">{{ t('auth.bearer') }}</option>
+              <option value="basic">{{ t('auth.basic') }}</option>
+              <option value="apikey">{{ t('auth.apikey') }}</option>
+            </select>
+          </div>
+
+          <div v-if="store.activeApi.auth.type === 'bearer'" class="sub-block lp-card-muted">
+            <label class="lp-label">{{ t('auth.tokenLabel') }}</label>
+            <input v-model="store.activeApi.auth.token" class="lp-input" type="password" />
+          </div>
+
+          <div v-else-if="store.activeApi.auth.type === 'basic'" class="sub-block lp-card-muted auth-grid">
+            <div>
+              <label class="lp-label">{{ t('auth.username') }}</label>
+              <input v-model="store.activeApi.auth.username" class="lp-input" />
+            </div>
+            <div>
+              <label class="lp-label">{{ t('auth.password') }}</label>
+              <input v-model="store.activeApi.auth.password" class="lp-input" type="password" />
+            </div>
+          </div>
+
+          <div v-else-if="store.activeApi.auth.type === 'apikey'" class="sub-block lp-card-muted auth-grid">
+            <div>
+              <label class="lp-label">{{ t('auth.apiKeyName') }}</label>
+              <input v-model="store.activeApi.auth.apiKeyName" class="lp-input" placeholder="X-API-Key" />
+            </div>
+            <div>
+              <label class="lp-label">{{ t('auth.apiKeyValue') }}</label>
+              <input v-model="store.activeApi.auth.apiKeyValue" class="lp-input" type="password" />
+            </div>
+            <div>
+              <label class="lp-label">{{ t('auth.apiKeyLocation') }}</label>
+              <select v-model="store.activeApi.auth.apiKeyLocation" class="lp-select">
+                <option value="header">{{ t('auth.locHeader') }}</option>
+                <option value="query">{{ t('auth.locQuery') }}</option>
+              </select>
+            </div>
+          </div>
+
+          <div v-else-if="store.activeApi.auth.type === 'jwt'" class="sub-block lp-card-muted pane-stack">
+            <div>
+              <label class="lp-label">{{ t('auth.jwtModeLabel') }}</label>
+              <select v-model="store.activeApi.auth.jwtMode" class="lp-select">
+                <option value="static">{{ t('auth.jwtStatic') }}</option>
+                <option value="hs256">{{ t('auth.jwtHs256') }}</option>
+                <option value="login">{{ t('auth.jwtLogin') }}</option>
+              </select>
+            </div>
+
+            <div v-if="(store.activeApi.auth.jwtMode || 'static') === 'static'">
+              <label class="lp-label">{{ t('auth.tokenLabel') }}</label>
+              <textarea v-model="store.activeApi.auth.token" class="lp-textarea" rows="3" />
+            </div>
+
+            <template v-else-if="store.activeApi.auth.jwtMode === 'hs256'">
+              <div>
+                <label class="lp-label">{{ t('auth.jwtSecret') }}</label>
+                <input v-model="store.activeApi.auth.jwtSecret" class="lp-input" type="password" />
+              </div>
+              <div>
+                <label class="lp-label">{{ t('auth.jwtClaims') }}</label>
+                <textarea
+                  v-model="store.activeApi.auth.jwtClaimsJson"
+                  class="lp-textarea"
+                  rows="4"
+                  placeholder='{"sub":"user-1","role":"admin"}'
+                />
+              </div>
+            </template>
+
+            <template v-else>
+              <div>
+                <label class="lp-label">{{ t('auth.jwtLoginUrl') }}</label>
+                <input
+                  v-model="store.activeApi.auth.jwtLoginUrl"
+                  class="lp-input"
+                  placeholder="{{baseUrl}}/auth/login"
+                />
+              </div>
+              <div>
+                <label class="lp-label">{{ t('auth.jwtTokenPath') }}</label>
+                <input
+                  v-model="store.activeApi.auth.jwtTokenPath"
+                  class="lp-input"
+                  placeholder="$.access_token"
+                />
+              </div>
+              <div>
+                <label class="lp-label">{{ t('auth.jwtLoginBody') }}</label>
+                <textarea
+                  v-model="store.activeApi.auth.jwtLoginBody"
+                  class="lp-textarea"
+                  rows="4"
+                  placeholder='{"username":"admin","password":"secret"}'
+                />
+              </div>
+            </template>
+          </div>
+
+          <div v-else-if="store.activeApi.auth.type === 'oauth2'" class="sub-block lp-card-muted pane-stack">
+            <div class="auth-grid">
+              <div>
+                <label class="lp-label">{{ t('auth.oauthGrant') }}</label>
+                <select v-model="store.activeApi.auth.oauth2GrantType" class="lp-select">
+                  <option value="client_credentials">client_credentials</option>
+                  <option value="password">password</option>
+                  <option value="refresh_token">refresh_token</option>
+                </select>
+              </div>
+              <div>
+                <label class="lp-label">{{ t('auth.oauthScope') }}</label>
+                <input v-model="store.activeApi.auth.oauth2Scope" class="lp-input" placeholder="read write" />
+              </div>
+            </div>
+            <div>
+              <label class="lp-label">{{ t('auth.oauthTokenUrl') }}</label>
+              <input
+                v-model="store.activeApi.auth.oauth2TokenUrl"
+                class="lp-input"
+                placeholder="{{baseUrl}}/oauth/token"
+              />
+            </div>
+            <div class="auth-grid">
+              <div>
+                <label class="lp-label">{{ t('auth.oauthClientId') }}</label>
+                <input v-model="store.activeApi.auth.oauth2ClientId" class="lp-input" />
+              </div>
+              <div>
+                <label class="lp-label">{{ t('auth.oauthClientSecret') }}</label>
+                <input v-model="store.activeApi.auth.oauth2ClientSecret" class="lp-input" type="password" />
+              </div>
+            </div>
+            <div v-if="store.activeApi.auth.oauth2GrantType === 'password'" class="auth-grid">
+              <div>
+                <label class="lp-label">{{ t('auth.username') }}</label>
+                <input v-model="store.activeApi.auth.oauth2Username" class="lp-input" />
+              </div>
+              <div>
+                <label class="lp-label">{{ t('auth.password') }}</label>
+                <input v-model="store.activeApi.auth.oauth2Password" class="lp-input" type="password" />
+              </div>
+            </div>
+            <div v-if="store.activeApi.auth.oauth2GrantType === 'refresh_token'">
+              <label class="lp-label">{{ t('auth.oauthRefreshToken') }}</label>
+              <input v-model="store.activeApi.auth.oauth2RefreshToken" class="lp-input" type="password" />
+            </div>
+          </div>
+        </div>
+
+        <!-- ASSERTIONS PANEL -->
+        <div v-else-if="activeTab === 'assertions'" class="pane-stack">
+          <div class="sub-header">
+            <span class="lp-label">{{ t('assert.title') }}</span>
+            <button class="lp-btn lp-btn-primary tiny-btn" @click="addAssertion">
+              {{ t('assert.add') }}
+            </button>
+          </div>
+          <div v-if="store.activeApi.assertions.length === 0" class="hint-text lp-mono">
+            {{ t('assert.noneDefined') }}
+          </div>
+          <div v-for="(rule, idx) in store.activeApi.assertions" :key="rule.id || idx" class="assert-row">
+            <input v-model="rule.enabled" type="checkbox" />
+            <select v-model="rule.type" class="lp-select">
+              <option value="status">{{ t('assert.typeStatus') }}</option>
+              <option value="json_exists">{{ t('assert.typeExists') }}</option>
+              <option value="json_not_empty">{{ t('assert.typeNotEmpty') }}</option>
+              <option value="json_equals">{{ t('assert.typeEquals') }}</option>
+              <option value="json_contains">{{ t('assert.typeContains') }}</option>
+            </select>
+            <input
+              v-model="rule.path"
+              class="lp-input"
+              :disabled="rule.type === 'status'"
+              :placeholder="t('assert.pathPlaceholder')"
+            />
+            <input
+              v-model="rule.expected"
+              class="lp-input"
+              :disabled="rule.type === 'json_exists' || rule.type === 'json_not_empty'"
+              :placeholder="t('assert.expectedPlaceholder')"
+            />
+            <button class="lp-btn tiny-btn" @click="store.activeApi.assertions.splice(idx, 1)">×</button>
+          </div>
+        </div>
+      </div>
+
+      <AdvancedFieldModal
+        v-if="editingAdvancedIndex !== null && store.activeApi.schema[editingAdvancedIndex]"
+        :field="store.activeApi.schema[editingAdvancedIndex]"
+        @close="editingAdvancedIndex = null"
+        @save="saveAdvancedField"
+      />
+
+      <CopyFieldsModal
+        v-if="copyModalFields !== null"
+        :fields="copyModalFields"
+        @close="copyModalFields = null"
+      />
+
+      <TerminalSpinnerOverlay
+        v-if="store.executing"
+        :command-line="`curl -X ${store.activeApi.method} ${resolvedUrlPreview}`"
+        :message="t('req.sendingWait')"
+      />
+    </template>
+
+    <div v-else class="empty-req lp-mono">
+      {{ t('req.selectPrompt') }}
+    </div>
+  </section>
+</template>
+
+<style scoped>
+.req-panel {
+  position: relative;
+  display: flex;
+  flex-direction: column;
+  gap: 10px;
+  padding: 12px;
+  min-height: 0;
+  overflow: hidden;
+}
+
+.req-header {
+  display: flex;
+  align-items: center;
+  justify-content: space-between;
+  gap: 8px;
+  flex-wrap: wrap;
+}
+
+.req-title-group,
+.req-top-actions {
+  display: flex;
+  align-items: center;
+  gap: 6px;
+}
+
+.folder-input {
+  width: 130px;
+  padding: 5px 8px;
+  font-size: 11px;
+}
+
+.mini-btn {
+  padding: 6px 10px;
+  font-size: 11px;
+}
+
+.tiny-btn {
+  padding: 4px 8px;
+  font-size: 10.5px;
+}
+
+.url-bar {
+  display: flex;
+  gap: 8px;
+}
+
+.method-select {
+  width: 110px;
+  flex-shrink: 0;
+  font-weight: 800;
+}
+
+.path-input {
+  flex: 1;
+}
+
+.resolved-strip {
+  font-size: 11px;
+  padding: 5px 8px;
+  border-radius: var(--lp-radius-sm);
+  background: var(--lp-surface);
+  border: 1px solid var(--lp-border);
+  overflow: hidden;
+  text-overflow: ellipsis;
+  white-space: nowrap;
+}
+
+.resolved-label {
+  color: var(--lp-text-muted);
+  margin-right: 6px;
+}
+
+.resolved-val {
+  color: var(--lp-accent-muted);
+  font-weight: 700;
+}
+
+.mode-tabs {
+  display: flex;
+  gap: 4px;
+  border-bottom: 1px solid var(--lp-border);
+  padding-bottom: 6px;
+  flex-wrap: wrap;
+}
+
+.mode-tab {
+  border: 1px solid var(--lp-accent);
+  background: var(--lp-accent);
+  color: #FFFFFF;
+  font-size: 11.5px;
+  font-weight: 800;
+  padding: 6px 12px;
+  border-radius: 5px 5px 0 0;
+  cursor: pointer;
+}
+
+.mode-tab.active {
+  background: var(--lp-selected-bg);
+  border-color: var(--lp-selected-border);
+  color: var(--lp-selected-text);
+  box-shadow: inset 0 2px 0 var(--lp-accent);
+}
+
+.editor-body {
+  flex: 1;
+  overflow-y: auto;
+  min-height: 0;
+  padding-right: 2px;
+}
+
+.pane-stack {
+  display: flex;
+  flex-direction: column;
+  gap: 10px;
+}
+
+.global-inherit-banner {
+  padding: 8px 10px;
+  border-radius: 4px;
+  border: 1px solid var(--lp-success);
+  background: rgba(31, 138, 91, 0.1);
+  color: var(--lp-success);
+  font-size: 11.5px;
+  font-weight: 700;
+}
+
+.sub-block {
+  display: flex;
+  flex-direction: column;
+  gap: 8px;
+  padding: 10px;
+}
+
+.sub-header {
+  display: flex;
+  align-items: center;
+  justify-content: space-between;
+  gap: 8px;
+  flex-wrap: wrap;
+}
+
+.sub-actions {
+  display: flex;
+  gap: 6px;
+  flex-wrap: wrap;
+}
+
+.hint-text {
+  font-size: 11.5px;
+  color: var(--lp-text-muted);
+}
+
+.form-fields-grid {
+  display: grid;
+  grid-template-columns: repeat(auto-fill, minmax(220px, 1fr));
+  gap: 10px;
+}
+
+.dyn-field {
+  display: flex;
+  flex-direction: column;
+  gap: 4px;
+}
+
+.dyn-field.colored {
+  border-left: 3px solid var(--lp-accent);
+  padding-left: 8px;
+  border-radius: 2px;
+}
+
+.dyn-label {
+  font-weight: 800;
+}
+
+.param-search-bar {
+  display: flex;
+  align-items: center;
+  gap: 6px;
+  padding: 6px 8px;
+  background: var(--lp-surface-elevated);
+  border: 1px solid var(--lp-accent-muted);
+  border-radius: 4px;
+}
+
+.search-in {
+  padding: 5px 8px;
+  font-size: 12px;
+}
+
+.search-count {
+  white-space: nowrap;
+  flex-shrink: 0;
+}
+
+.color-presets-bar {
+  display: flex;
+  align-items: center;
+  gap: 6px;
+  flex-wrap: wrap;
+  padding: 5px 8px;
+  background: var(--lp-surface);
+  border: 1px solid var(--lp-border);
+  border-radius: 4px;
+  font-size: 10.5px;
+}
+
+.presets-lbl {
+  color: var(--lp-text-muted);
+  font-weight: 700;
+}
+
+.swatch-dot {
+  width: 18px;
+  height: 18px;
+  border-radius: 50%;
+  border: 2px solid var(--lp-surface-elevated);
+  box-shadow: 0 0 0 1px var(--lp-border);
+  cursor: pointer;
+  padding: 0;
+  transition: transform 0.1s ease;
+}
+
+.swatch-dot:hover {
+  transform: scale(1.18);
+}
+
+.color-cell {
+  display: inline-flex;
+  align-items: center;
+  gap: 3px;
+}
+
+.color-picker-in {
+  width: 34px;
+  height: 28px;
+  padding: 2px;
+  border: 1px solid var(--lp-border);
+  border-radius: 4px;
+  background: var(--lp-surface-elevated);
+  cursor: pointer;
+}
+
+.color-reset-btn {
+  padding: 3px 5px;
+  font-size: 10px;
+}
+
+.dyn-field.invalid .lp-input,
+.dyn-field.invalid .lp-select {
+  border-color: var(--lp-error);
+}
+
+.dyn-field-top {
+  display: flex;
+  align-items: center;
+  justify-content: space-between;
+  gap: 4px;
+}
+
+.dyn-badges {
+  display: inline-flex;
+  align-items: center;
+  gap: 4px;
+}
+
+.adv-mini-badge {
+  font-size: 9.5px;
+  padding: 1px 5px;
+}
+
+.gen-input-row {
+  display: flex;
+  gap: 4px;
+}
+
+.field-path {
+  color: var(--lp-text-muted);
+  font-weight: 400;
+}
+
+.req-pill {
+  font-size: 9px;
+  font-weight: 800;
+  color: var(--lp-error);
+}
+
+.err-hint {
+  font-size: 10px;
+  color: var(--lp-error);
+}
+
+.bool-check {
+  display: inline-flex;
+  align-items: center;
+  gap: 6px;
+  font-size: 12px;
+}
+
+.kv-row {
+  display: grid;
+  grid-template-columns: 20px 1fr 1.4fr 30px;
+  gap: 6px;
+  align-items: center;
+}
+
+.raw-editor {
+  min-height: 280px;
+  resize: vertical;
+  font-size: 12px;
+}
+
+.schema-table {
+  display: flex;
+  flex-direction: column;
+  gap: 6px;
+}
+
+.schema-row {
+  display: grid;
+  grid-template-columns: 1.05fr 0.72fr 0.85fr 66px 0.8fr 26px 108px 58px;
+  gap: 5px;
+  align-items: center;
+  padding: 2px 3px;
+  border-radius: 4px;
+}
+
+.schema-row-selected {
+  background: var(--lp-accent-soft);
+}
+
+.schema-head {
+  font-size: 10px;
+  font-weight: 700;
+  color: var(--lp-text-muted);
+  letter-spacing: 0.08em;
+}
+
+.row-mini-acts {
+  display: flex;
+  gap: 3px;
+}
+
+.center-chk {
+  justify-self: center;
+}
+
+.auth-grid {
+  display: grid;
+  grid-template-columns: 1fr 1fr;
+  gap: 10px;
+}
+
+.assert-row {
+  display: grid;
+  grid-template-columns: 20px 1.2fr 1.2fr 1fr 30px;
+  gap: 6px;
+  align-items: center;
+}
+
+@media (max-width: 860px) {
+  .req-panel {
+    min-height: 460px;
+  }
+  .form-fields-grid,
+  .auth-grid {
+    grid-template-columns: 1fr;
+  }
+  .schema-row {
+    grid-template-columns: 1fr 1fr;
+  }
+  .kv-row,
+  .assert-row {
+    grid-template-columns: 20px 1fr 30px;
+  }
+}
+
+.empty-req {
+  padding: 40px 16px;
+  text-align: center;
+  color: var(--lp-text-muted);
+  font-size: 12px;
+}
+</style>

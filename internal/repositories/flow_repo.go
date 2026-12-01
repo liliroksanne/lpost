@@ -1,0 +1,239 @@
+// Package repositories implements parameterized SQLite persistence for Phase 3 visual workflows.
+// Owner: Liliana Roksanne Diaz Maldonado
+// Modified: 2026-12-01
+package repositories
+
+import (
+	"database/sql"
+	"encoding/json"
+	"errors"
+	"fmt"
+
+	"lpost/internal/models"
+)
+
+// FlowRepository handles SQL CRUD for project-scoped visual workflows.
+// Owner: Liliana Roksanne Diaz Maldonado
+// Modified: 2026-12-01
+type FlowRepository struct {
+	db *sql.DB
+}
+
+// NewFlowRepository constructs a FlowRepository backed by the shared SQLite handle.
+// Owner: Liliana Roksanne Diaz Maldonado
+// Modified: 2026-12-01
+func NewFlowRepository(db *sql.DB) *FlowRepository {
+	return &FlowRepository{db: db}
+}
+
+// ListFlowSummaries returns lightweight workflow headers strictly for projectID.
+// Owner: Liliana Roksanne Diaz Maldonado
+// Modified: 2026-12-01
+func (r *FlowRepository) ListFlowSummaries(projectID string) ([]models.FlowSummary, error) {
+	rows, err := r.db.Query(`
+		SELECT id, project_id, name, blocks_json, updated_at
+		FROM flows
+		WHERE project_id = ? AND deleted_at IS NULL
+		ORDER BY name ASC
+	`, projectID)
+	if err != nil {
+		return nil, fmt.Errorf("list flows for %q: %w", projectID, err)
+	}
+	defer rows.Close()
+
+	out := make([]models.FlowSummary, 0)
+	for rows.Next() {
+		var s models.FlowSummary
+		var blocksJSON string
+		if err := rows.Scan(&s.ID, &s.ProjectID, &s.Name, &blocksJSON, &s.UpdatedAt); err != nil {
+			return nil, fmt.Errorf("scan flow summary: %w", err)
+		}
+		var blocks []models.FlowBlock
+		_ = json.Unmarshal([]byte(blocksJSON), &blocks)
+		s.BlockCount = len(blocks)
+		out = append(out, s)
+	}
+	return out, rows.Err()
+}
+
+// ListAllFlows hydrates every active workflow inside projectID for full project bundle export.
+// Owner: Liliana Roksanne Diaz Maldonado
+// Modified: 2026-12-01
+func (r *FlowRepository) ListAllFlows(projectID string) ([]models.FlowDefinition, error) {
+	summaries, err := r.ListFlowSummaries(projectID)
+	if err != nil {
+		return nil, err
+	}
+	out := make([]models.FlowDefinition, 0, len(summaries))
+	for _, s := range summaries {
+		full, err := r.GetFlow(projectID, s.ID)
+		if err != nil {
+			return nil, err
+		}
+		out = append(out, *full)
+	}
+	return out, nil
+}
+
+// GetFlow hydrates a single workflow definition from SQLite.
+// Owner: Liliana Roksanne Diaz Maldonado
+// Modified: 2026-12-01
+func (r *FlowRepository) GetFlow(projectID, flowID string) (*models.FlowDefinition, error) {
+	row := r.db.QueryRow(`
+		SELECT id, project_id, name, description, input_params_json, blocks_json, batch_scenarios_json,
+		       created_at, updated_at, deleted_at, pending_sync
+		FROM flows
+		WHERE project_id = ? AND id = ? AND deleted_at IS NULL
+	`, projectID, flowID)
+
+	var f models.FlowDefinition
+	var paramsJSON, blocksJSON, batchJSON string
+	var deletedAt sql.NullString
+	var pendingSync int
+
+	err := row.Scan(
+		&f.ID, &f.ProjectID, &f.Name, &f.Description, &paramsJSON, &blocksJSON, &batchJSON,
+		&f.CreatedAt, &f.UpdatedAt, &deletedAt, &pendingSync,
+	)
+	if errors.Is(err, sql.ErrNoRows) {
+		return nil, ErrNotFound
+	}
+	if err != nil {
+		return nil, fmt.Errorf("scan flow %q/%q: %w", projectID, flowID, err)
+	}
+
+	f.PendingSync = pendingSync == 1
+	if deletedAt.Valid {
+		v := deletedAt.String
+		f.DeletedAt = &v
+	}
+	_ = json.Unmarshal([]byte(paramsJSON), &f.InputParams)
+	_ = json.Unmarshal([]byte(blocksJSON), &f.Blocks)
+	_ = json.Unmarshal([]byte(batchJSON), &f.BatchScenarios)
+
+	if f.InputParams == nil {
+		f.InputParams = []models.FlowInputParam{}
+	}
+	if f.Blocks == nil {
+		f.Blocks = []models.FlowBlock{}
+	}
+	if f.BatchScenarios == nil {
+		f.BatchScenarios = []models.BatchScenarioRow{}
+	}
+	return &f, nil
+}
+
+// FlowExists reports whether an active workflow exists with canonical flowID inside projectID.
+// Owner: Liliana Roksanne Diaz Maldonado
+// Modified: 2026-12-01
+func (r *FlowRepository) FlowExists(projectID, flowID string) (bool, error) {
+	var count int
+	err := r.db.QueryRow(`
+		SELECT COUNT(1) FROM flows WHERE project_id = ? AND id = ? AND deleted_at IS NULL
+	`, projectID, flowID).Scan(&count)
+	if err != nil {
+		return false, err
+	}
+	return count > 0, nil
+}
+
+// UpsertFlow inserts or updates a workflow keyed by (project_id, id).
+// Owner: Liliana Roksanne Diaz Maldonado
+// Modified: 2026-12-01
+func (r *FlowRepository) UpsertFlow(f *models.FlowDefinition) error {
+	now := nowUTC()
+	if f.CreatedAt == "" {
+		f.CreatedAt = now
+	}
+	f.UpdatedAt = now
+
+	_, err := r.db.Exec(`
+		INSERT INTO flows (
+			project_id, id, name, description, input_params_json, blocks_json, batch_scenarios_json,
+			created_at, updated_at, deleted_at, pending_sync
+		) VALUES (?, ?, ?, ?, ?, ?, ?, ?, ?, NULL, 1)
+		ON CONFLICT(project_id, id) DO UPDATE SET
+			name = excluded.name,
+			description = excluded.description,
+			input_params_json = excluded.input_params_json,
+			blocks_json = excluded.blocks_json,
+			batch_scenarios_json = excluded.batch_scenarios_json,
+			updated_at = excluded.updated_at,
+			deleted_at = NULL,
+			pending_sync = 1
+	`, f.ProjectID, f.ID, f.Name, f.Description,
+		mustMarshalJSON(f.InputParams, "[]"),
+		mustMarshalJSON(f.Blocks, "[]"),
+		mustMarshalJSON(f.BatchScenarios, "[]"),
+		f.CreatedAt, f.UpdatedAt)
+	if err != nil {
+		return fmt.Errorf("upsert flow %q/%q: %w", f.ProjectID, f.ID, err)
+	}
+	return nil
+}
+
+// RenameFlow updates a workflow's canonical ID and display name atomically within a project.
+// Owner: Liliana Roksanne Diaz Maldonado
+// Modified: 2026-12-01
+func (r *FlowRepository) RenameFlow(projectID, oldID, newID, newName string) error {
+	tx, err := r.db.Begin()
+	if err != nil {
+		return err
+	}
+	defer func() { _ = tx.Rollback() }()
+
+	if oldID != newID {
+		var collision int
+		if err := tx.QueryRow(`
+			SELECT COUNT(1) FROM flows WHERE project_id = ? AND id = ? AND deleted_at IS NULL
+		`, projectID, newID).Scan(&collision); err != nil {
+			return err
+		}
+		if collision > 0 {
+			return fmt.Errorf("flow %q already exists in project %q", newID, projectID)
+		}
+		if _, err := tx.Exec(`
+			DELETE FROM flows WHERE project_id = ? AND id = ? AND deleted_at IS NOT NULL
+		`, projectID, newID); err != nil {
+			return err
+		}
+	}
+
+	res, err := tx.Exec(`
+		UPDATE flows SET id = ?, name = ?, updated_at = ?, pending_sync = 1
+		WHERE project_id = ? AND id = ? AND deleted_at IS NULL
+	`, newID, newName, nowUTC(), projectID, oldID)
+	if err != nil {
+		return err
+	}
+	affected, err := res.RowsAffected()
+	if err != nil {
+		return err
+	}
+	if affected == 0 {
+		return ErrNotFound
+	}
+	return tx.Commit()
+}
+
+// SoftDeleteFlow marks a workflow deleted for deterministic sync propagation.
+// Owner: Liliana Roksanne Diaz Maldonado
+// Modified: 2026-12-01
+func (r *FlowRepository) SoftDeleteFlow(projectID, flowID string) error {
+	now := nowUTC()
+	res, err := r.db.Exec(`
+		UPDATE flows SET deleted_at = ?, updated_at = ?, pending_sync = 1
+		WHERE project_id = ? AND id = ? AND deleted_at IS NULL
+	`, now, now, projectID, flowID)
+	if err != nil {
+		return err
+	}
+	affected, err := res.RowsAffected()
+	if err != nil {
+		return err
+	}
+	if affected == 0 {
+		return ErrNotFound
+	}
+	return nil
+}
