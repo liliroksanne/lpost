@@ -502,6 +502,36 @@ func (a *AppController) ExecuteFlowBatch(
 	return a.flowService.ExecuteBatch(saved.ProjectID, saved.ID, envOverride, baseURLOverride, saved.BatchScenarios)
 }
 
+// ExecuteFlowLive runs a saved draft and emits the state of each step as it changes.
+func (a *AppController) ExecuteFlowLive(flow models.FlowDefinition, envOverride, baseURLOverride string,
+	varOverrides map[string]string, requestID string,
+) (*models.FlowRunResult, error) {
+	saved, err := a.flowService.SaveFlow(flow)
+	if err != nil {
+		return nil, err
+	}
+	return a.flowService.ExecuteFlow(saved.ProjectID, saved.ID, envOverride, baseURLOverride, varOverrides, a.flowProgress(requestID))
+}
+
+// ExecuteFlowBatchLive reports block transitions for each enabled scenario.
+func (a *AppController) ExecuteFlowBatchLive(flow models.FlowDefinition, envOverride, baseURLOverride, requestID string) (*models.FlowBatchRunResult, error) {
+	saved, err := a.flowService.SaveFlow(flow)
+	if err != nil {
+		return nil, err
+	}
+	return a.flowService.ExecuteBatch(saved.ProjectID, saved.ID, envOverride, baseURLOverride, saved.BatchScenarios, a.flowProgress(requestID))
+}
+
+func (a *AppController) flowProgress(requestID string) func(models.FlowProgress) {
+	return func(progress models.FlowProgress) {
+		if a.ctx == nil {
+			return
+		}
+		progress.RequestID = requestID
+		wailsruntime.EventsEmit(a.ctx, "flow:progress", progress)
+	}
+}
+
 // ParseBatchScenarios parses JSON or CSV scenario text into BatchScenarioRow items for UI preview/import.
 // Owner: Liliana Roksanne Diaz Maldonado
 // Modified: 2026-12-01

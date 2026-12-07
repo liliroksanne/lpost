@@ -32,8 +32,8 @@ type ConditionSpec struct {
 	LeftOperand string `json:"leftOperand"` // e.g. "status", "{{cianctel}}", "$.data.ok"
 	Operator    string `json:"operator"`    // eq | neq | contains | not_empty | empty | gt | lt
 	RightValue  string `json:"rightValue"`
-	OnTrue      string `json:"onTrue"`      // continue | stop_success | stop_fail | jump:<blockId>
-	OnFalse     string `json:"onFalse"`     // continue | stop_success | stop_fail | jump:<blockId>
+	OnTrue      string `json:"onTrue"`  // continue | stop_success | stop_fail | jump:<blockId>
+	OnFalse     string `json:"onFalse"` // continue | stop_success | stop_fail | jump:<blockId>
 }
 
 // FlowBlock represents one visual node in a workflow sequence (either an API template block or a conditional block).
@@ -100,6 +100,7 @@ type FlowStepTrace struct {
 	Label              string            `json:"label"`
 	APIID              string            `json:"apiId,omitempty"`
 	Status             string            `json:"status"` // passed | failed | skipped
+	ExecutionID        string            `json:"executionId,omitempty"`
 	HTTPStatus         int               `json:"httpStatus,omitempty"`
 	LatencyMs          int64             `json:"latencyMs,omitempty"`
 	ResolvedURL        string            `json:"resolvedUrl,omitempty"`
@@ -110,23 +111,33 @@ type FlowStepTrace struct {
 	ResponseSnippet    string            `json:"responseSnippet,omitempty"`
 }
 
+// FlowProgress reports one block transition during a run.
+type FlowProgress struct {
+	RequestID    string        `json:"requestId"`
+	RunID        string        `json:"runId"`
+	ProjectID    string        `json:"projectId"`
+	FlowID       string        `json:"flowId"`
+	ScenarioName string        `json:"scenarioName,omitempty"`
+	Step         FlowStepTrace `json:"step"`
+}
+
 // FlowRunResult summarizes one end-to-end execution of a workflow with step-by-step trace and final variables.
 // Owner: Liliana Roksanne Diaz Maldonado
 // Modified: 2026-12-01
 type FlowRunResult struct {
-	RunID           string            `json:"runId"`
-	ScenarioName    string            `json:"scenarioName,omitempty"`
-	ProjectID       string            `json:"projectId"`
-	FlowID          string            `json:"flowId"`
-	FlowName        string            `json:"flowName"`
-	BaseURL         string            `json:"baseUrl"`
-	Success         bool              `json:"success"`
-	TotalLatencyMs  int64             `json:"totalLatencyMs"`
-	InputOverrides  map[string]string `json:"inputOverrides"`
-	FinalVariables  map[string]string `json:"finalVariables"`
-	Steps           []FlowStepTrace   `json:"steps"`
-	Error           string            `json:"error,omitempty"`
-	ExecutedAt      string            `json:"executedAt"`
+	RunID          string            `json:"runId"`
+	ScenarioName   string            `json:"scenarioName,omitempty"`
+	ProjectID      string            `json:"projectId"`
+	FlowID         string            `json:"flowId"`
+	FlowName       string            `json:"flowName"`
+	BaseURL        string            `json:"baseUrl"`
+	Success        bool              `json:"success"`
+	TotalLatencyMs int64             `json:"totalLatencyMs"`
+	InputOverrides map[string]string `json:"inputOverrides"`
+	FinalVariables map[string]string `json:"finalVariables"`
+	Steps          []FlowStepTrace   `json:"steps"`
+	Error          string            `json:"error,omitempty"`
+	ExecutedAt     string            `json:"executedAt"`
 }
 
 // FlowBatchRunResult aggregates multiple scenario runs executed sequentially against a workflow.
@@ -169,12 +180,12 @@ type FlowImportResult struct {
 // Owner: Liliana Roksanne Diaz Maldonado
 // Modified: 2026-12-01
 type DBPromptRequest struct {
-	ProjectID     string   `json:"projectId"`
-	SelectedAPIIDs []string `json:"selectedApiIds"`
-	RawInput      string   `json:"rawInput"`
-	Dialect       string   `json:"dialect"`    // sqlite | postgres | sqlserver | mysql
-	SeedFormat    string   `json:"seedFormat"` // sql | json_csv | steps
-	AdditionalNotes string `json:"additionalNotes,omitempty"`
+	ProjectID       string   `json:"projectId"`
+	SelectedAPIIDs  []string `json:"selectedApiIds"`
+	RawInput        string   `json:"rawInput"`
+	Dialect         string   `json:"dialect"`    // sqlite | postgres | sqlserver | mysql
+	SeedFormat      string   `json:"seedFormat"` // sql | json_csv | steps
+	AdditionalNotes string   `json:"additionalNotes,omitempty"`
 }
 
 // DBPromptResult holds the structured AI-ready prompt and summary metadata.

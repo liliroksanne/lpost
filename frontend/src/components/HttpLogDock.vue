@@ -4,7 +4,7 @@
   Modified: 2026-12-01
 -->
 <script setup lang="ts">
-import { computed, onBeforeUnmount, ref } from 'vue';
+import { computed, onBeforeUnmount, ref, watch } from 'vue';
 import type { ExtractorDiagnostic, WorkspaceLog } from '@/models/workspace';
 import { useWorkspaceStore } from '@/controllers/workspaceStore';
 import { useI18n } from '@/services/i18nService';
@@ -14,6 +14,7 @@ const store = useWorkspaceStore();
 const { t } = useI18n();
 
 const onlyErrors = ref(false);
+watch(() => store.httpLogFocusRequest, () => { onlyErrors.value = false; });
 const copiedKind = ref<'curl' | 'log' | ''>('');
 const dockHeight = ref(240);
 const draggingHeight = ref(false);

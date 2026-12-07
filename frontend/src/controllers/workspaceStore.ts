@@ -29,6 +29,8 @@ import type {
   FlowDefinition,
   FlowImportResult,
   FlowRunResult,
+  FlowProgress,
+  FlowStepTrace,
   FlowSummary,
   ExtractorDiagnostic,
   WorkspaceLog,
@@ -152,6 +154,7 @@ export const useWorkspaceStore = defineStore('workspace', () => {
   const flowSummaries = ref<FlowSummary[]>([]);
   const activeFlow = ref<FlowDefinition | null>(null);
   const lastFlowRun = ref<FlowRunResult | null>(null);
+  const liveFlow = ref<(Omit<FlowProgress, 'step'> & { steps: Record<string, FlowStepTrace> }) | null>(null);
   const lastFlowBatch = ref<FlowBatchRunResult | null>(null);
   const executingFlow = ref(false);
   const savingFlow = ref(false);
@@ -343,6 +346,13 @@ export const useWorkspaceStore = defineStore('workspace', () => {
   const httpLogs = ref<WorkspaceLog[]>([]);
   const httpLogOpen = ref(false);
   const selectedHttpLogId = ref('');
+  const httpLogFocusRequest = ref(0);
+
+  function focusHttpLog(id: string): void {
+    selectedHttpLogId.value = id;
+    httpLogOpen.value = true;
+    httpLogFocusRequest.value++;
+  }
   let unsubHttpLog: (() => void) | null = null;
 
   // Dashboard analytics state for activeProject.
@@ -2241,6 +2251,14 @@ export const useWorkspaceStore = defineStore('workspace', () => {
     }
   }
 
+  function observeFlow(requestId: string): () => void {
+    return wailsBridge.onFlowProgress(({ step, ...progress }) => {
+      if (progress.requestId !== requestId) return;
+      if (liveFlow.value?.runId !== progress.runId) liveFlow.value = { ...progress, steps: {} };
+      liveFlow.value.steps[step.blockId] = step;
+    });
+  }
+
   // executeActiveFlow saves and executes activeFlow with optional runtime variable and environment/Base URL overrides.
   // Owner: Liliana Roksanne Diaz Maldonado
   // Modified: 2026-12-01
@@ -2249,18 +2267,25 @@ export const useWorkspaceStore = defineStore('workspace', () => {
     baseURLOverride = '',
     varOverrides: Record<string, string> = {},
   ): Promise<void> {
-    if (!activeFlow.value || !activeProject.value) return;
+    const flow = activeFlow.value;
+    if (!flow || !activeProject.value || executingFlow.value) return;
+    const requestId = crypto.randomUUID();
+    const unsubscribe = observeFlow(requestId);
     executingFlow.value = true;
+    lastFlowRun.value = null;
     lastFlowBatch.value = null;
+    liveFlow.value = null;
     errorMessage.value = '';
     try {
-      const res = await wailsBridge.executeFlow(activeFlow.value, envOverride, baseURLOverride, varOverrides);
+      const res = await wailsBridge.executeFlowLive(flow, envOverride, baseURLOverride, varOverrides, requestId);
+      if (activeProject.value?.id !== flow.projectId) return;
       lastFlowRun.value = res;
-      flowSummaries.value = await wailsBridge.listFlows(activeProject.value.id);
-      executionHistory.value = await wailsBridge.listExecutionHistory(activeProject.value.id, '', 60);
+      flowSummaries.value = await wailsBridge.listFlows(flow.projectId);
+      executionHistory.value = await wailsBridge.listExecutionHistory(flow.projectId, '', 60);
     } catch (err) {
       showError('LPOST // FLOW ERROR', err instanceof Error ? err.message : String(err));
     } finally {
+      unsubscribe();
       executingFlow.value = false;
     }
   }
@@ -2269,17 +2294,24 @@ export const useWorkspaceStore = defineStore('workspace', () => {
   // Owner: Liliana Roksanne Diaz Maldonado
   // Modified: 2026-12-01
   async function executeActiveFlowBatch(envOverride = '', baseURLOverride = ''): Promise<void> {
-    if (!activeFlow.value || !activeProject.value) return;
+    const flow = activeFlow.value;
+    if (!flow || !activeProject.value || executingFlow.value) return;
+    const requestId = crypto.randomUUID();
+    const unsubscribe = observeFlow(requestId);
     executingFlow.value = true;
     lastFlowRun.value = null;
+    lastFlowBatch.value = null;
+    liveFlow.value = null;
     errorMessage.value = '';
     try {
-      const res = await wailsBridge.executeFlowBatch(activeFlow.value, envOverride, baseURLOverride);
+      const res = await wailsBridge.executeFlowBatchLive(flow, envOverride, baseURLOverride, requestId);
+      if (activeProject.value?.id !== flow.projectId) return;
       lastFlowBatch.value = res;
-      executionHistory.value = await wailsBridge.listExecutionHistory(activeProject.value.id, '', 60);
+      executionHistory.value = await wailsBridge.listExecutionHistory(flow.projectId, '', 60);
     } catch (err) {
       showError('LPOST // BATCH ERROR', err instanceof Error ? err.message : String(err));
     } finally {
+      unsubscribe();
       executingFlow.value = false;
     }
   }
@@ -2729,6 +2761,8 @@ export const useWorkspaceStore = defineStore('workspace', () => {
     httpLogs,
     httpLogOpen,
     selectedHttpLogId,
+    httpLogFocusRequest,
+    focusHttpLog,
     clearHttpLogs,
     logExtractorError,
     dashboardAnalytics,
@@ -2755,6 +2789,7 @@ export const useWorkspaceStore = defineStore('workspace', () => {
     flowSummaries,
     activeFlow,
     lastFlowRun,
+    liveFlow,
     lastFlowBatch,
     executingFlow,
     savingFlow,

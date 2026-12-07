@@ -6,12 +6,12 @@
 <script setup lang="ts">
 import { FlowDependencyError, planFlowDependencies, precedingApiBlocks } from '@/services/flowDependencies';
 import ApiCombobox from '@/components/ApiCombobox.vue';
-import { computed, reactive, ref, watch } from 'vue';
+import { computed, nextTick, reactive, ref, watch } from 'vue';
 import type { FlowBlock, FlowStepTrace, FlowSummary } from '@/models/workspace';
 import { useWorkspaceStore } from '@/controllers/workspaceStore';
 import { useI18n } from '@/services/i18nService';
 import { wailsBridge } from '@/services/wailsBridge';
-import TerminalSpinnerOverlay from '@/components/TerminalSpinnerOverlay.vue';
+import FlowStepConsole from '@/components/FlowStepConsole.vue';
 import HelpTipButton from '@/components/HelpTipButton.vue';
 import FlowJsonImportModal from '@/components/FlowJsonImportModal.vue';
 import FlowAiPromptModal from '@/components/FlowAiPromptModal.vue';
@@ -27,6 +27,11 @@ const renamingId = ref<string | null>(null);
 const renameDraft = ref('');
 const savedFlash = ref(false);
 const copiedTrace = ref(false);
+const editorOpen = ref(false);
+const editorRef = ref<HTMLElement | null>(null);
+const inspector = ref<FlowStepTrace | null>(null);
+const selectedScenario = ref(-1);
+const graphRef = ref<HTMLElement | null>(null);
 const dependenciesBusy = ref(false);
 const dependencyNotice = ref('');
 watch(() => [store.activeFlow?.projectId, store.activeFlow?.id], () => { dependencyNotice.value = ''; });
@@ -42,15 +47,68 @@ const batchDraft = ref('');
 // Temporary key/value inputs per API block for adding overrides.
 const overrideDrafts = reactive<Record<string, { key: string; value: string }>>({});
 
-const stepTraceByBlockId = computed(() => {
-  const map: Record<string, FlowStepTrace> = {};
-  if (store.lastFlowRun) {
-    for (const s of store.lastFlowRun.steps) {
-      map[s.blockId] = s;
-    }
-  }
-  return map;
+const belongsToFlow = (entry: { flowId: string; projectId: string } | null) =>
+  entry?.flowId === store.activeFlow?.id && entry?.projectId === store.activeFlow?.projectId;
+const live = computed(() => store.executingFlow && belongsToFlow(store.liveFlow) ? store.liveFlow : null);
+const batch = computed(() => belongsToFlow(store.lastFlowBatch) ? store.lastFlowBatch : null);
+const visibleRun = computed(() => batch.value
+  ? batch.value.results[selectedScenario.value] ??
+    batch.value.results.find((item) => !item.success) ?? batch.value.results[0]
+  : belongsToFlow(store.lastFlowRun) ? store.lastFlowRun : null);
+const stepTraceByBlockId = computed(() => live.value?.steps ??
+  Object.fromEntries((visibleRun.value?.steps ?? []).map((step) => [step.blockId, step])));
+
+watch(() => [store.activeFlow?.id, store.activeFlow?.projectId], () => {
+  editorOpen.value = false;
+  inspector.value = null;
+  selectedScenario.value = -1;
 });
+watch(batch, () => { selectedScenario.value = -1; });
+watch(() => Object.values(live.value?.steps ?? {}).find((step) => step.status === 'running')?.blockId, async (id) => {
+  if (!id) return;
+  await nextTick();
+  graphNode(id)?.scrollIntoView({ block: 'nearest' });
+});
+
+function graphNode(id: string): HTMLElement | undefined {
+  return Array.from(graphRef.value?.querySelectorAll<HTMLElement>('[data-flow-node]') ?? [])
+    .find((element) => element.dataset.flowNode === id);
+}
+
+async function editFlow(id?: string): Promise<void> {
+  editorOpen.value = true;
+  await nextTick();
+  if (!id) {
+    editorRef.value?.querySelector<HTMLButtonElement>('button')?.focus();
+    return;
+  }
+  const row = Array.from(editorRef.value?.querySelectorAll<HTMLElement>('[data-edit-block]') ?? [])
+    .find((element) => element.dataset.editBlock === id);
+  row?.scrollIntoView({ block: 'nearest' });
+  row?.querySelector<HTMLInputElement>('.block-label-in')?.focus({ preventScroll: true });
+}
+
+function branchLabel(action: string): string {
+  if (action.startsWith('jump:')) {
+    const target = store.activeFlow?.blocks.find((block) => block.id === action.slice(5));
+    return '→ ' + (target?.label ?? action.slice(5));
+  }
+  if (action === 'stop_fail') return t('flows.actionStopFail');
+  if (action === 'stop_success') return t('flows.actionStopOk');
+  return t('flows.actionContinue');
+}
+
+function branchActions(block: FlowBlock): { label: string; action: string }[] {
+  if (!block.condition || !block.enabled) return [];
+  return [
+    { label: t('flows.trueBranch'), action: block.condition.onTrue || 'continue' },
+    { label: t('flows.falseBranch'), action: block.condition.onFalse || 'continue' },
+  ];
+}
+
+function stepStatus(block: FlowBlock): string {
+  return stepTraceByBlockId.value[block.id]?.status ?? (!block.enabled ? 'skipped' : visibleRun.value ? 'notRun' : 'pending');
+}
 
 // getOverrideDraft initializes the inline override input state for a block.
 // Owner: Liliana Roksanne Diaz Maldonado
@@ -289,6 +347,12 @@ async function parseBatchText(): Promise<void> {
 // handleSave persists workflow edits to SQLite.
 // Owner: Liliana Roksanne Diaz Maldonado
 // Modified: 2026-12-01
+async function handleSaveAndClose(): Promise<void> {
+  if (dependenciesBusy.value) return;
+  await handleSave();
+  editorOpen.value = false;
+}
+
 async function handleSave(): Promise<void> {
   if (dependenciesBusy.value) return;
   await store.saveActiveFlow();
@@ -314,6 +378,7 @@ async function handleRunFlow(): Promise<void> {
       overrides[k] = v;
     }
   }
+  editorOpen.value = false;
   await store.executeActiveFlow(overrideEnvId.value, overrideBaseUrl.value.trim(), overrides);
 }
 
@@ -327,6 +392,7 @@ async function handleRunBatch(): Promise<void> {
     store.showError(t('dialog.validationTitle'), t('dialog.flowEmptyBlocks'));
     return;
   }
+  editorOpen.value = false;
   await store.executeActiveFlowBatch(overrideEnvId.value, overrideBaseUrl.value.trim());
 }
 
@@ -440,8 +506,101 @@ async function copyTraceJSON(): Promise<void> {
       </div>
     </aside>
 
-    <!-- Center: Visual Block Canvas + Input Overrides + Batch Table -->
     <section class="flow-canvas lp-card">
+      <template v-if="store.activeFlow">
+        <header class="bar-top">
+          <div class="title-row">
+            <span class="lp-section-header">{{ t('flows.graphTitle') }}</span>
+            <strong class="lp-mono">{{ store.activeFlow.name }}</strong>
+          </div>
+          <div class="btn-row">
+            <button type="button" class="lp-btn tiny-btn" :disabled="store.executingFlow" @click="editFlow()">
+              {{ t('flows.editBlocks') }}
+            </button>
+            <button v-if="visibleRun" type="button" class="lp-btn tiny-btn" @click="copyTraceJSON">
+              {{ copiedTrace ? t('portability.copied') : t('flows.copyTrace') }}
+            </button>
+            <button type="button" class="lp-btn lp-btn-primary tiny-btn" :disabled="store.executingFlow || dependenciesBusy" @click="handleRunFlow">
+              {{ store.executingFlow ? t('flows.running') : t('flows.run') }}
+            </button>
+          </div>
+        </header>
+        <div v-if="batch || visibleRun || live" class="run-summary">
+          <label v-if="batch" class="scenario-select lp-mono">
+            {{ t('flows.scenarioView') }}
+            <select class="lp-select" :value="visibleRun ? batch.results.indexOf(visibleRun) : -1"
+              @change="selectedScenario = Number(($event.target as HTMLSelectElement).value)">
+              <option v-for="(result, index) in batch.results" :key="index" :value="index">
+                {{ result.scenarioName }} · {{ result.success ? t('assert.passBadge') : t('assert.failBadge') }}
+              </option>
+            </select>
+          </label>
+          <span v-if="live?.scenarioName" class="lp-badge">{{ live.scenarioName }}</span>
+          <span v-if="visibleRun" class="lp-badge" :class="visibleRun.success ? 'lp-badge-success' : 'lp-badge-error'">
+            {{ visibleRun.success ? t('assert.passBadge') : t('assert.failBadge') }} · {{ visibleRun.totalLatencyMs }} ms
+          </span>
+          <span v-if="visibleRun?.error" class="err-line lp-mono">{{ visibleRun.error }}</span>
+        </div>
+
+        <div v-if="store.activeFlow.blocks.length === 0" class="empty-hint lp-mono center-empty">
+          <p>{{ t('flows.emptyGraph') }}</p>
+          <button class="lp-btn tiny-btn" @click="editFlow()">{{ t('flows.editBlocks') }}</button>
+        </div>
+        <ol v-else ref="graphRef" class="connected-flow">
+          <li v-for="(block, index) in store.activeFlow.blocks" :key="block.id" class="connected-step"
+            :data-flow-node="block.id"
+            :class="['node-' + stepStatus(block), { 'has-next': index < store.activeFlow.blocks.length - 1 &&
+              (!block.condition || !block.enabled || branchActions(block).some((branch) => branch.action === 'continue')) }]">
+            <article class="flow-node lp-card-muted">
+              <div class="node-top">
+                <span class="node-index lp-mono">{{ index + 1 }}</span>
+                <div class="node-name">
+                  <strong class="lp-mono">{{ block.label }}</strong>
+                  <span class="node-id lp-mono">{{ block.apiId || (block.type === 'condition' ? 'IF / ELSE' : block.type) }}</span>
+                </div>
+                <span class="lp-badge" :class="{
+                  'lp-badge-success': stepStatus(block) === 'passed',
+                  'lp-badge-error': stepStatus(block) === 'failed',
+                  'lp-badge-warning': stepStatus(block) === 'running'
+                }">
+                  {{ t('flows.step.' + stepStatus(block)) }}<template v-if="stepTraceByBlockId[block.id]?.httpStatus">
+                    · {{ stepTraceByBlockId[block.id].httpStatus }}
+                  </template>
+                </span>
+                <button v-if="stepTraceByBlockId[block.id] && stepStatus(block) !== 'running'" type="button"
+                  class="lp-btn tiny-btn" @click="inspector = stepTraceByBlockId[block.id]">
+                  {{ t('flows.stepConsole') }}
+                </button>
+                <button type="button" class="lp-btn tiny-btn" :disabled="store.executingFlow" @click="editFlow(block.id)">
+                  {{ t('variants.editBtn') }}
+                </button>
+              </div>
+              <div v-if="block.condition && block.enabled" class="branch-links">
+                <template v-for="branch in branchActions(block)" :key="branch.label">
+                  <button v-if="branch.action.startsWith('jump:')" type="button" class="lp-btn tiny-btn"
+                    :class="{ 'lp-btn-selected': stepTraceByBlockId[block.id]?.branchAction === branch.action }"
+                    @click="graphNode(branch.action.slice(5))?.scrollIntoView({ block: 'nearest' })">
+                    {{ branch.label }} · {{ branchLabel(branch.action) }}
+                  </button>
+                  <span v-else class="lp-badge"
+                    :class="{ 'lp-badge-success': stepTraceByBlockId[block.id]?.branchAction === branch.action }">
+                    {{ branch.label }} · {{ branchLabel(branch.action) }}
+                  </span>
+                </template>
+              </div>
+              <p v-if="stepTraceByBlockId[block.id]?.error" class="err-line lp-mono">{{ stepTraceByBlockId[block.id].error }}</p>
+            </article>
+          </li>
+        </ol>
+      </template>
+      <div v-else class="empty-hint lp-mono center-empty">{{ t('flows.selectPrompt') }}</div>
+    </section>
+
+    <Teleport to="body">
+      <div v-if="editorOpen && store.activeFlow" class="lp-modal-backdrop" @click.self="editorOpen = false"
+        @keydown.esc.stop="editorOpen = false">
+        <section ref="editorRef" class="lp-modal flow-editor" role="dialog" aria-modal="true"
+          :aria-label="t('flows.editBlocks')">
       <template v-if="store.activeFlow">
         <div class="bar-top">
           <div class="title-row">
@@ -460,9 +619,10 @@ async function copyTraceJSON(): Promise<void> {
             </select>
           </div>
           <div class="btn-row">
+            <button type="button" class="lp-btn tiny-btn" @click="editorOpen = false">{{ t('tabs.close') }}</button>
             <button class="lp-btn tiny-btn" @click="addApiBlock">{{ t('flows.addApiBlock') }}</button>
             <button class="lp-btn tiny-btn" @click="addConditionBlock">{{ t('flows.addCondBlock') }}</button>
-            <button class="lp-btn tiny-btn" :disabled="store.savingFlow" @click="handleSave">
+            <button class="lp-btn tiny-btn" :disabled="store.savingFlow" @click="handleSaveAndClose">
               {{ savedFlash ? t('flows.saved') : t('flows.save') }}
             </button>
             <button
@@ -529,7 +689,7 @@ async function copyTraceJSON(): Promise<void> {
           <!-- Visual Block Sequence -->
           <p v-if="dependencyNotice" class="lp-badge lp-badge-success" role="status">{{ dependencyNotice }}</p>
           <div class="blocks-stack">
-            <div v-for="(blk, idx) in store.activeFlow.blocks" :key="blk.id" class="block-wrapper">
+            <div v-for="(blk, idx) in store.activeFlow.blocks" :key="blk.id" class="block-wrapper" :data-edit-block="blk.id">
               <div
                 class="block-card lp-card"
                 :class="stepTraceByBlockId[blk.id] ? 'trace-' + stepTraceByBlockId[blk.id].status : ''"
@@ -740,139 +900,72 @@ async function copyTraceJSON(): Promise<void> {
         </div>
       </template>
 
-      <div v-else class="empty-hint lp-mono center-empty">
-        {{ t('flows.selectPrompt') }}
+        </section>
       </div>
+    </Teleport>
 
-      <TerminalSpinnerOverlay
-        v-if="store.executingFlow && store.activeFlow"
-        :command-line="`lpost flow --flow ${store.activeFlow.id}`"
-        :message="t('req.flowRunningWait')"
-      />
-    </section>
-
-    <!-- Right Panel: Step-by-Step Execution Trace -->
-    <section class="flow-trace lp-card">
-      <div class="bar-top">
-        <div class="label-help">
-          <span class="lp-section-header">{{ t('flows.traceTitle') }}</span>
-          <HelpTipButton title-key="flows.help.traceTitle" body-key="flows.help.traceBody" />
-        </div>
-        <button
-          v-if="store.lastFlowRun || store.lastFlowBatch"
-          class="lp-btn tiny-btn"
-          @click="copyTraceJSON"
-        >
-          {{ copiedTrace ? t('portability.copied') : t('flows.copyTrace') }}
-        </button>
-      </div>
-
-      <div class="trace-scroll">
-        <template v-if="store.lastFlowBatch">
-          <div class="lp-badge" :class="store.lastFlowBatch.failedCases === 0 ? 'lp-badge-success' : 'lp-badge-error'">
-            {{
-              t('flows.batchSummary', {
-                passed: store.lastFlowBatch.passedCases,
-                total: store.lastFlowBatch.totalCases,
-                failed: store.lastFlowBatch.failedCases,
-              })
-            }}
-          </div>
-          <div
-            v-for="(res, idx) in store.lastFlowBatch.results"
-            :key="idx"
-            class="trace-card lp-card-muted"
-          >
-            <div class="bar-top">
-              <span class="lp-mono trace-title">{{ res.scenarioName }}</span>
-              <span class="lp-badge" :class="res.success ? 'lp-badge-success' : 'lp-badge-error'">
-                {{ res.success ? t('assert.passBadge') : t('assert.failBadge') }} · {{ res.totalLatencyMs }}ms
-              </span>
-            </div>
-            <div v-if="res.error" class="err-line lp-mono">{{ res.error }}</div>
-          </div>
-        </template>
-
-        <template v-else-if="store.lastFlowRun">
-          <div class="bar-top">
-            <span
-              class="lp-badge"
-              :class="store.lastFlowRun.success ? 'lp-badge-success' : 'lp-badge-error'"
-            >
-              {{ store.lastFlowRun.success ? t('assert.passBadge') : t('assert.failBadge') }}
-            </span>
-            <span class="lp-badge">{{ store.lastFlowRun.totalLatencyMs }} ms</span>
-          </div>
-
-          <div v-if="store.lastFlowRun.error" class="err-line lp-mono">
-            {{ store.lastFlowRun.error }}
-          </div>
-
-          <div
-            v-for="(step, idx) in store.lastFlowRun.steps"
-            :key="idx"
-            class="trace-card lp-card-muted"
-          >
-            <div class="bar-top">
-              <span class="lp-mono trace-title">{{ idx + 1 }}. {{ step.label }}</span>
-              <span
-                class="lp-badge"
-                :class="
-                  step.status === 'passed'
-                    ? 'lp-badge-success'
-                    : step.status === 'failed'
-                      ? 'lp-badge-error'
-                      : 'lp-badge-warning'
-                "
-              >
-                {{ step.status.toUpperCase() }}
-                <template v-if="step.httpStatus"> · {{ step.httpStatus }}</template>
-              </span>
-            </div>
-            <div v-if="step.resolvedUrl" class="trace-sub lp-mono">{{ step.resolvedUrl }}</div>
-            <div v-if="step.branchAction" class="trace-sub lp-mono">
-              branch: {{ step.branchAction }} ({{ step.conditionResult }})
-            </div>
-            <div
-              v-if="step.extractedVariables && Object.keys(step.extractedVariables).length > 0"
-              class="ext-badges"
-            >
-              <span
-                v-for="(v, k) in step.extractedVariables"
-                :key="k"
-                class="lp-badge lp-badge-success"
-              >
-                {{ t('flows.extractedLabel') }}: {{ k }}={{ v }}
-              </span>
-            </div>
-            <div v-if="step.error" class="err-line lp-mono">{{ step.error }}</div>
-          </div>
-        </template>
-
-        <div v-else class="empty-hint lp-mono center-empty">
-          {{ t('flows.traceEmpty') }}
-        </div>
-      </div>
-    </section>
-
+    <FlowStepConsole v-if="inspector" :step="inspector" @close="inspector = null" />
     <FlowJsonImportModal v-if="showImportFlowModal" @close="showImportFlowModal = false" />
     <FlowAiPromptModal v-if="showAiPromptModal" @close="showAiPromptModal = false" />
   </div>
 </template>
 
 <style scoped>
+
+.connected-flow {
+  margin: 0;
+  padding: 8px clamp(4px, 3vw, 32px) 12px;
+  overflow: auto;
+  min-height: 0;
+  list-style: none;
+}
+.connected-step { position: relative; padding-bottom: 22px; }
+.connected-step.has-next::after {
+  position: absolute; content: ''; left: 29px; bottom: 0; height: 22px; width: 2px;
+  background: var(--lp-accent-muted);
+}
+.connected-step.has-next::before {
+  position: absolute; content: ''; left: 26px; bottom: 0; border: 4px solid transparent;
+  border-top-color: var(--lp-accent-muted); transform: translateY(4px);
+}
+.flow-node { padding: 9px 11px; border-left: 3px solid var(--lp-border); }
+.node-passed .flow-node { border-left-color: var(--lp-success); }
+.node-failed .flow-node { border-left-color: var(--lp-error); }
+.node-running .flow-node {
+  border-color: var(--lp-accent);
+  box-shadow: 0 0 0 2px var(--lp-accent-soft);
+}
+.node-skipped .flow-node, .node-notRun .flow-node { opacity: 0.78; }
+.node-top, .branch-links, .run-summary {
+  display: flex; flex-wrap: wrap; align-items: center; gap: 6px;
+}
+.node-index {
+  display: grid; place-items: center; min-width: 31px; min-height: 29px;
+  border-radius: var(--lp-radius-sm); background: var(--lp-accent-soft); color: var(--lp-accent-muted);
+}
+.node-name { display: grid; flex: 1 1 130px; min-width: 0; overflow-wrap: anywhere; }
+.node-id { font-size: 11px; color: var(--lp-text-muted); }
+.branch-links { margin-top: 7px; padding-left: 37px; }
+.run-summary { border-bottom: 1px solid var(--lp-border); padding-bottom: 6px; }
+.scenario-select { display: flex; align-items: center; gap: 5px; font-size: 11px; }
+.flow-editor {
+  display: flex; flex-direction: column; gap: 8px; width: min(880px, 100%);
+  max-width: 880px; height: min(88vh, 920px); overflow: hidden;
+}
+.flow-editor .canvas-scroll { padding-right: 3px; }
+
 .flows-grid {
   flex: 1;
   min-height: 0;
   display: grid;
-  grid-template-columns: 240px 1.4fr 1fr;
+  grid-template-columns: minmax(155px, 240px) minmax(0, 1fr);
   gap: 10px;
   overflow: hidden;
 }
 
 @media (max-width: 1080px) {
   .flows-grid {
-    grid-template-columns: 220px 1fr;
+    grid-template-columns: minmax(130px, 210px) minmax(0, 1fr);
     overflow-y: auto;
   }
 }

@@ -24,6 +24,7 @@ import type {
   FlowDefinition,
   FlowImportResult,
   FlowRunResult,
+  FlowProgress,
   FlowSummary,
   HTTPWireLog,
   ImportMode,
@@ -99,6 +100,10 @@ interface WailsAppControllerBinding {
     envOverride: string,
     baseURLOverride: string,
   ): Promise<FlowBatchRunResult>;
+  ExecuteFlowLive(flow: FlowDefinition, envOverride: string, baseURLOverride: string,
+    varOverrides: Record<string, string>, requestId: string): Promise<FlowRunResult>;
+  ExecuteFlowBatchLive(flow: FlowDefinition, envOverride: string, baseURLOverride: string,
+    requestId: string): Promise<FlowBatchRunResult>;
   ParseBatchScenarios(rawText: string): Promise<BatchScenarioRow[]>;
   ExportFlowJSON(projectID: string, flowID: string, includeAPIs: boolean): Promise<string>;
   ImportFlowJSON(projectID: string, rawJSON: string, mode: string): Promise<FlowImportResult>;
@@ -272,6 +277,12 @@ export const wailsBridge = {
     envOverride = '',
     baseURLOverride = '',
   ): Promise<FlowBatchRunResult> => requireBinding().ExecuteFlowBatch(flow, envOverride, baseURLOverride),
+  executeFlowLive: (flow: FlowDefinition, env: string, base: string, vars: Record<string, string>, requestId: string) =>
+    requireBinding().ExecuteFlowLive(flow, env, base, vars, requestId),
+  executeFlowBatchLive: (flow: FlowDefinition, env: string, base: string, requestId: string) =>
+    requireBinding().ExecuteFlowBatchLive(flow, env, base, requestId),
+  onFlowProgress: (callback: (progress: FlowProgress) => void): (() => void) =>
+    window.runtime?.EventsOn?.('flow:progress', (data) => callback(data as FlowProgress)) ?? (() => {}),
   parseBatchScenarios: (rawText: string): Promise<BatchScenarioRow[]> => requireBinding().ParseBatchScenarios(rawText),
   exportFlowJSON: (projectID: string, flowID: string, includeAPIs = true): Promise<string> =>
     requireBinding().ExportFlowJSON(projectID, flowID, includeAPIs),

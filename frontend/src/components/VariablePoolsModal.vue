@@ -4,7 +4,7 @@
   Modified: 2026-12-01
 -->
 <script setup lang="ts">
-import { computed, ref } from 'vue';
+import { computed, nextTick, ref } from 'vue';
 import type { VariablePool } from '@/models/workspace';
 import { useWorkspaceStore } from '@/controllers/workspaceStore';
 import { useI18n } from '@/services/i18nService';
@@ -16,6 +16,7 @@ const scopeFilter = ref<'all' | 'global' | 'variant'>('all');
 const editing = ref(false);
 const draftId = ref('');
 const draftName = ref('');
+const draftNameInput = ref<HTMLInputElement | null>(null);
 const draftScope = ref<'global' | 'variant'>('global');
 const draftVariantId = ref('');
 const draftDesc = ref('');
@@ -58,6 +59,19 @@ function openEditPool(pool: VariablePool): void {
   draftValues.value = [...(pool.values ?? [])];
   draftActiveValue.value = pool.activeValue || pool.values?.[0] || '';
   newValueInput.value = '';
+}
+
+async function duplicatePool(pool: VariablePool): Promise<void> {
+  openEditPool(pool);
+  draftId.value = '';
+  const base = t('pools.copyName', { name: pool.name });
+  const names = new Set(store.projectPools.map(({ name }) => name.trim().toLowerCase()));
+  let name = base;
+  for (let suffix = 2; names.has(name.toLowerCase()); suffix++) name = `${base} ${suffix}`;
+  draftName.value = name;
+  await nextTick();
+  draftNameInput.value?.focus();
+  draftNameInput.value?.select();
 }
 
 function addDraftValues(): void {
@@ -173,6 +187,7 @@ async function handlePropagate(pool: VariablePool, val: string): Promise<void> {
             <div>
               <label class="lp-label">{{ t('pools.nameLabel') }}</label>
               <input
+                ref="draftNameInput"
                 v-model="draftName"
                 class="lp-input"
                 :placeholder="t('pools.namePlaceholder')"
@@ -281,7 +296,7 @@ async function handlePropagate(pool: VariablePool, val: string): Promise<void> {
                 <span class="pool-name lp-mono">{{ pool.name }}</span>
                 <span
                   class="lp-badge"
-                  :class="pool.scope === 'variant' ? '' : 'lp-badge-success'"
+
                 >
                   {{
                     pool.scope === 'variant'
@@ -294,12 +309,17 @@ async function handlePropagate(pool: VariablePool, val: string): Promise<void> {
                 <button type="button" class="lp-btn sm-btn" @click="openEditPool(pool)">
                   ✎ {{ t('variants.editBtn') }}
                 </button>
+                <button type="button" class="lp-btn sm-btn" @click="duplicatePool(pool)">
+                  {{ t('pools.duplicateBtn') }}
+                </button>
                 <button type="button" class="lp-btn lp-btn-danger sm-btn" @click="handleDeletePool(pool)">
                   ×
                 </button>
               </div>
             </div>
 
+            <details class="pool-detail">
+              <summary>{{ t('pools.valueCount', { count: pool.values.length }) }}</summary>
             <div v-if="pool.description" class="pool-sub">{{ pool.description }}</div>
 
             <div class="pool-values-row">
@@ -331,6 +351,7 @@ async function handlePropagate(pool: VariablePool, val: string): Promise<void> {
                 ⚡ {{ t('pools.propagateBtn') }}
               </button>
             </div>
+            </details>
           </div>
         </div>
       </div>
@@ -478,6 +499,18 @@ async function handlePropagate(pool: VariablePool, val: string): Promise<void> {
   color: var(--lp-text-muted);
 }
 
+.pool-detail {
+  font-size: 11px;
+  color: var(--lp-text-muted);
+}
+.pool-detail summary {
+  cursor: pointer;
+  width: fit-content;
+}
+.pool-detail[open] summary {
+  margin-bottom: 6px;
+}
+
 .pool-card {
   display: flex;
   flex-direction: column;
@@ -507,6 +540,8 @@ async function handlePropagate(pool: VariablePool, val: string): Promise<void> {
 
 .pool-card-acts {
   display: flex;
+  flex-wrap: wrap;
+  justify-content: flex-end;
   gap: 5px;
 }
 

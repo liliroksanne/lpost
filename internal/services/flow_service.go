@@ -189,6 +189,7 @@ func (s *FlowService) ExecuteFlow(
 	envOverride string,
 	baseURLOverride string,
 	varOverrides map[string]string,
+	progress ...func(models.FlowProgress),
 ) (*models.FlowRunResult, error) {
 	projID := models.SlugifyName(projectID)
 	project, err := s.projectRepo.GetProjectByID(projID)
@@ -199,7 +200,7 @@ func (s *FlowService) ExecuteFlow(
 	if err != nil {
 		return nil, err
 	}
-	return s.ExecuteFlowDefinition(project, flow, envOverride, baseURLOverride, varOverrides, "")
+	return s.ExecuteFlowDefinition(project, flow, envOverride, baseURLOverride, varOverrides, "", progress...)
 }
 
 // ExecuteFlowDefinition executes a workflow definition in memory without altering saved defaults.
@@ -212,6 +213,7 @@ func (s *FlowService) ExecuteFlowDefinition(
 	baseURLOverride string,
 	varOverrides map[string]string,
 	scenarioName string,
+	progress ...func(models.FlowProgress),
 ) (*models.FlowRunResult, error) {
 	if project == nil || flow == nil {
 		return nil, errors.New("project and workflow definition are required")
@@ -243,6 +245,18 @@ func (s *FlowService) ExecuteFlowDefinition(
 
 	started := time.Now()
 	steps := make([]models.FlowStepTrace, 0, len(flow.Blocks))
+	runID := fmt.Sprintf("flow-%d-%d", time.Now().UTC().UnixNano(), atomic.AddUint64(&executionIDSeq, 1))
+	publish := func(step models.FlowStepTrace) {
+		for _, notify := range progress {
+			notify(models.FlowProgress{
+				RunID: runID, ProjectID: project.ID, FlowID: flow.ID, ScenarioName: scenarioName, Step: step,
+			})
+		}
+	}
+	appendStep := func(step models.FlowStepTrace) {
+		steps = append(steps, step)
+		publish(step)
+	}
 	lastHTTPStatus := 0
 	lastRespBody := ""
 	flowResponses := make(map[string]string)
@@ -263,7 +277,7 @@ func (s *FlowService) ExecuteFlowDefinition(
 		blk := flow.Blocks[idx]
 
 		if !blk.Enabled {
-			steps = append(steps, models.FlowStepTrace{
+			appendStep(models.FlowStepTrace{
 				BlockID:   blk.ID,
 				BlockType: blk.Type,
 				Label:     blk.Label,
@@ -274,10 +288,11 @@ func (s *FlowService) ExecuteFlowDefinition(
 			continue
 		}
 
+		publish(models.FlowStepTrace{BlockID: blk.ID, BlockType: blk.Type, Label: blk.Label, APIID: blk.APIID, Status: "running"})
 		switch strings.ToLower(strings.TrimSpace(blk.Type)) {
 		case "api":
 			step, rec, err := s.executeAPIBlock(project, blk, envOverride, baseURLOverride, vars, flowResponses)
-			steps = append(steps, step)
+			appendStep(step)
 			if err != nil {
 				flowSuccess = false
 				flowErr = err.Error()
@@ -303,7 +318,7 @@ func (s *FlowService) ExecuteFlowDefinition(
 			step, nextIdx, stop, stopSuccess, stopErr := s.executeConditionBlock(
 				blk, idx, lastHTTPStatus, lastRespBody, vars, blockIndexByID,
 			)
-			steps = append(steps, step)
+			appendStep(step)
 			if stop {
 				if !stopSuccess {
 					flowSuccess = false
@@ -315,7 +330,7 @@ func (s *FlowService) ExecuteFlowDefinition(
 			idx = nextIdx
 
 		default:
-			steps = append(steps, models.FlowStepTrace{
+			appendStep(models.FlowStepTrace{
 				BlockID:   blk.ID,
 				BlockType: blk.Type,
 				Label:     blk.Label,
@@ -329,7 +344,7 @@ func (s *FlowService) ExecuteFlowDefinition(
 	}
 
 	result := &models.FlowRunResult{
-		RunID:          fmt.Sprintf("flow-%d-%d", time.Now().UTC().UnixNano(), atomic.AddUint64(&executionIDSeq, 1)),
+		RunID:          runID,
 		ScenarioName:   scenarioName,
 		ProjectID:      project.ID,
 		FlowID:         flow.ID,
@@ -423,6 +438,7 @@ func (s *FlowService) executeAPIBlock(
 		return trace, nil, err
 	}
 
+	trace.ExecutionID = rec.ID
 	trace.HTTPStatus = rec.StatusCode
 	trace.LatencyMs = rec.LatencyMs
 	trace.ResolvedURL = rec.ResolvedURL
@@ -525,6 +541,7 @@ func (s *FlowService) ExecuteBatch(
 	envOverride string,
 	baseURLOverride string,
 	scenarios []models.BatchScenarioRow,
+	progress ...func(models.FlowProgress),
 ) (*models.FlowBatchRunResult, error) {
 	projID := models.SlugifyName(projectID)
 	project, err := s.projectRepo.GetProjectByID(projID)
@@ -555,7 +572,7 @@ func (s *FlowService) ExecuteBatch(
 		if name == "" {
 			name = fmt.Sprintf("Case #%d", idx+1)
 		}
-		runRes, err := s.ExecuteFlowDefinition(project, flow, envOverride, baseURLOverride, row.Variables, name)
+		runRes, err := s.ExecuteFlowDefinition(project, flow, envOverride, baseURLOverride, row.Variables, name, progress...)
 		if err != nil {
 			batch.TotalCases++
 			batch.FailedCases++

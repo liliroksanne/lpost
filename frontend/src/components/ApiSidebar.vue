@@ -14,6 +14,49 @@ const store = useWorkspaceStore();
 const { t } = useI18n();
 
 const search = ref('');
+const treeScroll = ref<HTMLElement | null>(null);
+const locatingApi = ref(false);
+
+async function revealActiveApi(manual = false): Promise<void> {
+  const api = store.activeApi;
+  if (!api || (manual && locatingApi.value) || (!manual && search.value.trim())) return;
+  if (manual) locatingApi.value = true;
+  try {
+    if (manual) {
+      search.value = '';
+      if (!store.filteredApiSummaries.some((item) => item.id === api.id)) {
+        await store.selectVariant(api.variant || '__general__');
+      }
+    }
+    if (store.activeApi?.id !== api.id || store.activeProject?.id !== api.projectId) return;
+    const summary = store.filteredApiSummaries.find((item) => item.id === api.id);
+    if (!summary) return;
+    const folder = summary.folder.trim() || '__root__';
+    if (store.isFolderCollapsed(folder)) void store.toggleFolderCollapsed(folder);
+
+    await nextTick();
+    const tree = treeScroll.value;
+    const row = tree?.querySelector<HTMLElement>('[data-active-api]');
+    if (!tree || !row || store.activeApi?.id !== api.id || store.activeProject?.id !== api.projectId) return;
+    const area = tree.getBoundingClientRect();
+    const position = row.getBoundingClientRect();
+    tree.scrollTop += position.top - area.top - (tree.clientHeight - position.height) / 2;
+  } finally {
+    if (manual) locatingApi.value = false;
+  }
+}
+
+watch(
+  () => [
+    store.activeProject?.id,
+    store.activeApi?.id,
+    store.filteredApiSummaries.find((item) => item.id === store.activeApi?.id)?.folder,
+  ],
+  (current, previous) => {
+    if (current[1] && current.some((value, index) => value !== previous?.[index])) void revealActiveApi();
+  },
+  { immediate: true, flush: 'post' },
+);
 const creating = ref(false);
 const newName = ref('');
 const folderMode = ref('__root__');
@@ -813,11 +856,16 @@ async function applyApiMove(sourceApiId: string, targetFolder: string, beforeApi
       </div>
     </div>
 
-    <input
-      v-model="search"
-      class="lp-input search-input"
-      :placeholder="t('sidebar.searchPlaceholder')"
-    />
+    <div class="sidebar-search">
+      <input v-model="search" class="lp-input search-input" :placeholder="t('sidebar.searchPlaceholder')" />
+      <button type="button" class="lp-btn locate-api" :disabled="!store.activeApi || locatingApi"
+        :title="t('sidebar.revealActive')" :aria-label="t('sidebar.revealActive')" @click="revealActiveApi(true)">
+        <svg width="15" height="15" viewBox="0 0 20 20" fill="none" stroke="currentColor" stroke-width="1.5" aria-hidden="true">
+          <circle cx="10" cy="10" r="6" /><circle cx="10" cy="10" r="1.5" />
+          <path d="M10 1v5m0 8v5M1 10h5m8 0h5" />
+        </svg>
+      </button>
+    </div>
 
     <div class="drag-tip lp-mono">{{ t('sidebar.multiSelectHint') }}</div>
 
@@ -901,7 +949,7 @@ async function applyApiMove(sourceApiId: string, targetFolder: string, beforeApi
       </div>
     </div>
 
-    <div class="tree-scroll">
+    <div ref="treeScroll" class="tree-scroll">
       <div v-if="groupedApis.length === 0" class="empty-tree lp-mono">
         {{ t('sidebar.empty') }}
       </div>
@@ -971,6 +1019,8 @@ async function applyApiMove(sourceApiId: string, targetFolder: string, beforeApi
           >
             <div
               class="api-row"
+              :data-active-api="store.activeApi?.id === api.id ? '' : undefined"
+              :aria-current="store.activeApi?.id === api.id ? 'true' : undefined"
               :class="{
                 active: store.activeApi?.id === api.id,
                 'multi-selected': selectedApiSet.has(api.id),
@@ -1251,7 +1301,21 @@ async function applyApiMove(sourceApiId: string, targetFolder: string, beforeApi
   font-size: 10.5px;
 }
 
+.sidebar-search {
+  display: flex;
+  align-items: stretch;
+  gap: 5px;
+}
+.locate-api {
+  display: grid;
+  place-items: center;
+  padding: 0;
+  width: 32px;
+  flex-shrink: 0;
+  color: var(--lp-accent-muted);
+}
 .search-input {
+  min-width: 0;
   padding: 6px 8px;
   font-size: 12px;
 }
@@ -1503,8 +1567,13 @@ async function applyApiMove(sourceApiId: string, targetFolder: string, beforeApi
 }
 
 .api-row.active {
-  background: var(--lp-accent-soft);
+  background: color-mix(in srgb, var(--lp-accent) 18%, var(--lp-canvas));
   border-color: var(--lp-accent);
+  box-shadow: inset 4px 0 0 var(--lp-accent);
+}
+.api-row.active .api-name {
+  color: var(--lp-accent-muted);
+  font-weight: 800;
 }
 
 .api-row.multi-selected {

@@ -157,11 +157,16 @@ const markedRawValues = computed(() => {
 });
 const templateRanges = computed(() => requestValueRanges(store.activeApi?.rawBody ?? ''));
 const currentLink = ref('');
+const linksExpanded = ref(false);
 const selectedLink = computed(() => bodyLinks.value.find((field) => field.path === currentLink.value));
-watch(() => [activeTab.value, store.activeApi?.id, store.activeApi?.projectId], () => { currentLink.value = ''; });
+watch(() => [activeTab.value, store.activeApi?.id, store.activeApi?.projectId], () => {
+  currentLink.value = '';
+  linksExpanded.value = false;
+});
 const linksByPath = computed(() => new Map(bodyLinks.value.map((field) => [field.path, field])));
 function openLink(path: string): void {
-  currentLink.value = currentLink.value === path ? '' : path;
+  linksExpanded.value = true;
+  currentLink.value = path;
 }
 
 async function editLinkedValue(path: string): Promise<void> {
@@ -1003,15 +1008,18 @@ async function handleSend(): Promise<void> {
       </div>
 
       <div v-if="bodyLinks.length && (activeTab === 'raw' || activeTab === 'form')" class="extractor-banner">
-        <strong>{{ t('extract.bodyHasLinks') }}</strong>
-        <div class="extractor-links">
+        <button type="button" class="lp-btn extractor-summary lp-mono"
+          :aria-expanded="linksExpanded" :title="t('extract.bodyHasLinks')" @click="linksExpanded = !linksExpanded">
+          {{ linksExpanded ? '▾' : '▸' }} {{ t('extract.linkCount', { count: bodyLinks.length }) }}
+        </button>
+        <div v-if="linksExpanded" class="extractor-links">
           <button v-for="field in bodyLinks" :key="field.path" type="button" class="lp-btn extractor-link lp-mono"
             :title="t('extract.linkSource', { source: linkLabel(field.path) })"
             :aria-expanded="currentLink === field.path" @click="openLink(field.path)">
             {{ field.path }}
           </button>
         </div>
-        <div v-if="selectedLink" class="extractor-details">
+        <div v-if="linksExpanded && selectedLink" class="extractor-details">
           <span class="link-source lp-mono">{{ t('extract.linkSource', { source: linkLabel(selectedLink.path) }) }}</span>
           <button v-for="source in selectedLink.sources" :key="source.apiId + source.pointer" type="button" class="lp-btn tiny-btn"
             @click="goToLinkSource(source.apiId)">
@@ -1093,11 +1101,12 @@ async function handleSend(): Promise<void> {
             </div>
 
             <div v-if="linksOutsideSchema.length" class="linked-fields">
-              <label v-for="field in linksOutsideSchema" :key="field.path" class="linked-field">
+              <div v-for="field in linksOutsideSchema" :key="field.path" class="linked-field">
                 <span class="lp-label">{{ field.path }}</span>
                 <input class="lp-input extracted-value" readonly :title="linkLabel(field.path)" :value="field.value ?? ''" :placeholder="t('extract.linkUnavailable')" />
-                <span class="link-source lp-mono">{{ t('extract.linkSource', { source: linkLabel(field.path) }) }}</span>
-              </label>
+                <button type="button" class="lp-btn extractor-origin lp-mono" :title="linkLabel(field.path)"
+                  @click="openLink(field.path)">{{ t('extract.originButton') }}</button>
+              </div>
             </div>
             <div v-if="bodyPreviewError && bodyLinks.length" class="hint-text lp-mono" role="alert">
               {{ t('extract.previewError', { message: bodyPreviewError }) }}
@@ -1155,7 +1164,8 @@ async function handleSend(): Promise<void> {
                     <div v-if="linksByPath.has(field.path)" class="linked-field">
                       <input class="lp-input extracted-value" readonly :title="linkLabel(field.path)" :aria-label="field.label || field.path"
                         :value="linksByPath.get(field.path)?.value ?? ''" :placeholder="t('extract.linkUnavailable')" />
-                      <span class="link-source lp-mono">{{ t('extract.linkSource', { source: linkLabel(field.path) }) }}</span>
+                      <button type="button" class="lp-btn extractor-origin lp-mono" :title="linkLabel(field.path)"
+                        @click="openLink(field.path)">{{ t('extract.originButton') }}</button>
                     </div>
                     <!-- Variable Pool Combobox (Propagates across consuming APIs) -->
                     <div
@@ -1312,24 +1322,20 @@ async function handleSend(): Promise<void> {
             </div>
           </div>
 
-          <!-- Raw JSON Pool Notice Banner -->
-          <div v-if="poolManagedFields.length > 0" class="raw-pool-notice lp-mono">
-            <div class="raw-pool-top">
-              <span>🔒 {{ t('pools.rawJsonNoticeTitle') }}</span>
-              <button
-                type="button"
-                class="lp-btn tiny-btn"
-                @click="store.showVariablePoolsModal = true"
-              >
-                🎱 {{ t('pools.manageBtn') }}
-              </button>
-            </div>
+          <details v-if="poolManagedFields.length" class="raw-pool-notice lp-mono">
+            <summary :title="t('pools.rawJsonNoticeTitle')">
+              {{ t('pools.boundFields', { count: poolManagedFields.length }) }}
+            </summary>
             <div class="raw-pool-chips">
               <span v-for="item in poolManagedFields" :key="item.field.path" class="lp-badge">
-                {{ item.field.path }} → {{ item.pool?.name }}: "{{ item.pool?.activeValue || '—' }}"
+                {{ item.field.path }} → {{ item.pool?.name }}
               </span>
+              <button type="button" class="lp-btn tiny-btn" @click="store.showVariablePoolsModal = true">
+                {{ t('pools.manageBtn') }}
+              </button>
             </div>
-          </div>
+          </details>
+
 
           <div v-if="rawSearchOpen" class="param-search-bar">
             <input
@@ -1797,15 +1803,21 @@ async function handleSend(): Promise<void> {
 
 <style scoped>
 .extractor-banner {
-  border: 1px solid var(--lp-success-border);
-  border-radius: var(--lp-radius-sm);
-  background: var(--lp-success-soft);
-  color: var(--lp-text);
   display: grid;
+  justify-items: start;
   flex-shrink: 0;
-  gap: 6px;
-  padding: 7px 9px;
+  gap: 4px;
+  padding: 0 2px;
   font-size: 11px;
+}
+.extractor-summary,
+.extractor-origin {
+  padding: 2px 6px;
+  color: var(--lp-accent-muted);
+  font-size: 10.5px;
+}
+.extractor-origin {
+  justify-self: start;
 }
 .extractor-links,
 .extractor-details {
@@ -1820,12 +1832,12 @@ async function handleSend(): Promise<void> {
 }
 .extractor-link,
 .lp-input.extracted-value {
-  color: var(--lp-success);
-  border-color: var(--lp-success-border);
+  color: var(--lp-accent-muted);
+  border-color: var(--lp-accent-muted);
 }
 .extractor-link[aria-expanded="true"],
 .lp-input.extracted-value {
-  background: var(--lp-success-soft);
+  background: var(--lp-accent-soft);
 }
 
 .linked-fields,
@@ -2367,25 +2379,13 @@ async function handleSend(): Promise<void> {
 }
 
 .raw-pool-notice {
-  display: flex;
-  flex-direction: column;
-  gap: 5px;
-  padding: 7px 9px;
-  border-radius: 5px;
-  background: var(--lp-info-soft);
-  border: 1px solid var(--lp-info-border);
-  color: var(--lp-info);
+  color: var(--lp-text-muted);
   font-size: 10.5px;
 }
-
-.raw-pool-top {
-  display: flex;
-  align-items: center;
-  justify-content: space-between;
-  gap: 8px;
-  font-weight: 700;
+.raw-pool-notice summary {
+  cursor: pointer;
+  width: fit-content;
 }
-
 .raw-pool-chips {
   display: flex;
   flex-wrap: wrap;

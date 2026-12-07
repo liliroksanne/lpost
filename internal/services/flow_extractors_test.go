@@ -39,6 +39,9 @@ func TestFlowResponseReferencesUseCurrentRunAndKeepBodyOverrides(t *testing.T) {
 			t.Fatal(err)
 		}
 		api.RawBody = spec.body
+		if spec.name == "destination" {
+			api.Assertions = []models.AssertionRule{{ID: "status", Type: "status", Expected: "200", Enabled: true}}
+		}
 		if _, err := apiService.SaveAPI(*api); err != nil {
 			t.Fatal(err)
 		}
@@ -64,7 +67,8 @@ func TestFlowResponseReferencesUseCurrentRunAndKeepBodyOverrides(t *testing.T) {
 				if err := json.NewDecoder(req.Body).Decode(&got); err != nil {
 					t.Fatal(err)
 				}
-				_, _ = w.Write([]byte(`{}`))
+				w.WriteHeader(http.StatusNotFound)
+				_, _ = w.Write([]byte(`{"error":"not found"}`))
 			}
 		},
 	)}})
@@ -73,9 +77,20 @@ func TestFlowResponseReferencesUseCurrentRunAndKeepBodyOverrides(t *testing.T) {
 		{ID: "b", Type: "api", APIID: "parallel", Enabled: true},
 		{ID: "c", Type: "api", APIID: "destination", Enabled: true, BodyOverrides: map[string]string{"quantity": "2"}},
 	}}
-	run, err := flowService.ExecuteFlowDefinition(project, flow, "", "", nil, "")
-	if err != nil || !run.Success {
+	var progress []models.FlowProgress
+	run, err := flowService.ExecuteFlowDefinition(project, flow, "", "", nil, "", func(update models.FlowProgress) {
+		progress = append(progress, update)
+	})
+	if err != nil || run.Success {
 		t.Fatalf("run = %+v, error = %v", run, err)
+	}
+	if len(progress) != 6 || progress[0].Step.Status != "running" ||
+		progress[5].Step.BlockID != "c" || progress[5].Step.Status != "failed" || progress[5].Step.HTTPStatus != 404 || progress[5].RunID != run.RunID {
+		t.Fatalf("unexpected live progress: %+v", progress)
+	}
+	destination, err := apis.GetExecutionRecord(progress[5].Step.ExecutionID)
+	if err != nil || destination.APIID != "destination" || destination.ResponseBody != `{"error":"not found"}` {
+		t.Fatalf("unexpected HTTP record: %+v, %v", destination, err)
 	}
 	if got["value"] != float64(123) || got["other"] != "kept" || got["quantity"] != float64(2) {
 		t.Fatalf("unexpected destination body: %+v", got)

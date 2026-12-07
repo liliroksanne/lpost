@@ -157,8 +157,8 @@ function onInput(event: Event): void {
 <style scoped>
 .syn-backdrop :deep(.syn-extracted),
 .syn-backdrop :deep(.syn-extracted span) {
-  background: var(--lp-success-soft);
-  color: var(--lp-success);
+  background: var(--lp-accent-soft);
+  color: var(--lp-accent-muted);
 }
 
 .syn-editor-wrap {

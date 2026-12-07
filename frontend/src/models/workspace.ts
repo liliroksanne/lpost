@@ -392,6 +392,7 @@ export interface FlowStepTrace {
   label: string;
   apiId?: string;
   status: 'passed' | 'failed' | 'skipped' | string;
+  executionId?: string;
   httpStatus?: number;
   latencyMs?: number;
   resolvedUrl?: string;
@@ -400,6 +401,15 @@ export interface FlowStepTrace {
   extractedVariables?: Record<string, string>;
   error?: string;
   responseSnippet?: string;
+}
+
+export interface FlowProgress {
+  requestId: string;
+  runId: string;
+  projectId: string;
+  flowId: string;
+  scenarioName?: string;
+  step: FlowStepTrace;
 }
 
 export interface FlowRunResult {
