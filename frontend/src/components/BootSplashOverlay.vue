@@ -58,7 +58,7 @@ const { t } = useI18n();
         </div>
 
         <div class="boot-progress-track">
-          <div class="boot-progress-bar" :style="{ width: Math.min(100, step * 25) + '%' }" />
+          <div class="boot-progress-bar" :style="{ transform: 'scaleX(' + Math.min(1, step / 4) + ')' }" />
         </div>
       </div>
     </div>
@@ -175,12 +175,13 @@ const { t } = useI18n();
 .boot-progress-bar {
   height: 100%;
   background: var(--lp-accent);
-  transition: width 0.22s ease;
+  transform-origin: left center;
+  transition: transform var(--lp-motion-view) var(--lp-motion-ease);
 }
 
 .boot-fade-enter-active,
 .boot-fade-leave-active {
-  transition: opacity 0.28s ease;
+  transition: opacity var(--lp-motion-view) var(--lp-motion-ease);
 }
 
 .boot-fade-enter-from,

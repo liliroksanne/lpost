@@ -291,7 +291,7 @@ onBeforeUnmount(() => {
     <ProjectTabBar />
 
     <main class="workspace-main">
-      <SettingsHubView v-if="store.showSettingsTab" />
+      <SettingsHubView v-if="store.showSettingsTab" class="lp-section-motion" />
 
       <template v-else-if="store.activeProject">
         <!-- Prominent, left-aligned, vertically centered Project Section Tabs -->
@@ -379,7 +379,8 @@ onBeforeUnmount(() => {
         <div
           v-if="store.uiState.activeSection === 'apis'"
           ref="workbenchRef"
-          class="workbench-grid"
+          class="workbench-grid lp-section-motion"
+          :key="store.activeProject.id"
           :class="{
             'sidebar-collapsed': store.sidebarCollapsed,
             'editor-expanded': store.editorExpanded,
@@ -407,13 +408,13 @@ onBeforeUnmount(() => {
           <ResponseViewer v-if="!store.editorExpanded" />
         </div>
 
-        <DashboardView v-else-if="store.uiState.activeSection === 'dashboard'" />
+        <DashboardView :key="store.activeProject.id" class="lp-section-motion" v-else-if="store.uiState.activeSection === 'dashboard'" />
 
-        <FlowBuilderView v-else-if="store.uiState.activeSection === 'flows'" />
+        <FlowBuilderView :key="store.activeProject.id" class="lp-section-motion" v-else-if="store.uiState.activeSection === 'flows'" />
 
-        <StressTestView v-else-if="store.uiState.activeSection === 'stress'" />
+        <StressTestView :key="store.activeProject.id" class="lp-section-motion" v-else-if="store.uiState.activeSection === 'stress'" />
 
-        <DbPromptView v-else />
+        <DbPromptView :key="store.activeProject.id" class="lp-section-motion" v-else />
       </template>
 
       <section v-else class="lp-card empty-state">
@@ -433,13 +434,19 @@ onBeforeUnmount(() => {
       <span>{{ store.appInfo.name }} {{ store.appInfo.version }}</span>
     </footer>
 
-    <ImportExportModal v-if="store.showImportExportModal" />
-    <DriveBackupModal v-if="store.showDriveBackupModal" />
+    <Transition name="lp-dialog">
+      <ImportExportModal v-if="store.showImportExportModal" />
+    </Transition>
+    <Transition name="lp-dialog">
+      <DriveBackupModal v-if="store.showDriveBackupModal" />
+    </Transition>
     <SyncConflictModal />
     <ChangeHistoryModal />
     <VariablePoolsModal />
     <GlobalEditContextMenu />
-    <AboutCreditsModal v-if="store.showAboutModal" />
+    <Transition name="lp-dialog">
+      <AboutCreditsModal v-if="store.showAboutModal" />
+    </Transition>
     <AlertConfirmModal />
     <BootSplashOverlay
       :visible="booting"
@@ -509,7 +516,7 @@ onBeforeUnmount(() => {
   align-items: center;
   justify-content: center;
   cursor: pointer;
-  transition: background-color 0.12s ease, color 0.12s ease;
+  transition: background-color var(--lp-motion-fast) var(--lp-motion-ease), color var(--lp-motion-fast) var(--lp-motion-ease);
 }
 
 .win-ctrl-btn:hover {
@@ -565,7 +572,7 @@ onBeforeUnmount(() => {
   letter-spacing: 0.04em;
   white-space: nowrap;
   cursor: pointer;
-  transition: background-color 0.15s ease, color 0.15s ease, border-color 0.15s ease;
+  transition: background-color var(--lp-motion-fast) var(--lp-motion-ease), color var(--lp-motion-fast) var(--lp-motion-ease), border-color var(--lp-motion-fast) var(--lp-motion-ease);
 }
 
 .tab-ico {
@@ -640,7 +647,7 @@ onBeforeUnmount(() => {
   height: 44px;
   border-radius: 2px;
   background: var(--lp-border);
-  transition: background-color 0.12s ease, height 0.12s ease, width 0.12s ease;
+  transition: background-color var(--lp-motion-fast) var(--lp-motion-ease), height 0.12s ease, width 0.12s ease;
 }
 
 .panel-resizer:hover::after,

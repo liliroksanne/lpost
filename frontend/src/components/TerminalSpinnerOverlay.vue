@@ -21,16 +21,30 @@ const elapsedSec = ref('0.0');
 let spinTimer: ReturnType<typeof setInterval> | null = null;
 let startedAt = 0;
 
+const reducedMotion = window.matchMedia('(prefers-reduced-motion: reduce)');
+const lightMotion = document.documentElement.dataset.motion === 'light';
+
+function startSpinner() {
+  if (spinTimer !== null) clearInterval(spinTimer);
+
+  const animate = !reducedMotion.matches;
+  if (!animate) frameIdx.value = 0;
+
+  spinTimer = setInterval(() => {
+    if (animate) frameIdx.value = (frameIdx.value + 1) % brailleFrames.length;
+    elapsedSec.value = ((performance.now() - startedAt) / 1000).toFixed(1);
+  }, reducedMotion.matches ? 500 : lightMotion ? 150 : 85);
+}
+
 onMounted(() => {
   startedAt = performance.now();
-  spinTimer = setInterval(() => {
-    frameIdx.value = (frameIdx.value + 1) % brailleFrames.length;
-    elapsedSec.value = ((performance.now() - startedAt) / 1000).toFixed(1);
-  }, 85);
+  startSpinner();
+  reducedMotion.addEventListener('change', startSpinner);
 });
 
 onBeforeUnmount(() => {
-  if (spinTimer) {
+  reducedMotion.removeEventListener('change', startSpinner);
+  if (spinTimer !== null) {
     clearInterval(spinTimer);
     spinTimer = null;
   }
@@ -56,12 +70,12 @@ onBeforeUnmount(() => {
         </div>
 
         <div class="term-status">
-          <span class="braille-spin">{{ brailleFrames[frameIdx] }}</span>
+          <span class="braille-spin" aria-hidden="true">{{ brailleFrames[frameIdx] }}</span>
           <span class="status-text">{{ message }}</span>
-          <span class="term-cursor">█</span>
+          <span class="term-cursor" aria-hidden="true">█</span>
         </div>
 
-        <div class="term-footer">
+        <div class="term-footer" aria-hidden="true">
           <span>{{ t('req.elapsedLabel') }}: {{ elapsedSec }}s</span>
         </div>
       </div>
@@ -75,7 +89,7 @@ onBeforeUnmount(() => {
   inset: 0;
   z-index: 45;
   background: var(--lp-overlay-backdrop);
-  backdrop-filter: blur(2.5px);
+  backdrop-filter: var(--lp-motion-overlay-filter);
   display: flex;
   align-items: center;
   justify-content: center;

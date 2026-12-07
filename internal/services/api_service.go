@@ -31,13 +31,13 @@ var (
 // Owner: Liliana Roksanne Diaz Maldonado
 // Modified: 2026-12-01
 type APIService struct {
-	mu           sync.RWMutex
-	apiRepo      *repositories.APIRepository
-	projectRepo  *repositories.ProjectRepository
-	projectSvc   *ProjectService
-	authSvc      *AuthService
-	logger       *LoggerService
-	httpClient   *http.Client
+	mu            sync.RWMutex
+	apiRepo       *repositories.APIRepository
+	projectRepo   *repositories.ProjectRepository
+	projectSvc    *ProjectService
+	authSvc       *AuthService
+	logger        *LoggerService
+	httpClient    *http.Client
 	onHTTPWireLog func(models.HTTPWireLog)
 }
 
@@ -482,6 +482,16 @@ func (s *APIService) ExecuteDefinition(
 	}
 
 	resolvedEnvID, resolvedBaseURL, mergedVars := s.resolveRuntimeEnv(project, envOverride, baseURLOverride)
+
+	if responseReference.MatchString(api.Path) || responseReference.MatchString(api.RawBody) ||
+		responseReference.MatchString(api.Auth.Token) || responseReference.MatchString(api.Auth.APIKeyValue) ||
+		hasResponseReference(api.Headers) || hasResponseReference(api.QueryParams) {
+		resolvedAPI, err := s.resolveResponseReferences(api, resolvedEnvID, resolvedBaseURL)
+		if err != nil {
+			return nil, err
+		}
+		api = resolvedAPI
+	}
 
 	targetURL, err := ComposeURL(resolvedBaseURL, api.Path, api.QueryParams, mergedVars)
 	if err != nil {

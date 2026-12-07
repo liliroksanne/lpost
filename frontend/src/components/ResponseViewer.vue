@@ -4,7 +4,7 @@
   Modified: 2026-12-01
 -->
 <script setup lang="ts">
-import { computed, ref, watch } from 'vue';
+import { computed, nextTick, ref, watch } from 'vue';
 import type {
   ExecutionRecord,
   ResponseFieldDef,
@@ -353,6 +353,14 @@ async function copyTicketText(): Promise<void> {
 // copyResponseBody copies formatted response text to clipboard.
 // Owner: Liliana Roksanne Diaz Maldonado
 // Modified: 2026-12-01
+async function copySelectedResponse(): Promise<void> {
+  try {
+    await navigator.clipboard.writeText(selectedBodySnippet.value);
+  } catch {
+    document.execCommand('copy');
+  }
+}
+
 async function copyResponseBody(): Promise<void> {
   if (!formattedBody.value) return;
   await navigator.clipboard.writeText(formattedBody.value);
@@ -456,6 +464,171 @@ const bodyPreRef = ref<HTMLElement | null>(null);
 const selectedBodySnippet = ref('');
 const selectedBodyLineContext = ref('');
 const assertionAddedFlash = ref(false);
+
+interface ResponseField {
+  path: string;
+  pointer: string;
+  line: number;
+  endLine: number;
+}
+
+const responseFields = computed(() => {
+  const fields: ResponseField[] = [];
+  if (!formattedBody.value) return fields;
+
+  // Traverse in the same order as the pretty-printed JSON. This distinguishes
+  // equal values on different lines and works with arrays and escaped keys.
+  let line = 0;
+  function visit(value: unknown, path: string, pointer: string): void {
+    const field = { path, pointer, line, endLine: line };
+    fields.push(field);
+    if (value === null || typeof value !== 'object') return;
+
+    const entries = Object.entries(value);
+    for (const [key, child] of entries) {
+      line++;
+      const childPath = Array.isArray(value) ? `${path}[${key}]` : `${path}[${JSON.stringify(key)}]`;
+      visit(child, childPath, `${pointer}/${key.replaceAll('~', '~0').replaceAll('/', '~1')}`);
+    }
+    if (entries.length > 0) field.endLine = ++line;
+  }
+
+  try {
+    visit(JSON.parse(formattedBody.value), '$', '');
+  } catch {
+    // Extraction is available for JSON responses only.
+  }
+  return fields;
+});
+
+const responseMenu = ref<{ x: number; y: number; field: ResponseField } | null>(null);
+const responseMenuRef = ref<HTMLElement | null>(null);
+const extractor = ref<{
+  projectId: string;
+  sourceId: string;
+  sourceName: string;
+  targetId: string;
+  pointer: string;
+  placement: 'header' | 'query' | 'copy';
+  name: string;
+} | null>(null);
+const extractorBusy = ref(false);
+const extractorError = ref('');
+const extractorNotice = ref('');
+const extractorExpression = computed(() => {
+  const draft = extractor.value;
+  if (!draft) return '';
+  const source = draft.targetId === draft.sourceId ? '_self' : draft.sourceId;
+  return `{{response:${source}:${encodeURIComponent(draft.pointer)}}}`;
+});
+
+watch([activeTab, () => store.activeApi?.id, () => store.lastRun?.id], () => {
+  responseMenu.value = null;
+  selectedBodySnippet.value = '';
+  selectedBodyLineContext.value = '';
+  if (!extractorBusy.value) extractor.value = null;
+});
+
+function openResponseMenu(event: MouseEvent): void {
+  const pre = bodyPreRef.value;
+  if (!pre || !store.activeApi || !store.lastRun || !responseFields.value.length) return;
+
+  captureBodySelection();
+  const selection = window.getSelection();
+  let point = document.caretRangeFromPoint(event.clientX, event.clientY);
+  if (!point || !pre.contains(point.startContainer)) {
+    point = selection?.rangeCount ? selection.getRangeAt(0) : null;
+  }
+  let line = 0;
+  if (point && pre.contains(point.startContainer)) {
+    const preceding = document.createRange();
+    preceding.setStart(pre, 0);
+    preceding.setEnd(point.startContainer, point.startOffset);
+    line = preceding.toString().split('\n').length - 1;
+  }
+  const field = responseFields.value.reduce<ResponseField | undefined>(
+    (match, item) => item.line <= line && line <= item.endLine ? item : match, undefined,
+  );
+  if (!field) return;
+
+  event.preventDefault();
+  const bounds = pre.getBoundingClientRect();
+  const x = event.clientX || bounds.left + 8;
+  const y = event.clientY || bounds.top + 8;
+  responseMenu.value = {
+    x: Math.max(8, Math.min(x, window.innerWidth - Math.min(272, window.innerWidth - 8) - 8)),
+    y: Math.max(8, Math.min(y, window.innerHeight - 152)),
+    field,
+  };
+  void nextTick(() => responseMenuRef.value?.querySelector('button')?.focus());
+}
+
+function openExtractor(): void {
+  const field = responseMenu.value?.field;
+  const run = store.lastRun;
+  responseMenu.value = null;
+  if (!field || !run || !run.apiId) return;
+  extractorError.value = '';
+  extractorNotice.value = '';
+  extractor.value = {
+    projectId: run.projectId,
+    sourceId: run.apiId,
+    sourceName: run.apiName || run.apiId,
+    targetId: store.activeApi?.id ?? run.apiId,
+    pointer: field.pointer,
+    placement: 'header',
+    name: '',
+  };
+}
+
+async function applyExtractor(): Promise<void> {
+  const draft = extractor.value;
+  if (!draft || extractorBusy.value || store.activeProject?.id !== draft.projectId) return;
+  const reference = extractorExpression.value;
+  const name = draft.name.trim();
+  extractorError.value = '';
+  if (draft.placement === 'header' && !/^[!#$%&'*+.^_`|~0-9A-Za-z-]+$/.test(name)) {
+    extractorError.value = t('extract.invalidHeader');
+    return;
+  }
+  if (draft.placement === 'query' && !name) return;
+
+  extractorBusy.value = true;
+  try {
+    if (draft.placement === 'copy') {
+      await navigator.clipboard.writeText(reference);
+    }
+    if (!store.filteredApiSummaries.some((api) => api.id === draft.targetId)) {
+      const summary = store.apiSummaries.find((api) => api.id === draft.targetId);
+      if (summary) await store.selectVariant(summary.variant || '__general__');
+    }
+    if (store.activeApi?.id !== draft.targetId) {
+      await store.selectApi(draft.targetId);
+    }
+    const target = store.activeApi;
+    if (!target || target.id !== draft.targetId || target.projectId !== draft.projectId) {
+      extractorError.value = t('extract.targetUnavailable');
+      return;
+    }
+
+    if (draft.placement !== 'copy') {
+      const isHeader = draft.placement === 'header';
+      const items = isHeader ? target.headers : target.queryParams;
+      const index = items.findIndex((item) => isHeader ? item.key.toLowerCase() === name.toLowerCase() : item.key === name);
+      const item = { key: name, value: reference, enabled: true };
+      if (index === -1) items.push(item);
+      else items.splice(index, 1, item);
+      await store.saveActiveApi();
+      await store.setRequestTab('form');
+    }
+    extractor.value = null;
+    extractorNotice.value = t(draft.placement === 'copy' ? 'extract.copied' : 'extract.saved');
+  } catch (error) {
+    extractorError.value = error instanceof Error ? error.message : String(error);
+  } finally {
+    extractorBusy.value = false;
+  }
+}
 
 const smartAssertModal = ref<{
   open: boolean;
@@ -709,7 +882,8 @@ function formatBytes(n: number): string {
       </button>
     </div>
 
-    <div class="resp-body">
+    <div v-if="extractorNotice" class="lp-badge lp-badge-success" role="status">{{ extractorNotice }}</div>
+    <div :key="`${store.activeApi?.projectId}:${store.activeApi?.id}:${activeTab}`" class="resp-body lp-tab-motion">
       <!-- BODY TAB -->
       <template v-if="activeTab === 'body'">
         <div v-if="!store.lastRun" class="empty-resp lp-mono">
@@ -745,6 +919,7 @@ function formatBytes(n: number): string {
             class="code-out lp-mono"
             @mouseup="captureBodySelection"
             @keyup="captureBodySelection"
+            @contextmenu="openResponseMenu"
             v-html="highlightedBodyHtml"
           />
         </div>
@@ -1070,6 +1245,69 @@ function formatBytes(n: number): string {
       </template>
     </div>
 
+    <Teleport to="body">
+      <div v-if="responseMenu" class="response-menu-cover" @mousedown.self="responseMenu = null"
+        @contextmenu.self.prevent="responseMenu = null" @keydown.esc.stop="responseMenu = null">
+        <div ref="responseMenuRef" class="ctx-menu response-menu lp-card"
+          :style="{ left: responseMenu.x + 'px', top: responseMenu.y + 'px' }">
+          <button type="button" class="lp-btn" @click="openExtractor">{{ t('extract.action') }}</button>
+          <button type="button" class="lp-btn" @click="responseMenu = null; openSmartAssertionModal()">
+            {{ t('smartAssert.quickBtn') }}
+          </button>
+          <button v-if="selectedBodySnippet" type="button" class="lp-btn"
+            @click="responseMenu = null; copySelectedResponse()">{{ t('extract.copySelection') }}</button>
+        </div>
+      </div>
+      <Transition name="lp-dialog">
+        <div v-if="extractor" class="lp-modal-backdrop" @click.self="!extractorBusy && (extractor = null)">
+          <form class="lp-modal extract-modal" role="dialog" aria-modal="true" aria-labelledby="extract-title"
+            @submit.prevent="applyExtractor" @keydown.esc.stop="!extractorBusy && (extractor = null)">
+            <div class="sa-head">
+              <span id="extract-title" class="lp-section-header">{{ t('extract.action') }}</span>
+              <button type="button" class="lp-btn" :disabled="extractorBusy" @click="extractor = null">{{ t('tabs.cancel') }}</button>
+            </div>
+            <p class="sa-desc">{{ t('extract.hint', { source: extractor.sourceName }) }}</p>
+            <label class="sa-field">
+              <span class="lp-label">{{ t('extract.field') }}</span>
+              <select v-model="extractor.pointer" class="lp-select" :disabled="extractorBusy">
+                <option v-for="field in responseFields" :key="field.pointer" :value="field.pointer">{{ field.path }}</option>
+              </select>
+            </label>
+            <label class="sa-field">
+              <span class="lp-label">{{ t('extract.target') }}</span>
+              <select v-model="extractor.targetId" class="lp-select" :disabled="extractorBusy">
+                <option v-for="api in store.apiSummaries" :key="api.id" :value="api.id">
+                  {{ api.name }}{{ api.id === extractor.sourceId ? ' (' + t('extract.sameApi') + ')' : '' }}
+                </option>
+              </select>
+            </label>
+            <label class="sa-field">
+              <span class="lp-label">{{ t('extract.placement') }}</span>
+              <select v-model="extractor.placement" class="lp-select" :disabled="extractorBusy">
+                <option value="header">{{ t('extract.header') }}</option>
+                <option value="query">{{ t('extract.query') }}</option>
+                <option value="copy">{{ t('extract.copyReference') }}</option>
+              </select>
+            </label>
+            <label v-if="extractor.placement !== 'copy'" class="sa-field">
+              <span class="lp-label">{{ t('extract.name') }}</span>
+              <input v-model="extractor.name" class="lp-input" :disabled="extractorBusy" required />
+            </label>
+            <label class="sa-field">
+              <span class="lp-label">{{ t('extract.reference') }}</span>
+              <input :value="extractorExpression" class="lp-input lp-mono" readonly />
+            </label>
+            <p v-if="extractorError" class="err-card" role="alert">{{ extractorError }}</p>
+            <div class="sa-actions">
+              <button type="submit" class="lp-btn lp-btn-primary" :disabled="extractorBusy">
+                {{ t(extractor.placement === 'copy' ? 'extract.copyOpen' : 'extract.save') }}
+              </button>
+            </div>
+          </form>
+        </div>
+      </Transition>
+    </Teleport>
+
     <!-- Smart Assertion Preview Pop-up Modal -->
     <Teleport to="body">
       <div
@@ -1162,6 +1400,30 @@ function formatBytes(n: number): string {
 </template>
 
 <style scoped>
+.response-menu-cover {
+  position: fixed;
+  inset: 0;
+  z-index: 210;
+}
+
+.response-menu {
+  position: absolute;
+  display: grid;
+  gap: 4px;
+  padding: 5px;
+  width: min(272px, calc(100vw - 16px));
+}
+
+.response-menu .lp-btn {
+  text-align: left;
+}
+
+.extract-modal {
+  display: grid;
+  gap: 10px;
+  max-width: 490px;
+}
+
 .resp-panel {
   display: flex;
   flex-direction: column;

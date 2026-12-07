@@ -466,6 +466,17 @@ func (r *APIRepository) SaveExecutionRecord(rec *models.ExecutionRecord) error {
 	return nil
 }
 
+// LatestResponseBody returns the latest response in the same project and environment.
+func (r *APIRepository) LatestResponseBody(projectID, apiID, envID, baseURL string) (string, error) {
+	var body string
+	err := r.db.QueryRow(`
+		SELECT response_body FROM execution_history
+		WHERE project_id = ? AND api_id = ? AND env_id = ? AND base_url = ?
+		ORDER BY executed_at DESC, rowid DESC LIMIT 1
+	`, projectID, apiID, envID, baseURL).Scan(&body)
+	return body, err
+}
+
 // ListExecutionHistory returns recent execution runs for a project (optionally filtered by apiID).
 // Owner: Liliana Roksanne Diaz Maldonado
 // Modified: 2026-12-01

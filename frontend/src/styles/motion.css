@@ -1,0 +1,88 @@
+:root {
+  --lp-motion-ease: cubic-bezier(0.2, 0.75, 0.25, 1);
+  --lp-motion-fast: 120ms;
+  --lp-motion-view: 210ms;
+  --lp-motion-tab: 230ms;
+  --lp-motion-tab-distance: 8px;
+  --lp-motion-dialog: 190ms;
+  --lp-motion-distance: 6px;
+  --lp-motion-overlay-filter: blur(2px);
+}
+
+:root[data-motion='light'] {
+  --lp-motion-fast: 90ms;
+  --lp-motion-view: 145ms;
+  --lp-motion-tab: 160ms;
+  --lp-motion-tab-distance: 4px;
+  --lp-motion-dialog: 120ms;
+  --lp-motion-distance: 0px;
+  --lp-motion-overlay-filter: none;
+}
+
+@keyframes lp-fade-in {
+  from { opacity: 0; }
+  to { opacity: 1; }
+}
+
+@keyframes lp-rise-in {
+  from { transform: translateY(var(--lp-motion-distance)); }
+  to { transform: translateY(0); }
+}
+
+.lp-section-motion {
+  animation: lp-fade-in var(--lp-motion-view) var(--lp-motion-ease);
+}
+
+@keyframes lp-tab-in {
+  from { opacity: 0.3; transform: translateY(var(--lp-motion-tab-distance)); }
+  to { opacity: 1; transform: translateY(0); }
+}
+
+.lp-tab-motion {
+  animation: lp-tab-in var(--lp-motion-tab) var(--lp-motion-ease);
+}
+
+.lp-modal-backdrop {
+  animation: lp-fade-in var(--lp-motion-dialog) var(--lp-motion-ease);
+}
+
+.lp-modal-backdrop > .lp-modal {
+  animation: lp-rise-in var(--lp-motion-dialog) var(--lp-motion-ease);
+}
+
+.lp-dialog-leave-active {
+  animation: none;
+  transition: opacity var(--lp-motion-fast) var(--lp-motion-ease);
+  pointer-events: none;
+}
+
+.lp-dialog-leave-to {
+  opacity: 0;
+}
+
+.ctx-menu,
+.term-overlay {
+  animation: lp-fade-in var(--lp-motion-fast) var(--lp-motion-ease);
+}
+
+:root[data-motion='light'] :is(.boot-cursor, .term-cursor, .lpost-logo .cursor-blink) {
+  animation: none;
+}
+
+@media (prefers-reduced-motion: reduce) {
+  :root,
+  :root[data-motion='light'] {
+    --lp-motion-fast: 0ms;
+    --lp-motion-view: 0ms;
+    --lp-motion-tab: 0ms;
+    --lp-motion-tab-distance: 0px;
+    --lp-motion-dialog: 0ms;
+    --lp-motion-distance: 0px;
+    --lp-motion-overlay-filter: none;
+  }
+
+  :root :is(.boot-cursor, .term-cursor, .lpost-logo .cursor-blink) {
+    animation: none;
+  }
+}
+

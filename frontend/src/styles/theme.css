@@ -148,7 +148,7 @@ body,
   font-family: var(--lp-font-mono);
   font-size: 13px;
   outline: none;
-  transition: border-color 0.15s ease, box-shadow 0.15s ease;
+  transition: border-color var(--lp-motion-fast) var(--lp-motion-ease), box-shadow var(--lp-motion-fast) var(--lp-motion-ease);
 }
 
 .lp-input::placeholder,
@@ -179,7 +179,7 @@ body,
   font-weight: 700;
   letter-spacing: 0.04em;
   cursor: pointer;
-  transition: background-color 0.15s ease, border-color 0.15s ease, color 0.15s ease;
+  transition: background-color var(--lp-motion-fast) var(--lp-motion-ease), border-color var(--lp-motion-fast) var(--lp-motion-ease), color var(--lp-motion-fast) var(--lp-motion-ease);
 }
 
 .lp-btn:hover:not(:disabled) {

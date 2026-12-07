@@ -856,7 +856,7 @@ async function handleSend(): Promise<void> {
         </button>
       </div>
 
-      <div class="editor-body">
+      <div :key="`${store.activeApi.projectId}:${store.activeApi.id}:${activeTab}`" class="editor-body lp-tab-motion">
         <!-- MODE 1: FORM VIEW -->
         <div v-if="activeTab === 'form'" class="pane-stack">
           <div class="sub-block lp-card-muted">
