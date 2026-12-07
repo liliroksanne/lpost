@@ -14,6 +14,7 @@ const (
 type StressProfileSummary struct {
 	ID          string `json:"id"`
 	ProjectID   string `json:"projectId"`
+	Variant     string `json:"variant,omitempty"`
 	Name        string `json:"name"`
 	TargetType  string `json:"targetType"` // api | flow
 	TargetID    string `json:"targetId"`
@@ -27,6 +28,7 @@ type StressProfileSummary struct {
 type StressProfile struct {
 	ID                 string              `json:"id"`
 	ProjectID          string              `json:"projectId"`
+	Variant            string              `json:"variant,omitempty"`
 	Name               string              `json:"name"`
 	Description        string              `json:"description"`
 	TargetType         string              `json:"targetType"`         // api | flow

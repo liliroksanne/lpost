@@ -120,8 +120,16 @@ func (s *APIService) GetAPI(projectID, apiID string) (*models.APIDefinition, err
 // Owner: Liliana Roksanne Diaz Maldonado
 // Modified: 2026-12-01
 func (s *APIService) CreateAPI(projectID, name, folder, method, path string) (*models.APIDefinition, error) {
+	return s.CreateAPIWithVariant(projectID, name, folder, "", method, path)
+}
+
+// CreateAPIWithVariant creates a new API assigned to an optional project variant, suffixing the canonical ID automatically if another variant already uses the base slug.
+// Owner: Liliana Roksanne Diaz Maldonado
+// Modified: 2026-12-01
+func (s *APIService) CreateAPIWithVariant(projectID, name, folder, variant, method, path string) (*models.APIDefinition, error) {
 	projID := models.SlugifyName(projectID)
 	cleanName := strings.TrimSpace(name)
+	cleanVariant := models.SlugifyName(variant)
 	apiID := models.SlugifyName(cleanName)
 	if projID == "" || apiID == "" {
 		return nil, errors.New("project id and valid api name are required")
@@ -132,7 +140,25 @@ func (s *APIService) CreateAPI(projectID, name, folder, method, path string) (*m
 		return nil, err
 	}
 	if exists {
-		return nil, fmt.Errorf("api %q (%s) already exists in project %q", cleanName, apiID, projID)
+		if cleanVariant != "" {
+			candidate := apiID + "-" + cleanVariant
+			for i := 1; ; i++ {
+				checkID := candidate
+				if i > 1 {
+					checkID = fmt.Sprintf("%s-%d", candidate, i)
+				}
+				taken, cErr := s.apiRepo.APIExists(projID, checkID)
+				if cErr != nil {
+					return nil, cErr
+				}
+				if !taken {
+					apiID = checkID
+					break
+				}
+			}
+		} else {
+			return nil, fmt.Errorf("api %q (%s) already exists in project %q", cleanName, apiID, projID)
+		}
 	}
 
 	sortOrder, err := s.apiRepo.NextAPISortOrder(projID)
@@ -153,6 +179,7 @@ func (s *APIService) CreateAPI(projectID, name, folder, method, path string) (*m
 		ID:          apiID,
 		ProjectID:   projID,
 		Folder:      strings.TrimSpace(folder),
+		Variant:     cleanVariant,
 		Name:        cleanName,
 		Method:      cleanMethod,
 		Path:        cleanPath,
@@ -247,6 +274,31 @@ func (s *APIService) RenameAPI(projectID, oldID, newName string) (*models.APIDef
 	newCanonical := models.SlugifyName(cleanNewName)
 	if projID == "" || oldCanonical == "" || newCanonical == "" {
 		return nil, errors.New("project id, source api id, and new api name are required")
+	}
+	if newCanonical != oldCanonical {
+		if exists, err := s.apiRepo.APIExists(projID, newCanonical); err == nil && exists {
+			if cur, gErr := s.apiRepo.GetAPI(projID, oldCanonical); gErr == nil && strings.TrimSpace(cur.Variant) != "" {
+				base := newCanonical + "-" + strings.TrimSpace(cur.Variant)
+				for i := 1; ; i++ {
+					cand := base
+					if i > 1 {
+						cand = fmt.Sprintf("%s-%d", base, i)
+					}
+					if cand == oldCanonical {
+						newCanonical = cand
+						break
+					}
+					taken, cErr := s.apiRepo.APIExists(projID, cand)
+					if cErr != nil {
+						return nil, cErr
+					}
+					if !taken {
+						newCanonical = cand
+						break
+					}
+				}
+			}
+		}
 	}
 	if err := s.apiRepo.RenameAPI(projID, oldCanonical, newCanonical, cleanNewName); err != nil {
 		return nil, err
@@ -421,6 +473,9 @@ func (s *APIService) ExecuteDefinition(
 		return nil, errors.New("project and api definition are required")
 	}
 
+	// Apply any linked Variable Pools (global or variant-local) so pool-bound fields always send the pool's active value.
+	ApplyVariablePools(api, project.Pools)
+
 	// Apply any schema-level auto-generated fields (random numeric, RRN timestamp, sequential) and persist seq counters.
 	if seqMutated := ApplyAdvancedFieldGenerators(api, false); seqMutated && api.ID != "" {
 		_ = s.apiRepo.UpsertAPI(api)
@@ -438,11 +493,30 @@ func (s *APIService) ExecuteDefinition(
 	}
 
 	reqHeaders := make(map[string]string)
+	customHost := ""
 	for _, h := range api.Headers {
-		if !h.Enabled || strings.TrimSpace(h.Key) == "" {
+		key := strings.TrimSpace(InterpolateTemplate(strings.TrimSpace(h.Key), mergedVars))
+		if !h.Enabled || key == "" {
 			continue
 		}
-		reqHeaders[InterpolateTemplate(strings.TrimSpace(h.Key), mergedVars)] = InterpolateTemplate(h.Value, mergedVars)
+		val := strings.TrimSpace(InterpolateTemplate(h.Value, mergedVars))
+		lowerKey := strings.ToLower(key)
+		// Strip Postman auto-placeholder values and let net/http compute exact Content-Length / Accept-Encoding safely.
+		if strings.HasPrefix(strings.ToLower(val), "<calculated") {
+			continue
+		}
+		if lowerKey == "content-length" || lowerKey == "transfer-encoding" {
+			continue
+		}
+		if lowerKey == "host" {
+			customHost = val
+			continue
+		}
+		if lowerKey == "accept-encoding" && strings.Contains(strings.ToLower(val), "br") {
+			// Go stdlib auto-handles gzip transparently when Accept-Encoding is managed by Transport.
+			continue
+		}
+		reqHeaders[key] = val
 	}
 
 	q := parsedURL.Query()
@@ -470,23 +544,24 @@ func (s *APIService) ExecuteDefinition(
 		method = http.MethodGet
 	}
 
-	reqBody := InterpolateTemplate(api.RawBody, mergedVars)
+	reqBody := strings.TrimPrefix(InterpolateTemplate(api.RawBody, mergedVars), "\uFEFF")
 	warnings := make([]string, 0, 4)
 
-	// Postman-parity default headers so JSON endpoints never fail due to missing Content-Type or Accept.
+	// Postman-parity default headers so JSON endpoints never fail due to missing or blank Content-Type / Accept.
 	trimmedBody := strings.TrimSpace(reqBody)
 	hasBody := method != http.MethodGet && method != http.MethodHead && trimmedBody != ""
-	if hasBody && !hasHeaderFold(reqHeaders, "Content-Type") {
+	existingCT := strings.TrimSpace(getHeaderFold(reqHeaders, "Content-Type"))
+	if hasBody && existingCT == "" {
 		if strings.HasPrefix(trimmedBody, "{") || strings.HasPrefix(trimmedBody, "[") {
-			reqHeaders["Content-Type"] = "application/json"
+			setHeaderFold(reqHeaders, "Content-Type", "application/json")
 			warnings = append(warnings, "Auto-header aplicado: Content-Type: application/json (no estaba definido en Headers).")
 		}
 	}
-	if !hasHeaderFold(reqHeaders, "Accept") {
-		reqHeaders["Accept"] = "*/*"
+	if strings.TrimSpace(getHeaderFold(reqHeaders, "Accept")) == "" {
+		setHeaderFold(reqHeaders, "Accept", "*/*")
 	}
-	if !hasHeaderFold(reqHeaders, "User-Agent") {
-		reqHeaders["User-Agent"] = "LPost/" + models.AppVersion
+	if strings.TrimSpace(getHeaderFold(reqHeaders, "User-Agent")) == "" {
+		setHeaderFold(reqHeaders, "User-Agent", "LPost/"+models.AppVersion)
 	}
 
 	// Diagnostic checks surfaced in the bottom HTTP Wire Log console.
@@ -500,8 +575,10 @@ func (s *APIService) ExecuteDefinition(
 	}
 
 	var bodyReader io.Reader
+	var bodyBytes []byte
 	if method != http.MethodGet && method != http.MethodHead && reqBody != "" {
-		bodyReader = bytes.NewBufferString(reqBody)
+		bodyBytes = []byte(reqBody)
+		bodyReader = bytes.NewReader(bodyBytes)
 	}
 
 	req, err := http.NewRequest(method, finalURL, bodyReader)
@@ -509,6 +586,12 @@ func (s *APIService) ExecuteDefinition(
 		rec, rErr := s.recordFailedRun(project.ID, api, resolvedEnvID, resolvedBaseURL, finalURL, reqHeaders, reqBody, err)
 		s.emitHTTPWireLog(buildWireLog(rec, effectiveAuth.Type, reqHeaders, reqBody, warnings))
 		return rec, rErr
+	}
+	if customHost != "" {
+		req.Host = customHost
+	}
+	if len(bodyBytes) > 0 {
+		req.ContentLength = int64(len(bodyBytes))
 	}
 	for k, v := range reqHeaders {
 		req.Header.Set(k, v)
@@ -580,12 +663,20 @@ func (s *APIService) ExecuteDefinition(
 			"latencyMs":      latency,
 			"assertionsPass": assertionsPass,
 		})
-		if !assertionsPass {
-			s.logger.WriteFailureSnapshot("api.assertion_failed", project.ID, resolvedBaseURL, errors.New("one or more assertions failed"), map[string]any{
-				"apiId":       api.ID,
-				"resolvedUrl": finalURL,
-				"statusCode":  resp.StatusCode,
-				"assertions":  assertions,
+		if resp.StatusCode >= 400 || !assertionsPass {
+			s.logger.WriteFailureSnapshot("api.http_error", project.ID, resolvedBaseURL, fmt.Errorf("HTTP %d %s", resp.StatusCode, resp.Status), map[string]any{
+				"apiId":           api.ID,
+				"apiName":         api.Name,
+				"method":          method,
+				"resolvedUrl":     finalURL,
+				"authType":        effectiveAuth.Type,
+				"requestHeaders":  wireSafeHeaderMap(reqHeaders),
+				"requestBody":     reqBody,
+				"statusCode":      resp.StatusCode,
+				"responseHeaders": respHeaders,
+				"responseBody":    respBodyStr,
+				"assertions":      assertions,
+				"warnings":        warnings,
 			})
 		}
 	}
@@ -624,9 +715,12 @@ func (s *APIService) recordFailedRun(
 	_ = s.apiRepo.SaveExecutionRecord(rec)
 	if s.logger != nil {
 		s.logger.WriteFailureSnapshot("api.execute", projectID, baseURL, runErr, map[string]any{
-			"apiId":       api.ID,
-			"method":      api.Method,
-			"resolvedUrl": resolvedURL,
+			"apiId":          api.ID,
+			"apiName":        api.Name,
+			"method":         api.Method,
+			"resolvedUrl":    resolvedURL,
+			"requestHeaders": wireSafeHeaderMap(reqHeaders),
+			"requestBody":    reqBody,
 		})
 	}
 	return rec, nil
@@ -688,6 +782,19 @@ func (s *APIService) ListHistory(projectID, apiID string, limit int) ([]models.E
 // Modified: 2026-12-01
 func (s *APIService) DeleteHistory(projectID, recordID string) error {
 	return s.apiRepo.DeleteExecutionHistory(models.SlugifyName(projectID), recordID)
+}
+
+// DeleteHistoryByScope clears execution history scoped strictly to one API or one Variant without affecting other variants.
+// Owner: Liliana Roksanne Diaz Maldonado
+// Modified: 2026-12-01
+func (s *APIService) DeleteHistoryByScope(projectID, apiID, variantID string) error {
+	cleanProj := models.SlugifyName(projectID)
+	cleanAPI := models.SlugifyName(apiID)
+	cleanVar := strings.TrimSpace(variantID)
+	if cleanVar != "" && cleanVar != "__general__" {
+		cleanVar = models.SlugifyName(cleanVar)
+	}
+	return s.apiRepo.DeleteExecutionHistoryByScope(cleanProj, cleanAPI, cleanVar)
 }
 
 // ExportAPIJSON serializes a single API definition as a portable lpost.api v1 JSON bundle.
@@ -1116,6 +1223,18 @@ func getHeaderFold(headers map[string]string, name string) string {
 	return ""
 }
 
+// setHeaderFold replaces any existing case-insensitive match for name before assigning val.
+// Owner: Liliana Roksanne Diaz Maldonado
+// Modified: 2026-12-01
+func setHeaderFold(headers map[string]string, name, val string) {
+	for k := range headers {
+		if strings.EqualFold(k, name) {
+			delete(headers, k)
+		}
+	}
+	headers[name] = val
+}
+
 // collectUnresolvedVars detects any leftover {{variable}} tokens in URL, headers, or body for live HTTP diagnostics.
 // Owner: Liliana Roksanne Diaz Maldonado
 // Modified: 2026-12-01
@@ -1164,6 +1283,10 @@ func buildWireLog(
 	if authType == "" {
 		authType = "none"
 	}
+	diags := append([]string{}, warnings...)
+	if hint := diagnoseHTTPFailure(rec.StatusCode, rec.Error, authType, rawReqHeaders); hint != "" {
+		diags = append(diags, hint)
+	}
 	return models.HTTPWireLog{
 		ID:              rec.ID,
 		Timestamp:       rec.ExecutedAt,
@@ -1185,7 +1308,42 @@ func buildWireLog(
 		AssertionsPass:  rec.AssertionsPass,
 		FailedAsserts:   failed,
 		Error:           rec.Error,
-		Warnings:        warnings,
+		Warnings:        diags,
+	}
+}
+
+// diagnoseHTTPFailure produces an actionable troubleshooting hint for network/TLS/auth/4xx/5xx API failures.
+// Owner: Liliana Roksanne Diaz Maldonado
+// Modified: 2026-12-01
+func diagnoseHTTPFailure(statusCode int, errMsg, authType string, reqHeaders map[string]string) string {
+	lowerErr := strings.ToLower(errMsg)
+	if errMsg != "" {
+		switch {
+		case strings.Contains(lowerErr, "x509") || strings.Contains(lowerErr, "certificate"):
+			return "Diagnóstico: Error de certificado TLS/SSL en el servidor destino. Verifica si el dominio usa certificado autofirmado o VPN."
+		case strings.Contains(lowerErr, "no such host") || strings.Contains(lowerErr, "lookup"):
+			return "Diagnóstico: No se pudo resolver el dominio (DNS). Revisa la URL Base, VPN o conexión a internet."
+		case strings.Contains(lowerErr, "timeout") || strings.Contains(lowerErr, "deadline exceeded"):
+			return "Diagnóstico: Tiempo de espera agotado (30s). El servidor no respondió a tiempo o el puerto está bloqueado."
+		case strings.Contains(lowerErr, "connection refused"):
+			return "Diagnóstico: Conexión rechazada. Verifica que el servicio esté encendido en ese host/puerto."
+		default:
+			return "Diagnóstico: Fallo de transporte/autenticación antes de recibir respuesta HTTP. Revisa el detalle de error y headers enviados abajo."
+		}
+	}
+	switch {
+	case statusCode == 401 || statusCode == 403:
+		return fmt.Sprintf("Diagnóstico (HTTP %d): Credenciales rechazadas o faltantes (Auth activo: %s). Revisa Authorization en HEADERS ENVIADOS y la configuración de Auth Global / API.", statusCode, authType)
+	case statusCode == 415:
+		return fmt.Sprintf("Diagnóstico (HTTP 415): El servidor rechazó el Content-Type (%q). Compáralo contra Postman.", getHeaderFold(reqHeaders, "Content-Type"))
+	case statusCode == 400 || statusCode == 417 || statusCode == 422:
+		return fmt.Sprintf("Diagnóstico (HTTP %d): El servidor recibió la petición pero rechazó el formato/datos del body o algún header requerido. Usa 'COPIAR cURL' y compáralo campo por campo con Postman.", statusCode)
+	case statusCode == 404:
+		return "Diagnóstico (HTTP 404): Ruta no encontrada. Revisa la URL resuelta (Base URL + Path + método HTTP)."
+	case statusCode >= 500:
+		return fmt.Sprintf("Diagnóstico (HTTP %d): Error interno del servidor remoto. Revisa el body de respuesta y los datos enviados.", statusCode)
+	default:
+		return ""
 	}
 }
 

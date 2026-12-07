@@ -27,18 +27,22 @@ const generatedPrompt = ref('');
 const generating = ref(false);
 const copied = ref(false);
 
-const allSelected = computed(
-  () => store.apiSummaries.length > 0 && selectedApiIds.value.length === store.apiSummaries.length,
+const availableApis = computed(() =>
+  store.activeVariantId ? store.filteredApiSummaries : store.apiSummaries,
 );
 
-// toggleSelectAll switches all active project APIs in or out of the AI Agent context.
+const allSelected = computed(
+  () => availableApis.value.length > 0 && selectedApiIds.value.length === availableApis.value.length,
+);
+
+// toggleSelectAll switches all visible (variant-scoped) project APIs in or out of the AI Agent context.
 // Owner: Liliana Roksanne Diaz Maldonado
 // Modified: 2026-12-01
 function toggleSelectAll(): void {
   if (allSelected.value) {
     selectedApiIds.value = [];
   } else {
-    selectedApiIds.value = store.apiSummaries.map((a) => a.id);
+    selectedApiIds.value = availableApis.value.map((a) => a.id);
   }
 }
 
@@ -138,8 +142,11 @@ async function buildPrompt(): Promise<void> {
           flow: {
             id: 'mi-flujo-qa',
             projectId: proj.id,
-            name: 'Nombre Claro del Flujo QA',
-            description: 'Descripción breve del objetivo QA',
+            variant: store.activeVariant?.id || '',
+            name: store.activeVariant ? `Flujo QA ${store.activeVariant.name}` : 'Nombre Claro del Flujo QA',
+            description: store.activeVariant?.notes
+              ? `Variante ${store.activeVariant.name} — ${store.activeVariant.notes.slice(0, 140)}`
+              : 'Descripción breve del objetivo QA',
             inputParams: [
               { name: 'variableEntrada', defaultValue: 'valorInicial', description: 'Para qué sirve' },
             ],
@@ -219,9 +226,10 @@ function downloadPrompt(): void {
 }
 
 onMounted(() => {
-  selectedApiIds.value = store.apiSummaries.map((a) => a.id);
+  selectedApiIds.value = availableApis.value.map((a) => a.id);
   const projId = store.activeProject?.id || 'proyecto';
-  targetFileName.value = `${projId}-qa-flow.lpost.flow.json`;
+  const varSlug = store.activeVariant?.id ? `-${store.activeVariant.id}` : '';
+  targetFileName.value = `${projId}${varSlug}-qa-flow.lpost.flow.json`;
 });
 </script>
 
@@ -261,17 +269,17 @@ onMounted(() => {
 
       <div class="api-picker lp-card-muted">
         <div class="picker-top">
-          <span class="lp-label">{{ t('flows.aiPromptApisLabel') }} ({{ selectedApiIds.length }}/{{ store.apiSummaries.length }})</span>
+          <span class="lp-label">{{ t('flows.aiPromptApisLabel') }} ({{ selectedApiIds.length }}/{{ availableApis.length }})</span>
           <button type="button" class="lp-btn sm-btn" @click="toggleSelectAll">
             {{ allSelected ? t('flows.aiPromptClearAll') : t('dbPrompt.selectAll') }}
           </button>
         </div>
         <div class="api-chips">
-          <label v-for="api in store.apiSummaries" :key="api.id" class="api-chip lp-mono">
+          <label v-for="api in availableApis" :key="api.id" class="api-chip lp-mono">
             <input v-model="selectedApiIds" type="checkbox" :value="api.id" />
             <span>[{{ api.method }}] {{ api.name }}</span>
           </label>
-          <span v-if="store.apiSummaries.length === 0" class="muted lp-mono">
+          <span v-if="availableApis.length === 0" class="muted lp-mono">
             {{ t('sidebar.empty') }}
           </span>
         </div>

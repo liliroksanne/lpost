@@ -8,6 +8,7 @@ import (
 	"encoding/json"
 	"errors"
 	"fmt"
+	"strings"
 
 	"lpost/internal/models"
 )
@@ -31,7 +32,7 @@ func NewFlowRepository(db *sql.DB) *FlowRepository {
 // Modified: 2026-12-01
 func (r *FlowRepository) ListFlowSummaries(projectID string) ([]models.FlowSummary, error) {
 	rows, err := r.db.Query(`
-		SELECT id, project_id, name, blocks_json, updated_at
+		SELECT id, project_id, variant, name, blocks_json, updated_at
 		FROM flows
 		WHERE project_id = ? AND deleted_at IS NULL
 		ORDER BY name ASC
@@ -45,7 +46,7 @@ func (r *FlowRepository) ListFlowSummaries(projectID string) ([]models.FlowSumma
 	for rows.Next() {
 		var s models.FlowSummary
 		var blocksJSON string
-		if err := rows.Scan(&s.ID, &s.ProjectID, &s.Name, &blocksJSON, &s.UpdatedAt); err != nil {
+		if err := rows.Scan(&s.ID, &s.ProjectID, &s.Variant, &s.Name, &blocksJSON, &s.UpdatedAt); err != nil {
 			return nil, fmt.Errorf("scan flow summary: %w", err)
 		}
 		var blocks []models.FlowBlock
@@ -80,7 +81,7 @@ func (r *FlowRepository) ListAllFlows(projectID string) ([]models.FlowDefinition
 // Modified: 2026-12-01
 func (r *FlowRepository) GetFlow(projectID, flowID string) (*models.FlowDefinition, error) {
 	row := r.db.QueryRow(`
-		SELECT id, project_id, name, description, input_params_json, blocks_json, batch_scenarios_json,
+		SELECT id, project_id, variant, name, description, input_params_json, blocks_json, batch_scenarios_json,
 		       created_at, updated_at, deleted_at, pending_sync
 		FROM flows
 		WHERE project_id = ? AND id = ? AND deleted_at IS NULL
@@ -92,7 +93,7 @@ func (r *FlowRepository) GetFlow(projectID, flowID string) (*models.FlowDefiniti
 	var pendingSync int
 
 	err := row.Scan(
-		&f.ID, &f.ProjectID, &f.Name, &f.Description, &paramsJSON, &blocksJSON, &batchJSON,
+		&f.ID, &f.ProjectID, &f.Variant, &f.Name, &f.Description, &paramsJSON, &blocksJSON, &batchJSON,
 		&f.CreatedAt, &f.UpdatedAt, &deletedAt, &pendingSync,
 	)
 	if errors.Is(err, sql.ErrNoRows) {
@@ -149,10 +150,11 @@ func (r *FlowRepository) UpsertFlow(f *models.FlowDefinition) error {
 
 	_, err := r.db.Exec(`
 		INSERT INTO flows (
-			project_id, id, name, description, input_params_json, blocks_json, batch_scenarios_json,
+			project_id, id, variant, name, description, input_params_json, blocks_json, batch_scenarios_json,
 			created_at, updated_at, deleted_at, pending_sync
-		) VALUES (?, ?, ?, ?, ?, ?, ?, ?, ?, NULL, 1)
+		) VALUES (?, ?, ?, ?, ?, ?, ?, ?, ?, ?, NULL, 1)
 		ON CONFLICT(project_id, id) DO UPDATE SET
+			variant = excluded.variant,
 			name = excluded.name,
 			description = excluded.description,
 			input_params_json = excluded.input_params_json,
@@ -161,7 +163,7 @@ func (r *FlowRepository) UpsertFlow(f *models.FlowDefinition) error {
 			updated_at = excluded.updated_at,
 			deleted_at = NULL,
 			pending_sync = 1
-	`, f.ProjectID, f.ID, f.Name, f.Description,
+	`, f.ProjectID, f.ID, strings.TrimSpace(f.Variant), f.Name, f.Description,
 		mustMarshalJSON(f.InputParams, "[]"),
 		mustMarshalJSON(f.Blocks, "[]"),
 		mustMarshalJSON(f.BatchScenarios, "[]"),
@@ -214,6 +216,29 @@ func (r *FlowRepository) RenameFlow(projectID, oldID, newID, newName string) err
 		return ErrNotFound
 	}
 	return tx.Commit()
+}
+
+// ClearVariantFromFlows unassigns variantID from workflows in projectID so they move to General.
+// Owner: Liliana Roksanne Diaz Maldonado
+// Modified: 2026-12-01
+func (r *FlowRepository) ClearVariantFromFlows(projectID, variantID string) error {
+	_, err := r.db.Exec(`
+		UPDATE flows SET variant = '', updated_at = ?, pending_sync = 1
+		WHERE project_id = ? AND variant = ? AND deleted_at IS NULL
+	`, nowUTC(), projectID, strings.TrimSpace(variantID))
+	return err
+}
+
+// SoftDeleteFlowsByVariant soft-deletes all workflows belonging to variantID in projectID.
+// Owner: Liliana Roksanne Diaz Maldonado
+// Modified: 2026-12-01
+func (r *FlowRepository) SoftDeleteFlowsByVariant(projectID, variantID string) error {
+	now := nowUTC()
+	_, err := r.db.Exec(`
+		UPDATE flows SET deleted_at = ?, updated_at = ?, pending_sync = 1
+		WHERE project_id = ? AND variant = ? AND deleted_at IS NULL
+	`, now, now, projectID, strings.TrimSpace(variantID))
+	return err
 }
 
 // SoftDeleteFlow marks a workflow deleted for deterministic sync propagation.

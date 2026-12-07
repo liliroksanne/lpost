@@ -99,6 +99,43 @@ type ProjectEnvironment struct {
 	UpdatedAt string            `json:"updatedAt"`
 }
 
+// ProjectVariant represents a named client/host/profile variant (e.g. Prosa, Openpay, EVO) scoped to a project with its own notes and linked APIs.
+// Owner: Liliana Roksanne Diaz Maldonado
+// Modified: 2026-12-01
+type ProjectVariant struct {
+	ID        string `json:"id"`
+	Name      string `json:"name"`
+	Notes     string `json:"notes"`
+	Color     string `json:"color,omitempty"`
+	CreatedAt string `json:"createdAt,omitempty"`
+	UpdatedAt string `json:"updatedAt,omitempty"`
+}
+
+// VariablePool defines a reusable named pool of candidate values (e.g. Terminal Serial Numbers, Merchant IDs) that can be global to the project or local to a Variant, bound to schema fields, and propagated across all consuming APIs.
+// Owner: Liliana Roksanne Diaz Maldonado
+// Modified: 2026-12-01
+type VariablePool struct {
+	ID          string   `json:"id"`
+	Name        string   `json:"name"`
+	Scope       string   `json:"scope"`               // "global" | "variant"
+	VariantID   string   `json:"variantId,omitempty"` // non-empty when scope == "variant"
+	Values      []string `json:"values"`
+	ActiveValue string   `json:"activeValue"`
+	Description string   `json:"description,omitempty"`
+	UpdatedAt   string   `json:"updatedAt,omitempty"`
+}
+
+// PoolPropagationResult reports how many APIs were updated after propagating a VariablePool's active value.
+// Owner: Liliana Roksanne Diaz Maldonado
+// Modified: 2026-12-01
+type PoolPropagationResult struct {
+	PoolID          string   `json:"poolId"`
+	ActiveValue     string   `json:"activeValue"`
+	UpdatedAPICount int      `json:"updatedApiCount"`
+	UpdatedAPIIDs   []string `json:"updatedApiIds"`
+	Project         Project  `json:"project"`
+}
+
 // Project represents a fully hydrated active project loaded lazily from SQLite.
 // Owner: Liliana Roksanne Diaz Maldonado
 // Modified: 2026-12-01
@@ -110,6 +147,8 @@ type Project struct {
 	CustomBaseURL   string               `json:"customBaseUrl"`
 	Variables       map[string]string    `json:"variables"`
 	GlobalAuth      AuthConfig           `json:"globalAuth"`
+	Variants        []ProjectVariant     `json:"variants"`
+	Pools           []VariablePool       `json:"pools"`
 	SortOrder       int                  `json:"sortOrder"`
 	IsOpen          bool                 `json:"isOpen"`
 	Environments    []ProjectEnvironment `json:"environments"`
@@ -141,6 +180,8 @@ type ProjectExportPayload struct {
 	CustomBaseURL string                     `json:"customBaseUrl,omitempty"`
 	Variables     map[string]string          `json:"variables"`
 	GlobalAuth    AuthConfig                 `json:"globalAuth,omitempty"`
+	Variants      []ProjectVariant           `json:"variants,omitempty"`
+	Pools         []VariablePool             `json:"pools,omitempty"`
 	Environments  []EnvironmentExportPayload `json:"environments"`
 	APIs           []APIDefinition            `json:"apis,omitempty"`
 	Flows          []FlowDefinition           `json:"flows,omitempty"`

@@ -4,8 +4,9 @@
   Modified: 2026-12-01
 -->
 <script setup lang="ts">
-import { reactive, ref } from 'vue';
+import { computed, reactive, ref } from 'vue';
 import type { SchemaFieldAdvanced, SchemaFieldDef } from '@/models/workspace';
+import { useWorkspaceStore } from '@/controllers/workspaceStore';
 import { useI18n } from '@/services/i18nService';
 import { wailsBridge } from '@/services/wailsBridge';
 
@@ -18,10 +19,14 @@ const emit = defineEmits<{
   (e: 'save', advanced: SchemaFieldAdvanced): void;
 }>();
 
+const store = useWorkspaceStore();
 const { t } = useI18n();
+
+const availablePools = computed(() => store.availablePoolsForVariant(store.activeApi?.variant ?? ''));
 
 const draft = reactive<SchemaFieldAdvanced>({
   mode: props.field.advanced?.mode || 'none',
+  poolId: props.field.advanced?.poolId ?? '',
   length: props.field.advanced?.length ?? 12,
   maxDigits: props.field.advanced?.maxDigits ?? 12,
   prefix: props.field.advanced?.prefix ?? '',
@@ -62,6 +67,11 @@ function removeEnumOption(index: number): void {
 // Owner: Liliana Roksanne Diaz Maldonado
 // Modified: 2026-12-01
 async function runPreview(): Promise<void> {
+  if (draft.mode === 'pool') {
+    const p = store.getPoolById(draft.poolId);
+    previewVal.value = p ? p.activeValue || p.values[0] || '' : '';
+    return;
+  }
   const sampleField: SchemaFieldDef = {
     ...props.field,
     advanced: {
@@ -78,6 +88,7 @@ async function runPreview(): Promise<void> {
 function handleSave(): void {
   emit('save', {
     mode: draft.mode || 'none',
+    poolId: draft.mode === 'pool' ? draft.poolId || '' : '',
     length: Number(draft.length) || 12,
     maxDigits: Number(draft.maxDigits) || 12,
     prefix: draft.prefix ?? '',
@@ -116,8 +127,35 @@ function handleSave(): void {
             <option value="device_model">{{ t('adv.modeDeviceModel') }}</option>
             <option value="device_serial">{{ t('adv.modeDeviceSerial') }}</option>
             <option value="enum">{{ t('adv.modeEnum') }}</option>
+            <option value="pool">🎱 {{ t('adv.modePool') }}</option>
           </select>
         </div>
+
+        <!-- Variable Pool Binding -->
+        <template v-if="draft.mode === 'pool'">
+          <div class="enum-box lp-card-muted">
+            <label class="lp-label">{{ t('pools.bindSelectLabel') }}</label>
+            <div class="enum-add-row">
+              <select v-model="draft.poolId" class="lp-select">
+                <option value="">-- {{ t('pools.pickPoolOption') }} --</option>
+                <option v-for="p in availablePools" :key="p.id" :value="p.id">
+                  {{ p.scope === 'variant' ? `[${store.getVariantById(p.variantId)?.name || p.variantId}]` : '[GLOBAL]' }}
+                  {{ p.name }} ({{ p.activeValue || '—' }})
+                </option>
+              </select>
+              <button
+                type="button"
+                class="lp-btn lp-btn-primary"
+                @click="store.showVariablePoolsModal = true"
+              >
+                🎱 {{ t('pools.manageBtn') }}
+              </button>
+            </div>
+            <div v-if="draft.poolId && store.getPoolById(draft.poolId)" class="lp-mono" style="font-size: 11px; color: var(--lp-accent-muted); margin-top: 6px;">
+              {{ t('pools.activeValLabel') }}: <strong>{{ store.getPoolById(draft.poolId)?.activeValue || '—' }}</strong>
+            </div>
+          </div>
+        </template>
 
         <!-- Device Model Options (Android-Model / iOS-Model / PC-Model) -->
         <template v-if="draft.mode === 'device_model'">

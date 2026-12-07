@@ -22,6 +22,34 @@ export interface ProjectEnvironment {
   updatedAt: string;
 }
 
+export interface ProjectVariant {
+  id: string;
+  name: string;
+  notes: string;
+  color?: string;
+  createdAt?: string;
+  updatedAt?: string;
+}
+
+export interface VariablePool {
+  id: string;
+  name: string;
+  scope: 'global' | 'variant' | string;
+  variantId?: string;
+  values: string[];
+  activeValue: string;
+  description?: string;
+  updatedAt?: string;
+}
+
+export interface PoolPropagationResult {
+  poolId: string;
+  activeValue: string;
+  updatedApiCount: number;
+  updatedApiIds: string[];
+  project: Project;
+}
+
 export interface Project {
   id: string;
   name: string;
@@ -30,6 +58,8 @@ export interface Project {
   customBaseUrl: string;
   variables: Record<string, string>;
   globalAuth: AuthConfig;
+  variants?: ProjectVariant[];
+  pools?: VariablePool[];
   sortOrder: number;
   isOpen: boolean;
   environments: ProjectEnvironment[];
@@ -53,10 +83,12 @@ export type AdvancedFieldMode =
   | 'sequential'
   | 'enum'
   | 'device_model'
-  | 'device_serial';
+  | 'device_serial'
+  | 'pool';
 
 export interface SchemaFieldAdvanced {
   mode?: AdvancedFieldMode | string;
+  poolId?: string;
   length?: number;
   maxDigits?: number;
   prefix?: string;
@@ -128,6 +160,7 @@ export interface APISummary {
   id: string;
   projectId: string;
   folder: string;
+  variant?: string;
   name: string;
   method: string;
   path: string;
@@ -135,10 +168,27 @@ export interface APISummary {
   updatedAt: string;
 }
 
+export interface ResponseFieldDef {
+  path: string;
+  label: string;
+  section?: string;
+  labelColor?: string;
+  format?: 'text' | 'currency' | 'badge' | 'mono' | 'date' | 'masked' | string;
+  highlight?: boolean;
+  collapsible?: boolean;
+}
+
+export interface ResponseViewDef {
+  title?: string;
+  subtitle?: string;
+  fields: ResponseFieldDef[];
+}
+
 export interface APIDefinition {
   id: string;
   projectId: string;
   folder: string;
+  variant?: string;
   name: string;
   description: string;
   method: string;
@@ -147,6 +197,7 @@ export interface APIDefinition {
   headers: KeyValueItem[];
   rawBody: string;
   schema: SchemaFieldDef[];
+  responseView?: ResponseViewDef;
   auth: AuthConfig;
   assertions: AssertionRule[];
   sortOrder: number;
@@ -299,6 +350,7 @@ export interface BatchScenarioRow {
 export interface FlowSummary {
   id: string;
   projectId: string;
+  variant?: string;
   name: string;
   blockCount: number;
   updatedAt: string;
@@ -307,6 +359,7 @@ export interface FlowSummary {
 export interface FlowDefinition {
   id: string;
   projectId: string;
+  variant?: string;
   name: string;
   description: string;
   inputParams: FlowInputParam[];
@@ -388,6 +441,7 @@ export interface DBPromptResult {
 export interface StressProfileSummary {
   id: string;
   projectId: string;
+  variant?: string;
   name: string;
   targetType: 'api' | 'flow' | string;
   targetId: string;
@@ -398,6 +452,7 @@ export interface StressProfileSummary {
 export interface StressProfile {
   id: string;
   projectId: string;
+  variant?: string;
   name: string;
   description: string;
   targetType: 'api' | 'flow' | string;
@@ -466,8 +521,22 @@ export interface StressImportResult {
 
 export type WorkspaceSection = 'apis' | 'dashboard' | 'flows' | 'stress' | 'db-prompt';
 export type RequestEditorTab = 'form' | 'raw' | 'schema' | 'auth' | 'assertions';
-export type ResponseViewerTab = 'body' | 'assertions' | 'headers' | 'history';
+export type ResponseViewerTab = 'body' | 'ticket' | 'assertions' | 'headers' | 'history';
 export type ThemeMode = 'light' | 'dark';
+
+export type ChangeSection = 'apis' | 'flows' | 'stress' | 'variants';
+export type ChangeActionKind = 'create' | 'edit' | 'delete' | 'rename' | 'move';
+
+export interface ChangeHistoryEntry {
+  id: string;
+  timestamp: string;
+  projectId: string;
+  section: ChangeSection;
+  kind: ChangeActionKind;
+  summary: string;
+  undone: boolean;
+  undo: () => Promise<void>;
+}
 
 export interface WorkspaceUIState {
   activeProjectId: string;
@@ -476,6 +545,7 @@ export interface WorkspaceUIState {
   responseTab: ResponseViewerTab;
   themeMode: ThemeMode;
   selectedApiByProject: Record<string, string>;
+  selectedVariantByProject?: Record<string, string>;
   selectedFlowByProject: Record<string, string>;
   selectedStressByProject: Record<string, string>;
   collapsedFoldersByProject: Record<string, string[]>;

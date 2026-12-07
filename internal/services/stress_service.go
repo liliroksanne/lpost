@@ -84,8 +84,16 @@ func (s *StressService) GetProfile(projectID, profileID string) (*models.StressP
 // Owner: Liliana Roksanne Diaz Maldonado
 // Modified: 2026-12-01
 func (s *StressService) CreateProfile(projectID, name, targetType, targetID string) (*models.StressProfile, error) {
+	return s.CreateProfileWithVariant(projectID, name, targetType, targetID, "")
+}
+
+// CreateProfileWithVariant creates a new stress profile scoped to an optional variant, auto-suffixing canonical ID on cross-variant name reuse.
+// Owner: Liliana Roksanne Diaz Maldonado
+// Modified: 2026-12-01
+func (s *StressService) CreateProfileWithVariant(projectID, name, targetType, targetID, variant string) (*models.StressProfile, error) {
 	projID := models.SlugifyName(projectID)
 	cleanName := strings.TrimSpace(name)
+	cleanVariant := models.SlugifyName(variant)
 	profID := models.SlugifyName(cleanName)
 	if projID == "" || profID == "" {
 		return nil, errors.New("project id and valid stress profile name are required")
@@ -95,7 +103,25 @@ func (s *StressService) CreateProfile(projectID, name, targetType, targetID stri
 		return nil, err
 	}
 	if exists {
-		return nil, fmt.Errorf("stress profile %q (%s) already exists in project %q", cleanName, profID, projID)
+		if cleanVariant != "" {
+			base := profID + "-" + cleanVariant
+			for i := 1; ; i++ {
+				cand := base
+				if i > 1 {
+					cand = fmt.Sprintf("%s-%d", base, i)
+				}
+				taken, cErr := s.stressRepo.StressProfileExists(projID, cand)
+				if cErr != nil {
+					return nil, cErr
+				}
+				if !taken {
+					profID = cand
+					break
+				}
+			}
+		} else {
+			return nil, fmt.Errorf("stress profile %q (%s) already exists in project %q", cleanName, profID, projID)
+		}
 	}
 
 	if targetType != "flow" {
@@ -105,6 +131,7 @@ func (s *StressService) CreateProfile(projectID, name, targetType, targetID stri
 	prof := &models.StressProfile{
 		ID:                 profID,
 		ProjectID:          projID,
+		Variant:            cleanVariant,
 		Name:               cleanName,
 		TargetType:         targetType,
 		TargetID:           models.SlugifyName(targetID),

@@ -8,6 +8,7 @@ import (
 	"encoding/json"
 	"errors"
 	"fmt"
+	"strings"
 
 	"lpost/internal/models"
 )
@@ -31,7 +32,7 @@ func NewStressRepository(db *sql.DB) *StressRepository {
 // Modified: 2026-12-01
 func (r *StressRepository) ListStressSummaries(projectID string) ([]models.StressProfileSummary, error) {
 	rows, err := r.db.Query(`
-		SELECT id, project_id, name, target_type, target_id, concurrency, updated_at
+		SELECT id, project_id, variant, name, target_type, target_id, concurrency, updated_at
 		FROM stress_profiles
 		WHERE project_id = ? AND deleted_at IS NULL
 		ORDER BY name ASC
@@ -44,7 +45,7 @@ func (r *StressRepository) ListStressSummaries(projectID string) ([]models.Stres
 	out := make([]models.StressProfileSummary, 0)
 	for rows.Next() {
 		var s models.StressProfileSummary
-		if err := rows.Scan(&s.ID, &s.ProjectID, &s.Name, &s.TargetType, &s.TargetID, &s.Concurrency, &s.UpdatedAt); err != nil {
+		if err := rows.Scan(&s.ID, &s.ProjectID, &s.Variant, &s.Name, &s.TargetType, &s.TargetID, &s.Concurrency, &s.UpdatedAt); err != nil {
 			return nil, fmt.Errorf("scan stress profile summary: %w", err)
 		}
 		out = append(out, s)
@@ -76,7 +77,7 @@ func (r *StressRepository) ListAllStressProfiles(projectID string) ([]models.Str
 // Modified: 2026-12-01
 func (r *StressRepository) GetStressProfile(projectID, profileID string) (*models.StressProfile, error) {
 	row := r.db.QueryRow(`
-		SELECT id, project_id, name, description, target_type, target_id, env_override, base_url_override,
+		SELECT id, project_id, variant, name, description, target_type, target_id, env_override, base_url_override,
 		       concurrency, mode, total_iterations, duration_seconds, allocation_strategy, device_pool_json,
 		       created_at, updated_at, deleted_at, pending_sync
 		FROM stress_profiles
@@ -89,7 +90,7 @@ func (r *StressRepository) GetStressProfile(projectID, profileID string) (*model
 	var pendingSync int
 
 	err := row.Scan(
-		&p.ID, &p.ProjectID, &p.Name, &p.Description, &p.TargetType, &p.TargetID, &p.EnvOverride, &p.BaseURLOverride,
+		&p.ID, &p.ProjectID, &p.Variant, &p.Name, &p.Description, &p.TargetType, &p.TargetID, &p.EnvOverride, &p.BaseURLOverride,
 		&p.Concurrency, &p.Mode, &p.TotalIterations, &p.DurationSeconds, &p.AllocationStrategy, &poolJSON,
 		&p.CreatedAt, &p.UpdatedAt, &deletedAt, &pendingSync,
 	)
@@ -150,11 +151,12 @@ func (r *StressRepository) UpsertStressProfile(p *models.StressProfile) error {
 
 	_, err := r.db.Exec(`
 		INSERT INTO stress_profiles (
-			project_id, id, name, description, target_type, target_id, env_override, base_url_override,
+			project_id, id, variant, name, description, target_type, target_id, env_override, base_url_override,
 			concurrency, mode, total_iterations, duration_seconds, allocation_strategy, device_pool_json,
 			created_at, updated_at, deleted_at, pending_sync
-		) VALUES (?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, NULL, 1)
+		) VALUES (?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, NULL, 1)
 		ON CONFLICT(project_id, id) DO UPDATE SET
+			variant = excluded.variant,
 			name = excluded.name,
 			description = excluded.description,
 			target_type = excluded.target_type,
@@ -170,13 +172,36 @@ func (r *StressRepository) UpsertStressProfile(p *models.StressProfile) error {
 			updated_at = excluded.updated_at,
 			deleted_at = NULL,
 			pending_sync = 1
-	`, p.ProjectID, p.ID, p.Name, p.Description, p.TargetType, p.TargetID, p.EnvOverride, p.BaseURLOverride,
+	`, p.ProjectID, p.ID, strings.TrimSpace(p.Variant), p.Name, p.Description, p.TargetType, p.TargetID, p.EnvOverride, p.BaseURLOverride,
 		p.Concurrency, p.Mode, p.TotalIterations, p.DurationSeconds, p.AllocationStrategy,
 		mustMarshalJSON(p.DevicePool, "[]"), p.CreatedAt, p.UpdatedAt)
 	if err != nil {
 		return fmt.Errorf("upsert stress profile %q/%q: %w", p.ProjectID, p.ID, err)
 	}
 	return nil
+}
+
+// ClearVariantFromStress unassigns variantID from stress profiles in projectID so they move to General.
+// Owner: Liliana Roksanne Diaz Maldonado
+// Modified: 2026-12-01
+func (r *StressRepository) ClearVariantFromStress(projectID, variantID string) error {
+	_, err := r.db.Exec(`
+		UPDATE stress_profiles SET variant = '', updated_at = ?, pending_sync = 1
+		WHERE project_id = ? AND variant = ? AND deleted_at IS NULL
+	`, nowUTC(), projectID, strings.TrimSpace(variantID))
+	return err
+}
+
+// SoftDeleteStressByVariant soft-deletes all stress profiles belonging to variantID in projectID.
+// Owner: Liliana Roksanne Diaz Maldonado
+// Modified: 2026-12-01
+func (r *StressRepository) SoftDeleteStressByVariant(projectID, variantID string) error {
+	now := nowUTC()
+	_, err := r.db.Exec(`
+		UPDATE stress_profiles SET deleted_at = ?, updated_at = ?, pending_sync = 1
+		WHERE project_id = ? AND variant = ? AND deleted_at IS NULL
+	`, now, now, projectID, strings.TrimSpace(variantID))
+	return err
 }
 
 // SoftDeleteStressProfile marks a stress profile as deleted for sync propagation.

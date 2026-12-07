@@ -79,19 +79,19 @@ func (r *ProjectRepository) ListTabSummaries(includeClosed bool) ([]models.Proje
 // Modified: 2026-12-01
 func (r *ProjectRepository) GetProjectByID(id string) (*models.Project, error) {
 	row := r.db.QueryRow(`
-		SELECT id, name, description, active_env_id, custom_base_url, variables_json, global_auth_json,
+		SELECT id, name, description, active_env_id, custom_base_url, variables_json, global_auth_json, variants_json, pools_json,
 		       sort_order, is_open, created_at, updated_at, deleted_at, pending_sync
 		FROM projects
 		WHERE id = ? AND deleted_at IS NULL
 	`, id)
 
 	var p models.Project
-	var varsJSON, globalAuthJSON string
+	var varsJSON, globalAuthJSON, variantsJSON, poolsJSON string
 	var isOpen, pendingSync int
 	var deletedAt sql.NullString
 
 	err := row.Scan(
-		&p.ID, &p.Name, &p.Description, &p.ActiveEnvID, &p.CustomBaseURL, &varsJSON, &globalAuthJSON,
+		&p.ID, &p.Name, &p.Description, &p.ActiveEnvID, &p.CustomBaseURL, &varsJSON, &globalAuthJSON, &variantsJSON, &poolsJSON,
 		&p.SortOrder, &isOpen, &p.CreatedAt, &p.UpdatedAt, &deletedAt, &pendingSync,
 	)
 	if errors.Is(err, sql.ErrNoRows) {
@@ -111,6 +111,8 @@ func (r *ProjectRepository) GetProjectByID(id string) (*models.Project, error) {
 	if err := json.Unmarshal([]byte(globalAuthJSON), &p.GlobalAuth); err != nil || p.GlobalAuth.Type == "" {
 		p.GlobalAuth = models.AuthConfig{Type: "none"}
 	}
+	p.Variants = decodeVariants(variantsJSON)
+	p.Pools = decodePools(poolsJSON)
 
 	envs, err := r.ListEnvironments(p.ID)
 	if err != nil {
@@ -167,6 +169,8 @@ func (r *ProjectRepository) UpsertProject(p *models.Project) error {
 	}
 	globalAuthBytes, _ := json.Marshal(p.GlobalAuth)
 	globalAuthJSON := string(globalAuthBytes)
+	variantsJSON := encodeVariants(p.Variants)
+	poolsJSON := encodePools(p.Pools)
 
 	isOpen := 0
 	if p.IsOpen {
@@ -175,9 +179,9 @@ func (r *ProjectRepository) UpsertProject(p *models.Project) error {
 
 	_, err = tx.Exec(`
 		INSERT INTO projects (
-			id, name, description, active_env_id, custom_base_url, variables_json, global_auth_json,
+			id, name, description, active_env_id, custom_base_url, variables_json, global_auth_json, variants_json, pools_json,
 			sort_order, is_open, created_at, updated_at, deleted_at, pending_sync
-		) VALUES (?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, NULL, 1)
+		) VALUES (?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, NULL, 1)
 		ON CONFLICT(id) DO UPDATE SET
 			name = excluded.name,
 			description = excluded.description,
@@ -185,12 +189,14 @@ func (r *ProjectRepository) UpsertProject(p *models.Project) error {
 			custom_base_url = excluded.custom_base_url,
 			variables_json = excluded.variables_json,
 			global_auth_json = excluded.global_auth_json,
+			variants_json = excluded.variants_json,
+			pools_json = excluded.pools_json,
 			sort_order = excluded.sort_order,
 			is_open = excluded.is_open,
 			updated_at = excluded.updated_at,
 			deleted_at = NULL,
 			pending_sync = 1
-	`, p.ID, p.Name, p.Description, p.ActiveEnvID, p.CustomBaseURL, varsJSON, globalAuthJSON,
+	`, p.ID, p.Name, p.Description, p.ActiveEnvID, p.CustomBaseURL, varsJSON, globalAuthJSON, variantsJSON, poolsJSON,
 		p.SortOrder, isOpen, p.CreatedAt, p.UpdatedAt)
 	if err != nil {
 		return fmt.Errorf("upsert project %q: %w", p.ID, err)
@@ -382,6 +388,52 @@ func (r *ProjectRepository) UpdateGlobalAuth(projectID string, auth models.AuthC
 	`, string(raw), nowUTC(), projectID)
 	if err != nil {
 		return fmt.Errorf("update project global auth: %w", err)
+	}
+	affected, err := res.RowsAffected()
+	if err != nil {
+		return err
+	}
+	if affected == 0 {
+		return ErrNotFound
+	}
+	return nil
+}
+
+// UpdateVariants persists the project's named client/host variants list in SQLite.
+// Owner: Liliana Roksanne Diaz Maldonado
+// Modified: 2026-12-01
+func (r *ProjectRepository) UpdateVariants(projectID string, variants []models.ProjectVariant) error {
+	raw := encodeVariants(variants)
+	res, err := r.db.Exec(`
+		UPDATE projects
+		SET variants_json = ?, updated_at = ?, pending_sync = 1
+		WHERE id = ? AND deleted_at IS NULL
+	`, raw, nowUTC(), projectID)
+	if err != nil {
+		return fmt.Errorf("update project variants: %w", err)
+	}
+	affected, err := res.RowsAffected()
+	if err != nil {
+		return err
+	}
+	if affected == 0 {
+		return ErrNotFound
+	}
+	return nil
+}
+
+// UpdatePools persists the project's global and variant-local Variable Pools in SQLite.
+// Owner: Liliana Roksanne Diaz Maldonado
+// Modified: 2026-12-01
+func (r *ProjectRepository) UpdatePools(projectID string, pools []models.VariablePool) error {
+	raw := encodePools(pools)
+	res, err := r.db.Exec(`
+		UPDATE projects
+		SET pools_json = ?, updated_at = ?, pending_sync = 1
+		WHERE id = ? AND deleted_at IS NULL
+	`, raw, nowUTC(), projectID)
+	if err != nil {
+		return fmt.Errorf("update project pools: %w", err)
 	}
 	affected, err := res.RowsAffected()
 	if err != nil {
@@ -693,6 +745,72 @@ func decodeStringMap(raw string) map[string]string {
 	_ = json.Unmarshal([]byte(raw), &out)
 	if out == nil {
 		return make(map[string]string)
+	}
+	return out
+}
+
+// encodeVariants serializes project variants to compact JSON, defaulting nil slices to "[]".
+// Owner: Liliana Roksanne Diaz Maldonado
+// Modified: 2026-12-01
+func encodeVariants(variants []models.ProjectVariant) string {
+	if len(variants) == 0 {
+		return "[]"
+	}
+	raw, err := json.Marshal(variants)
+	if err != nil {
+		return "[]"
+	}
+	return string(raw)
+}
+
+// decodeVariants parses a JSON array of ProjectVariant into a non-nil slice.
+// Owner: Liliana Roksanne Diaz Maldonado
+// Modified: 2026-12-01
+func decodeVariants(raw string) []models.ProjectVariant {
+	out := make([]models.ProjectVariant, 0)
+	if raw == "" {
+		return out
+	}
+	_ = json.Unmarshal([]byte(raw), &out)
+	if out == nil {
+		return make([]models.ProjectVariant, 0)
+	}
+	return out
+}
+
+// encodePools serializes VariablePool entries to compact JSON, defaulting nil slices to "[]".
+// Owner: Liliana Roksanne Diaz Maldonado
+// Modified: 2026-12-01
+func encodePools(pools []models.VariablePool) string {
+	if len(pools) == 0 {
+		return "[]"
+	}
+	raw, err := json.Marshal(pools)
+	if err != nil {
+		return "[]"
+	}
+	return string(raw)
+}
+
+// decodePools parses a JSON array of VariablePool into a non-nil slice.
+// Owner: Liliana Roksanne Diaz Maldonado
+// Modified: 2026-12-01
+func decodePools(raw string) []models.VariablePool {
+	out := make([]models.VariablePool, 0)
+	if raw == "" {
+		return out
+	}
+	_ = json.Unmarshal([]byte(raw), &out)
+	if out == nil {
+		return make([]models.VariablePool, 0)
+	}
+	for i := range out {
+		if out[i].Values == nil {
+			out[i].Values = []string{}
+		}
+		if out[i].Scope == "" {
+			out[i].Scope = "global"
+		}
 	}
 	return out
 }

@@ -1,14 +1,21 @@
 <!--
-  Phase 2 Right Panel Response Viewer, Expected Values Pass/Fail Inspector, and SQLite Execution History with 1-Click Restore.
+  Right Panel Response Viewer: Raw JSON Body, Collapsible Read-Only Ticket/Voucher View + Designer + AI Prompt/Loader, Assertions, Headers, and Execution History.
   Owner: Liliana Roksanne Diaz Maldonado
   Modified: 2026-12-01
 -->
 <script setup lang="ts">
-import { computed, ref } from 'vue';
-import type { ExecutionRecord, ResponseViewerTab } from '@/models/workspace';
+import { computed, ref, watch } from 'vue';
+import type {
+  ExecutionRecord,
+  ResponseFieldDef,
+  ResponseViewDef,
+  ResponseViewerTab,
+} from '@/models/workspace';
 import { useWorkspaceStore } from '@/controllers/workspaceStore';
 import { useI18n } from '@/services/i18nService';
 import { highlightJsonHtml } from '@/services/jsonHighlight';
+import { midiSound } from '@/services/midiSoundService';
+import ResponseTicketModal from '@/components/ResponseTicketModal.vue';
 
 const store = useWorkspaceStore();
 const { t } = useI18n();
@@ -19,8 +26,29 @@ const activeTab = computed<ResponseViewerTab>({
     void store.setResponseTab(tab);
   },
 });
+
 const copiedNotice = ref(false);
+const copiedTicketNotice = ref(false);
 const restoredNotice = ref(false);
+
+// Ticket / Voucher view & designer state.
+const ticketMode = ref<'view' | 'design'>('view');
+const ticketSearch = ref('');
+const showTicketModal = ref(false);
+const collapsedSections = ref<Record<string, boolean>>({});
+
+const ticketColorPalette = [
+  '#A90B6A',
+  '#0E6F8C',
+  '#16794B',
+  '#8C6410',
+  '#B4234A',
+  '#7C3AED',
+  '#2563EB',
+  '#0F766E',
+  '#C2410C',
+  '#7C1555',
+];
 
 const formattedBody = computed(() => {
   const raw = store.lastRun?.responseBody ?? '';
@@ -29,6 +57,23 @@ const formattedBody = computed(() => {
     return JSON.stringify(JSON.parse(raw), null, 2);
   } catch {
     return raw;
+  }
+});
+
+const parsedResponseObj = computed<Record<string, unknown> | null>(() => {
+  const raw = store.lastRun?.responseBody?.trim() ?? '';
+  if (!raw) return null;
+  try {
+    const parsed = JSON.parse(raw);
+    if (parsed && typeof parsed === 'object' && !Array.isArray(parsed)) {
+      return parsed as Record<string, unknown>;
+    }
+    if (Array.isArray(parsed)) {
+      return { items: parsed };
+    }
+    return null;
+  } catch {
+    return null;
   }
 });
 
@@ -41,6 +86,269 @@ const statusBadgeClass = computed(() => {
   if (rec.statusCode >= 400) return 'lp-badge-warning';
   return 'lp-badge-success';
 });
+
+// getNestedResponseValue resolves a dot-delimited or $.path value from the parsed JSON response.
+// Owner: Liliana Roksanne Diaz Maldonado
+// Modified: 2026-12-01
+function getNestedResponseValue(obj: Record<string, unknown> | null, rawPath: string): unknown {
+  if (!obj) return undefined;
+  const clean = rawPath.trim().replace(/^\$\.?/, '');
+  if (!clean) return undefined;
+  const parts = clean.split('.').filter(Boolean);
+  let curr: unknown = obj;
+  for (const part of parts) {
+    if (curr && typeof curr === 'object' && part in (curr as Record<string, unknown>)) {
+      curr = (curr as Record<string, unknown>)[part];
+    } else {
+      return undefined;
+    }
+  }
+  return curr;
+}
+
+// flattenObjectToResponseFields auto-generates read-only ticket fields when no custom definition exists yet.
+// Owner: Liliana Roksanne Diaz Maldonado
+// Modified: 2026-12-01
+function flattenObjectToResponseFields(obj: Record<string, unknown>): ResponseFieldDef[] {
+  const out: ResponseFieldDef[] = [];
+  const walk = (node: Record<string, unknown>, prefix = '') => {
+    for (const [k, v] of Object.entries(node)) {
+      const fullPath = prefix ? `${prefix}.${k}` : k;
+      if (v && typeof v === 'object' && !Array.isArray(v)) {
+        walk(v as Record<string, unknown>, fullPath);
+      } else {
+        out.push({
+          path: fullPath,
+          label: k,
+          section: prefix || t('ticket.defaultSection'),
+          format: /amount|total|importe|monto/i.test(k)
+            ? 'currency'
+            : /status|code|resp|result/i.test(k)
+              ? 'badge'
+              : /rrn|auth|aid|arqc|serial|id|token/i.test(k)
+                ? 'mono'
+                : 'text',
+          highlight: /status|code|amount|total|auth|approved|aprob/i.test(k),
+          collapsible: Boolean(prefix),
+        });
+      }
+    }
+  };
+  walk(obj);
+  return out;
+}
+
+const effectiveTicketView = computed<ResponseViewDef>(() => {
+  const custom = store.activeApi?.responseView;
+  if (custom && custom.fields && custom.fields.length > 0) {
+    return custom;
+  }
+  const autoFields = parsedResponseObj.value ? flattenObjectToResponseFields(parsedResponseObj.value) : [];
+  return {
+    title: store.activeApi?.name || t('ticket.defaultTitle'),
+    subtitle: t('ticket.autoSubtitle'),
+    fields: autoFields,
+  };
+});
+
+// Initialize default collapsed sections whenever the ticket definition changes.
+watch(
+  () => effectiveTicketView.value.fields,
+  (fields) => {
+    const next: Record<string, boolean> = { ...collapsedSections.value };
+    for (const f of fields) {
+      const sec = (f.section || t('ticket.defaultSection')).trim();
+      if (!(sec in next) && f.collapsible) {
+        next[sec] = true;
+      }
+    }
+    collapsedSections.value = next;
+  },
+  { immediate: true },
+);
+
+// formatTicketValue renders a response value cleanly according to its declared software format rule.
+// Owner: Liliana Roksanne Diaz Maldonado
+// Modified: 2026-12-01
+function formatTicketValue(rawVal: unknown, format?: string): string {
+  if (rawVal === undefined || rawVal === null || rawVal === '') return '—';
+  const str = typeof rawVal === 'object' ? JSON.stringify(rawVal) : String(rawVal);
+  switch ((format || 'text').toLowerCase()) {
+    case 'currency': {
+      const num = Number(str.replace(/[^0-9.-]/g, ''));
+      if (!Number.isNaN(num) && str.trim() !== '') {
+        return new Intl.NumberFormat('es-MX', { style: 'currency', currency: 'MXN' }).format(num);
+      }
+      return str;
+    }
+    case 'masked': {
+      if (str.length <= 6) return '••••';
+      return `${str.slice(0, 4)} •••• ${str.slice(-4)}`;
+    }
+    case 'date': {
+      const d = new Date(str);
+      return Number.isNaN(d.getTime()) ? str : d.toLocaleString();
+    }
+    default:
+      return str;
+  }
+}
+
+// badgeToneClass selects green/red/accent tone for badge-formatted ticket labels.
+// Owner: Liliana Roksanne Diaz Maldonado
+// Modified: 2026-12-01
+function badgeToneClass(val: string): string {
+  const up = val.toUpperCase();
+  if (/^(00|OK|200|201|TRUE|APPROVED|APROB|SUCCESS|EXITOS)/.test(up)) return 'lp-badge-success';
+  if (/(ERR|FAIL|DECLIN|RECHAZ|DENIED|FALSE|NULL|4\d\d|5\d\d)/.test(up)) return 'lp-badge-error';
+  return '';
+}
+
+const groupedTicketSections = computed(() => {
+  const q = ticketSearch.value.trim().toLowerCase();
+  const map = new Map<string, { field: ResponseFieldDef; value: string }[]>();
+  const order: string[] = [];
+
+  for (const field of effectiveTicketView.value.fields) {
+    const rawVal = getNestedResponseValue(parsedResponseObj.value, field.path);
+    const displayVal = formatTicketValue(rawVal, field.format);
+    if (q) {
+      const hay = `${field.label} ${field.path} ${field.section || ''} ${displayVal}`.toLowerCase();
+      if (!hay.includes(q)) continue;
+    }
+    const sec = (field.section || t('ticket.defaultSection')).trim();
+    if (!map.has(sec)) {
+      map.set(sec, []);
+      order.push(sec);
+    }
+    map.get(sec)!.push({ field, value: displayVal });
+  }
+
+  return order.map((sec) => ({
+    name: sec,
+    rows: map.get(sec)!,
+  }));
+});
+
+function isSectionCollapsed(name: string): boolean {
+  if (ticketSearch.value.trim()) return false;
+  return Boolean(collapsedSections.value[name]);
+}
+
+function toggleSection(name: string): void {
+  collapsedSections.value[name] = !collapsedSections.value[name];
+  midiSound.play('click');
+}
+
+// ensureEditableResponseView initializes store.activeApi.responseView when opening the Ticket Designer.
+// Owner: Liliana Roksanne Diaz Maldonado
+// Modified: 2026-12-01
+function ensureEditableResponseView(): ResponseViewDef | null {
+  if (!store.activeApi) return null;
+  if (!store.activeApi.responseView) {
+    store.activeApi.responseView = {
+      title: store.activeApi.name || t('ticket.defaultTitle'),
+      subtitle: t('ticket.defaultSubtitle'),
+      fields: parsedResponseObj.value ? flattenObjectToResponseFields(parsedResponseObj.value) : [],
+    };
+  }
+  return store.activeApi.responseView;
+}
+
+// openTicketDesigner switches to design mode and seeds fields from response if still empty.
+// Owner: Liliana Roksanne Diaz Maldonado
+// Modified: 2026-12-01
+function openTicketDesigner(): void {
+  ensureEditableResponseView();
+  ticketMode.value = ticketMode.value === 'design' ? 'view' : 'design';
+  midiSound.play('click');
+}
+
+// inferTicketFromResponse overwrites/populates the active API's Ticket definition from the latest JSON response.
+// Owner: Liliana Roksanne Diaz Maldonado
+// Modified: 2026-12-01
+function inferTicketFromResponse(): void {
+  if (!store.activeApi) return;
+  if (!parsedResponseObj.value) {
+    store.showError(t('dialog.validationTitle'), t('ticket.noJsonToInfer'));
+    return;
+  }
+  store.activeApi.responseView = {
+    title: store.activeApi.responseView?.title || store.activeApi.name || t('ticket.defaultTitle'),
+    subtitle: store.activeApi.responseView?.subtitle || t('ticket.defaultSubtitle'),
+    fields: flattenObjectToResponseFields(parsedResponseObj.value),
+  };
+  midiSound.play('save');
+}
+
+// addTicketField appends an empty field row to the Ticket Definition Designer.
+// Owner: Liliana Roksanne Diaz Maldonado
+// Modified: 2026-12-01
+function addTicketField(): void {
+  const rv = ensureEditableResponseView();
+  if (!rv) return;
+  rv.fields.push({
+    path: '',
+    label: '',
+    section: t('ticket.defaultSection'),
+    labelColor: '',
+    format: 'text',
+    highlight: false,
+    collapsible: false,
+  });
+}
+
+// randomizeTicketColors assigns shuffled high-contrast colors across designed ticket labels.
+// Owner: Liliana Roksanne Diaz Maldonado
+// Modified: 2026-12-01
+function randomizeTicketColors(): void {
+  const rv = ensureEditableResponseView();
+  if (!rv || rv.fields.length === 0) return;
+  let last = '';
+  for (const field of rv.fields) {
+    const candidates = ticketColorPalette.filter((c) => c !== last);
+    const picked = candidates[Math.floor(Math.random() * candidates.length)] || ticketColorPalette[0];
+    field.labelColor = picked;
+    last = picked;
+  }
+  midiSound.play('toggle');
+}
+
+// applyImportedTicketView stores a validated lpost.response.view definition onto store.activeApi.
+// Owner: Liliana Roksanne Diaz Maldonado
+// Modified: 2026-12-01
+function applyImportedTicketView(view: ResponseViewDef): void {
+  if (!store.activeApi) return;
+  store.activeApi.responseView = view;
+  collapsedSections.value = {};
+  ticketMode.value = 'view';
+  activeTab.value = 'ticket';
+}
+
+// copyTicketText copies a formatted plain-text voucher/receipt summary to the clipboard.
+// Owner: Liliana Roksanne Diaz Maldonado
+// Modified: 2026-12-01
+async function copyTicketText(): Promise<void> {
+  const lines: string[] = [
+    `================================`,
+    `  ${effectiveTicketView.value.title || 'LPOST TICKET'}`,
+    effectiveTicketView.value.subtitle ? `  ${effectiveTicketView.value.subtitle}` : '',
+    `  HTTP ${store.lastRun?.statusCode ?? '-'} · ${store.lastRun?.latencyMs ?? 0}ms`,
+    `================================`,
+  ];
+  for (const sec of groupedTicketSections.value) {
+    lines.push(`\n[ ${sec.name.toUpperCase()} ]`);
+    for (const row of sec.rows) {
+      lines.push(`${row.field.label}: ${row.value}`);
+    }
+  }
+  await navigator.clipboard.writeText(lines.filter((l) => l !== '').join('\n'));
+  midiSound.play('save');
+  copiedTicketNotice.value = true;
+  setTimeout(() => {
+    copiedTicketNotice.value = false;
+  }, 1500);
+}
 
 // copyResponseBody copies formatted response text to clipboard.
 // Owner: Liliana Roksanne Diaz Maldonado
@@ -80,18 +388,258 @@ async function handleRestore(rec: ExecutionRecord): Promise<void> {
   }, 1800);
 }
 
-// confirmClearHistory asks for explicit confirmation before deleting execution history from SQLite.
+// confirmClearHistory asks for explicit confirmation before deleting execution history strictly for the active scope (never wiping other variants).
 // Owner: Liliana Roksanne Diaz Maldonado
 // Modified: 2026-12-01
+const historyScope = ref<'api' | 'variant' | 'project'>('api');
+
+const apiVariantLookup = computed<Record<string, string>>(() => {
+  const map: Record<string, string> = {};
+  for (const a of store.apiSummaries) {
+    map[a.id] = (a.variant ?? '').trim();
+  }
+  return map;
+});
+
+const scopedHistory = computed<ExecutionRecord[]>(() => {
+  const all = store.executionHistory;
+  if (historyScope.value === 'api' && store.activeApi) {
+    return all.filter((r) => r.apiId === store.activeApi?.id);
+  }
+  if (historyScope.value === 'variant' && store.activeVariantId) {
+    const sel = store.activeVariantId;
+    if (sel === '__general__') {
+      return all.filter((r) => !(apiVariantLookup.value[r.apiId] ?? ''));
+    }
+    return all.filter((r) => (apiVariantLookup.value[r.apiId] ?? '') === sel);
+  }
+  return all;
+});
+
 async function confirmClearHistory(recordId = ''): Promise<void> {
+  if (recordId) {
+    await store.clearHistory(recordId);
+    return;
+  }
+  let confirmMsg = t('dialog.confirmClearHistory');
+  let targetApiId = '';
+  let targetVariantId = '';
+  if (historyScope.value === 'api' && store.activeApi) {
+    targetApiId = store.activeApi.id;
+    confirmMsg = t('resp.confirmClearApiHistory', { name: store.activeApi.name });
+  } else if (historyScope.value === 'variant' && store.activeVariantId) {
+    targetVariantId = store.activeVariantId;
+    const varName =
+      targetVariantId === '__general__'
+        ? t('variants.general')
+        : store.getVariantById(targetVariantId)?.name ?? targetVariantId;
+    confirmMsg = t('resp.confirmClearVariantHistory', { name: varName });
+  }
   const ok = await store.askConfirm(
     t('dialog.confirmDeleteTitle'),
-    t('dialog.confirmClearHistory'),
+    confirmMsg,
     t('dialog.deleteConfirmBtn'),
   );
   if (ok) {
-    await store.clearHistory(recordId);
+    await store.clearHistoryByScope(targetApiId, targetVariantId);
   }
+}
+
+// Smart Assertion Picker from selected Response JSON text.
+interface FlatJsonCandidate {
+  path: string;
+  key: string;
+  valueStr: string;
+}
+
+const bodyPreRef = ref<HTMLElement | null>(null);
+const selectedBodySnippet = ref('');
+const selectedBodyLineContext = ref('');
+const assertionAddedFlash = ref(false);
+
+const smartAssertModal = ref<{
+  open: boolean;
+  type: 'status' | 'json_exists' | 'json_not_empty' | 'json_equals' | 'json_contains';
+  path: string;
+  expected: string;
+  actualValue: string;
+  candidates: FlatJsonCandidate[];
+}>({
+  open: false,
+  type: 'json_equals',
+  path: '',
+  expected: '',
+  actualValue: '',
+  candidates: [],
+});
+
+// flattenJsonForAssertions recursively extracts leaf JSONPath candidates (e.g. $.data.code, $.items[0].id).
+// Owner: Liliana Roksanne Diaz Maldonado
+// Modified: 2026-12-01
+function flattenJsonForAssertions(node: unknown, prefix = '$', out: FlatJsonCandidate[] = []): FlatJsonCandidate[] {
+  if (node === null || node === undefined) return out;
+  if (Array.isArray(node)) {
+    node.forEach((item, idx) => {
+      const p = `${prefix}[${idx}]`;
+      if (item !== null && typeof item === 'object') {
+        flattenJsonForAssertions(item, p, out);
+      } else {
+        out.push({ path: p, key: `[${idx}]`, valueStr: String(item ?? '') });
+      }
+    });
+    return out;
+  }
+  if (typeof node === 'object') {
+    for (const [k, v] of Object.entries(node as Record<string, unknown>)) {
+      const p = `${prefix}.${k}`;
+      if (v !== null && typeof v === 'object') {
+        flattenJsonForAssertions(v, p, out);
+      } else {
+        out.push({ path: p, key: k, valueStr: v === null ? 'null' : String(v) });
+      }
+    }
+  }
+  return out;
+}
+
+// captureBodySelection stores the user's text selection inside the formatted Response JSON pane.
+// Owner: Liliana Roksanne Diaz Maldonado
+// Modified: 2026-12-01
+function captureBodySelection(): void {
+  const sel = window.getSelection();
+  if (!sel || sel.isCollapsed || !bodyPreRef.value) {
+    selectedBodySnippet.value = '';
+    selectedBodyLineContext.value = '';
+    return;
+  }
+  if (!bodyPreRef.value.contains(sel.anchorNode) && !bodyPreRef.value.contains(sel.focusNode)) {
+    return;
+  }
+  const text = sel.toString().trim();
+  selectedBodySnippet.value = text;
+
+  // Capture the surrounding formatted JSON line so duplicate values still resolve to the right JSON key.
+  const fullText = bodyPreRef.value.textContent ?? '';
+  const anchorText = sel.anchorNode?.textContent ?? '';
+  const idx = text ? fullText.indexOf(text) : -1;
+  if (idx >= 0) {
+    const lineStart = fullText.lastIndexOf('\n', idx) + 1;
+    const lineEnd = fullText.indexOf('\n', idx + text.length);
+    selectedBodyLineContext.value = fullText.slice(lineStart, lineEnd === -1 ? fullText.length : lineEnd).trim();
+  } else {
+    selectedBodyLineContext.value = anchorText.trim();
+  }
+}
+
+// openSmartAssertionModal intelligently maps the highlighted JSON fragment into a pre-filled AssertionRule pop-up.
+// Owner: Liliana Roksanne Diaz Maldonado
+// Modified: 2026-12-01
+function openSmartAssertionModal(): void {
+  if (!store.activeApi || !store.lastRun) return;
+  const candidates = parsedResponseObj.value ? flattenJsonForAssertions(parsedResponseObj.value) : [];
+  const rawSel = selectedBodySnippet.value.trim();
+  const lineCtx = selectedBodyLineContext.value.trim();
+
+  let picked: FlatJsonCandidate | null = null;
+
+  // 1. Check if selection or surrounding line has `"key": value` format.
+  const kvRegex = /"([^"]+)"\s*:\s*("(?:\\.|[^"])*"|-?\d+(?:\.\d+)?|true|false|null)/;
+  const selKv = rawSel.match(kvRegex);
+  const lineKv = lineCtx.match(kvRegex);
+  const matchedKv = selKv || lineKv;
+
+  const stripQuotes = (s: string): string => s.replace(/^"(.*)"$/, '$1').trim();
+
+  if (matchedKv) {
+    const key = matchedKv[1];
+    const val = stripQuotes(matchedKv[2]);
+    picked =
+      candidates.find((c) => c.key === key && c.valueStr === val) ??
+      candidates.find((c) => c.key === key) ??
+      null;
+  }
+
+  // 2. Fall back to direct value or key match on cleaned selection.
+  if (!picked && rawSel) {
+    const cleanSel = stripQuotes(rawSel.replace(/,$/, '').trim());
+    picked =
+      candidates.find((c) => c.key === cleanSel) ??
+      candidates.find((c) => c.valueStr === cleanSel) ??
+      candidates.find((c) => c.valueStr.toLowerCase().includes(cleanSel.toLowerCase())) ??
+      null;
+  }
+
+  // 3. Default to first JSON candidate or HTTP status if response is non-JSON.
+  if (!picked && candidates.length > 0) {
+    picked = candidates[0];
+  }
+
+  midiSound.play('click');
+  if (picked) {
+    smartAssertModal.value = {
+      open: true,
+      type: 'json_equals',
+      path: picked.path,
+      expected: picked.valueStr,
+      actualValue: picked.valueStr,
+      candidates,
+    };
+  } else {
+    smartAssertModal.value = {
+      open: true,
+      type: 'status',
+      path: '',
+      expected: String(store.lastRun.statusCode || 200),
+      actualValue: String(store.lastRun.statusCode || 200),
+      candidates,
+    };
+  }
+}
+
+function onPickSmartCandidate(event: Event): void {
+  const path = (event.target as HTMLSelectElement).value;
+  const found = smartAssertModal.value.candidates.find((c) => c.path === path);
+  if (found) {
+    smartAssertModal.value.path = found.path;
+    smartAssertModal.value.expected = found.valueStr;
+    smartAssertModal.value.actualValue = found.valueStr;
+    if (smartAssertModal.value.type === 'status') {
+      smartAssertModal.value.type = 'json_equals';
+    }
+  }
+}
+
+const smartAssertLiveMatch = computed<boolean>(() => {
+  const m = smartAssertModal.value;
+  if (!m.open) return false;
+  if (m.type === 'status') {
+    return String(store.lastRun?.statusCode ?? '') === m.expected.trim();
+  }
+  const actual = m.candidates.find((c) => c.path === m.path)?.valueStr ?? m.actualValue;
+  if (m.type === 'json_exists') return m.candidates.some((c) => c.path === m.path);
+  if (m.type === 'json_not_empty') return actual.trim().length > 0;
+  if (m.type === 'json_contains') return actual.includes(m.expected);
+  return actual === m.expected;
+});
+
+function saveSmartAssertion(): void {
+  if (!store.activeApi) return;
+  const m = smartAssertModal.value;
+  const newRule = {
+    id: `assert-${Date.now()}`,
+    type: m.type,
+    path: m.type === 'status' ? '' : m.path.trim(),
+    expected: m.type === 'json_exists' || m.type === 'json_not_empty' ? '' : m.expected,
+    enabled: true,
+  };
+  store.activeApi.assertions.push(newRule);
+  smartAssertModal.value.open = false;
+  selectedBodySnippet.value = '';
+  midiSound.play('save');
+  assertionAddedFlash.value = true;
+  setTimeout(() => {
+    assertionAddedFlash.value = false;
+  }, 2000);
 }
 
 // formatBytes formats response byte size compactly.
@@ -135,6 +683,9 @@ function formatBytes(n: number): string {
       <button class="mode-tab lp-mono" :class="{ active: activeTab === 'body' }" @click="activeTab = 'body'">
         {{ t('resp.tabBody') }}
       </button>
+      <button class="mode-tab lp-mono" :class="{ active: activeTab === 'ticket' }" @click="activeTab = 'ticket'">
+        🧾 {{ t('resp.tabTicket') }}
+      </button>
       <button
         class="mode-tab lp-mono"
         :class="{ active: activeTab === 'assertions' }"
@@ -154,7 +705,7 @@ function formatBytes(n: number): string {
         :class="{ active: activeTab === 'history' }"
         @click="activeTab = 'history'"
       >
-        {{ t('resp.tabHistory') }} ({{ store.executionHistory.length }})
+        {{ t('resp.tabHistory') }} ({{ scopedHistory.length }})
       </button>
     </div>
 
@@ -170,11 +721,243 @@ function formatBytes(n: number): string {
           </div>
           <div class="body-toolbar">
             <span class="lp-mono resolved-mini">{{ store.lastRun.method }} {{ store.lastRun.resolvedUrl }}</span>
-            <button class="lp-btn tiny-btn" @click="copyResponseBody">
-              {{ copiedNotice ? t('portability.copied') : t('resp.copyBody') }}
+            <div class="body-toolbar-acts">
+              <span v-if="assertionAddedFlash" class="lp-badge lp-badge-success">
+                ✓ {{ t('smartAssert.addedFlash') }}
+              </span>
+              <button
+                v-if="store.activeApi && parsedResponseObj"
+                type="button"
+                class="lp-btn tiny-btn"
+                :class="selectedBodySnippet ? 'lp-btn-primary' : ''"
+                :title="t('smartAssert.btnTooltip')"
+                @click="openSmartAssertionModal"
+              >
+                ✓ {{ selectedBodySnippet ? t('smartAssert.fromSelectionBtn') : t('smartAssert.quickBtn') }}
+              </button>
+              <button class="lp-btn tiny-btn" @click="copyResponseBody">
+                {{ copiedNotice ? t('portability.copied') : t('resp.copyBody') }}
+              </button>
+            </div>
+          </div>
+          <pre
+            ref="bodyPreRef"
+            class="code-out lp-mono"
+            @mouseup="captureBodySelection"
+            @keyup="captureBodySelection"
+            v-html="highlightedBodyHtml"
+          />
+        </div>
+      </template>
+
+      <!-- TICKET / VOUCHER READ-ONLY VIEW + DESIGNER -->
+      <template v-else-if="activeTab === 'ticket'">
+        <div class="ticket-wrap">
+          <div class="ticket-toolbar">
+            <button
+              type="button"
+              class="lp-btn tiny-btn"
+              :class="ticketMode === 'design' ? 'lp-btn-selected' : ''"
+              :disabled="!store.activeApi"
+              @click="openTicketDesigner"
+            >
+              {{ ticketMode === 'design' ? `🧾 ${t('ticket.viewModeBtn')}` : `⚙ ${t('ticket.designModeBtn')}` }}
+            </button>
+            <button
+              type="button"
+              class="lp-btn tiny-btn"
+              :disabled="!store.activeApi"
+              @click="showTicketModal = true"
+            >
+              🤖 {{ t('ticket.aiPromptBtn') }}
+            </button>
+            <button
+              v-if="parsedResponseObj && store.activeApi"
+              type="button"
+              class="lp-btn tiny-btn"
+              @click="inferTicketFromResponse"
+            >
+              ✨ {{ t('ticket.inferBtn') }}
+            </button>
+            <button
+              v-if="ticketMode === 'view' && groupedTicketSections.length > 0"
+              type="button"
+              class="lp-btn tiny-btn"
+              @click="copyTicketText"
+            >
+              {{ copiedTicketNotice ? t('portability.copied') : `📋 ${t('ticket.copyBtn')}` }}
             </button>
           </div>
-          <pre class="code-out lp-mono" v-html="highlightedBodyHtml" />
+
+          <!-- SUB-MODE A: READ-ONLY TICKET / VOUCHER -->
+          <template v-if="ticketMode === 'view'">
+            <div v-if="!store.lastRun" class="empty-resp lp-mono">
+              {{ t('ticket.emptyRun') }}
+            </div>
+            <div v-else-if="!parsedResponseObj" class="empty-resp lp-mono">
+              {{ t('ticket.nonJsonNotice') }}
+            </div>
+            <div v-else class="voucher-card">
+              <div class="voucher-head">
+                <div>
+                  <div class="voucher-title lp-mono">{{ effectiveTicketView.title || store.activeApi?.name }}</div>
+                  <div v-if="effectiveTicketView.subtitle" class="voucher-sub lp-mono">
+                    {{ effectiveTicketView.subtitle }}
+                  </div>
+                </div>
+                <span class="lp-badge" :class="statusBadgeClass">
+                  HTTP {{ store.lastRun.statusCode || 'ERR' }}
+                </span>
+              </div>
+
+              <input
+                v-model="ticketSearch"
+                class="lp-input ticket-search"
+                :placeholder="t('ticket.searchPlaceholder')"
+              />
+
+              <div v-if="groupedTicketSections.length === 0" class="empty-resp lp-mono">
+                {{ t('req.searchNoMatches') }}
+              </div>
+
+              <div
+                v-for="sec in groupedTicketSections"
+                :key="sec.name"
+                class="voucher-section"
+              >
+                <button
+                  type="button"
+                  class="voucher-sec-head lp-mono"
+                  @click="toggleSection(sec.name)"
+                >
+                  <span>
+                    <span class="sec-chev">{{ isSectionCollapsed(sec.name) ? '▸' : '▾' }}</span>
+                    {{ sec.name }}
+                  </span>
+                  <span class="lp-badge sec-count">{{ sec.rows.length }}</span>
+                </button>
+
+                <div v-if="!isSectionCollapsed(sec.name)" class="voucher-rows">
+                  <div
+                    v-for="(row, rIdx) in sec.rows"
+                    :key="row.field.path + rIdx"
+                    class="voucher-row"
+                    :class="{ highlighted: row.field.highlight }"
+                    :style="row.field.labelColor ? { borderLeftColor: row.field.labelColor } : undefined"
+                  >
+                    <span
+                      class="voucher-lbl lp-mono"
+                      :style="row.field.labelColor ? { color: row.field.labelColor } : undefined"
+                      :title="row.field.path"
+                    >
+                      {{ row.field.label || row.field.path }}
+                    </span>
+
+                    <span
+                      v-if="row.field.format === 'badge'"
+                      class="lp-badge voucher-val-badge"
+                      :class="badgeToneClass(row.value)"
+                    >
+                      {{ row.value }}
+                    </span>
+                    <span
+                      v-else
+                      class="voucher-val"
+                      :class="{
+                        'lp-mono': row.field.format === 'mono' || row.field.format === 'currency' || row.field.format === 'masked',
+                        'val-bold': row.field.highlight || row.field.format === 'currency',
+                      }"
+                    >
+                      {{ row.value }}
+                    </span>
+                  </div>
+                </div>
+              </div>
+            </div>
+          </template>
+
+          <!-- SUB-MODE B: SIMPLE TICKET DEFINITION DESIGNER -->
+          <template v-else-if="store.activeApi?.responseView">
+            <div class="designer-box lp-card-muted">
+              <div class="designer-meta">
+                <div>
+                  <label class="lp-label">{{ t('ticket.titleLabel') }}</label>
+                  <input
+                    v-model="store.activeApi.responseView.title"
+                    class="lp-input"
+                    :placeholder="t('ticket.defaultTitle')"
+                  />
+                </div>
+                <div>
+                  <label class="lp-label">{{ t('ticket.subtitleLabel') }}</label>
+                  <input
+                    v-model="store.activeApi.responseView.subtitle"
+                    class="lp-input"
+                    :placeholder="t('ticket.defaultSubtitle')"
+                  />
+                </div>
+              </div>
+
+              <div class="designer-actions">
+                <button type="button" class="lp-btn lp-btn-primary tiny-btn" @click="addTicketField">
+                  + {{ t('ticket.addFieldBtn') }}
+                </button>
+                <button type="button" class="lp-btn tiny-btn" @click="randomizeTicketColors">
+                  🎲 {{ t('req.schemaColorRandomizeShort') }}
+                </button>
+              </div>
+
+              <div class="designer-rows">
+                <div
+                  v-for="(f, fIdx) in store.activeApi.responseView.fields"
+                  :key="fIdx"
+                  class="design-row lp-card"
+                >
+                  <div class="design-grid-top">
+                    <input v-model="f.path" class="lp-input" :placeholder="t('req.schemaPath')" />
+                    <input
+                      v-model="f.label"
+                      class="lp-input"
+                      :style="f.labelColor ? { color: f.labelColor, borderLeft: `3px solid ${f.labelColor}` } : undefined"
+                      :placeholder="t('req.schemaLabel')"
+                    />
+                    <input v-model="f.section" class="lp-input" :placeholder="t('ticket.sectionPlaceholder')" />
+                  </div>
+                  <div class="design-grid-bot">
+                    <select v-model="f.format" class="lp-select fmt-sel">
+                      <option value="text">text</option>
+                      <option value="currency">currency</option>
+                      <option value="badge">badge</option>
+                      <option value="mono">mono</option>
+                      <option value="date">date</option>
+                      <option value="masked">masked</option>
+                    </select>
+                    <input
+                      type="color"
+                      class="mini-color"
+                      :value="f.labelColor || '#A90B6A'"
+                      @input="f.labelColor = ($event.target as HTMLInputElement).value"
+                    />
+                    <label class="mini-chk lp-mono">
+                      <input v-model="f.highlight" type="checkbox" />
+                      <span>★</span>
+                    </label>
+                    <label class="mini-chk lp-mono" :title="t('ticket.collapsibleHint')">
+                      <input v-model="f.collapsible" type="checkbox" />
+                      <span>▸</span>
+                    </label>
+                    <button
+                      type="button"
+                      class="lp-btn tiny-btn"
+                      @click="store.activeApi.responseView.fields.splice(fIdx, 1)"
+                    >
+                      ×
+                    </button>
+                  </div>
+                </div>
+              </div>
+            </div>
+          </template>
         </div>
       </template>
 
@@ -213,22 +996,49 @@ function formatBytes(n: number): string {
         </div>
       </template>
 
-      <!-- HISTORY TAB -->
+      <!-- HISTORY TAB (Scoped safely per API / Variant so clearing never wipes other variants) -->
       <template v-else>
         <div class="hist-top">
+          <div class="hist-scope-pills">
+            <button
+              type="button"
+              class="lp-btn tiny-btn"
+              :class="historyScope === 'api' ? 'lp-btn-primary' : ''"
+              @click="historyScope = 'api'"
+            >
+              {{ t('resp.histScopeApi') }}
+            </button>
+            <button
+              v-if="store.activeVariantId"
+              type="button"
+              class="lp-btn tiny-btn"
+              :class="historyScope === 'variant' ? 'lp-btn-primary' : ''"
+              @click="historyScope = 'variant'"
+            >
+              {{ t('resp.histScopeVariant') }}
+            </button>
+            <button
+              type="button"
+              class="lp-btn tiny-btn"
+              :class="historyScope === 'project' ? 'lp-btn-primary' : ''"
+              @click="historyScope = 'project'"
+            >
+              {{ t('resp.histScopeAll') }}
+            </button>
+          </div>
           <button
-            v-if="store.executionHistory.length > 0"
+            v-if="scopedHistory.length > 0"
             class="lp-btn lp-btn-danger tiny-btn"
             @click="confirmClearHistory('')"
           >
             {{ t('resp.clearHistory') }}
           </button>
         </div>
-        <div v-if="store.executionHistory.length === 0" class="empty-resp lp-mono">
+        <div v-if="scopedHistory.length === 0" class="empty-resp lp-mono">
           {{ t('resp.historyEmpty') }}
         </div>
         <div v-else class="hist-list">
-          <div v-for="rec in store.executionHistory" :key="rec.id" class="hist-card lp-card-muted">
+          <div v-for="rec in scopedHistory" :key="rec.id" class="hist-card lp-card-muted">
             <div class="hist-row-top">
               <div class="hist-left">
                 <span class="lp-badge" :class="rec.statusCode >= 200 && rec.statusCode < 300 ? 'lp-badge-success' : 'lp-badge-error'">
@@ -236,6 +1046,12 @@ function formatBytes(n: number): string {
                 </span>
                 <span class="lp-mono hist-method">{{ rec.method }}</span>
                 <span class="lp-mono hist-name">{{ rec.apiName || rec.apiId }}</span>
+                <span
+                  v-if="apiVariantLookup[rec.apiId] && store.getVariantById(apiVariantLookup[rec.apiId])"
+                  class="lp-badge hist-var-badge"
+                >
+                  {{ store.getVariantById(apiVariantLookup[rec.apiId])?.name }}
+                </span>
               </div>
               <span class="lp-mono hist-lat">{{ rec.latencyMs }}ms</span>
             </div>
@@ -253,6 +1069,95 @@ function formatBytes(n: number): string {
         </div>
       </template>
     </div>
+
+    <!-- Smart Assertion Preview Pop-up Modal -->
+    <Teleport to="body">
+      <div
+        v-if="smartAssertModal.open"
+        class="lp-modal-backdrop"
+        @click.self="smartAssertModal.open = false"
+      >
+        <div class="lp-modal smart-assert-modal">
+          <div class="sa-head">
+            <span class="lp-section-header">{{ t('smartAssert.modalTitle') }}</span>
+            <button type="button" class="lp-btn tiny-btn" @click="smartAssertModal.open = false">✕</button>
+          </div>
+          <p class="sa-desc">{{ t('smartAssert.modalDesc') }}</p>
+
+          <div v-if="smartAssertModal.candidates.length > 0" class="sa-field">
+            <label class="lp-label">{{ t('smartAssert.detectedPathsLabel') }}</label>
+            <select
+              class="lp-select"
+              :value="smartAssertModal.path"
+              @change="onPickSmartCandidate"
+            >
+              <option v-for="c in smartAssertModal.candidates" :key="c.path" :value="c.path">
+                {{ c.path }} = {{ c.valueStr.slice(0, 60) }}
+              </option>
+            </select>
+          </div>
+
+          <div class="sa-grid">
+            <div class="sa-field">
+              <label class="lp-label">{{ t('smartAssert.ruleTypeLabel') }}</label>
+              <select v-model="smartAssertModal.type" class="lp-select">
+                <option value="json_equals">{{ t('assert.typeEquals') }}</option>
+                <option value="json_contains">{{ t('assert.typeContains') }}</option>
+                <option value="json_exists">{{ t('assert.typeExists') }}</option>
+                <option value="json_not_empty">{{ t('assert.typeNotEmpty') }}</option>
+                <option value="status">{{ t('assert.typeStatus') }}</option>
+              </select>
+            </div>
+            <div v-if="smartAssertModal.type !== 'status'" class="sa-field">
+              <label class="lp-label">{{ t('smartAssert.jsonPathLabel') }}</label>
+              <input v-model="smartAssertModal.path" class="lp-input" placeholder="$.data.code" />
+            </div>
+          </div>
+
+          <div
+            v-if="smartAssertModal.type !== 'json_exists' && smartAssertModal.type !== 'json_not_empty'"
+            class="sa-field"
+          >
+            <label class="lp-label">{{ t('smartAssert.expectedValueLabel') }}</label>
+            <input v-model="smartAssertModal.expected" class="lp-input" />
+          </div>
+
+          <!-- Live Rule Evaluation Preview Box -->
+          <div class="sa-preview lp-card-muted lp-mono">
+            <div class="sa-preview-top">
+              <span>{{ t('smartAssert.previewLabel') }}</span>
+              <span class="lp-badge" :class="smartAssertLiveMatch ? 'lp-badge-success' : 'lp-badge-error'">
+                {{ smartAssertLiveMatch ? t('smartAssert.previewPass') : t('smartAssert.previewFail') }}
+              </span>
+            </div>
+            <div class="sa-preview-rule">
+              {{ smartAssertModal.type.toUpperCase() }}
+              <template v-if="smartAssertModal.type !== 'status'"> {{ smartAssertModal.path }}</template>
+              <template
+                v-if="smartAssertModal.type !== 'json_exists' && smartAssertModal.type !== 'json_not_empty'"
+              >
+                → "{{ smartAssertModal.expected }}"
+              </template>
+            </div>
+          </div>
+
+          <div class="sa-actions">
+            <button type="button" class="lp-btn" @click="smartAssertModal.open = false">
+              {{ t('tabs.cancel') }}
+            </button>
+            <button type="button" class="lp-btn lp-btn-primary" @click="saveSmartAssertion">
+              ✓ {{ t('smartAssert.saveBtn') }}
+            </button>
+          </div>
+        </div>
+      </div>
+    </Teleport>
+
+    <ResponseTicketModal
+      v-if="showTicketModal"
+      @close="showTicketModal = false"
+      @applied="applyImportedTicketView"
+    />
   </section>
 </template>
 
@@ -260,8 +1165,8 @@ function formatBytes(n: number): string {
 .resp-panel {
   display: flex;
   flex-direction: column;
-  gap: 10px;
-  padding: 12px;
+  gap: 6px;
+  padding: 8px 10px;
   min-height: 0;
   overflow: hidden;
 }
@@ -270,20 +1175,20 @@ function formatBytes(n: number): string {
   display: flex;
   align-items: center;
   justify-content: space-between;
-  gap: 8px;
+  gap: 6px;
   flex-wrap: wrap;
 }
 
 .metrics-row {
   display: flex;
   align-items: center;
-  gap: 6px;
+  gap: 5px;
   flex-wrap: wrap;
 }
 
 .tiny-btn {
-  padding: 4px 8px;
-  font-size: 10.5px;
+  padding: 3px 7px;
+  font-size: 10px;
 }
 
 .restored-bar {
@@ -296,25 +1201,28 @@ function formatBytes(n: number): string {
   display: flex;
   gap: 4px;
   border-bottom: 1px solid var(--lp-border);
-  padding-bottom: 6px;
-  flex-wrap: wrap;
+  padding-bottom: 4px;
+  flex-wrap: nowrap;
+  overflow-x: auto;
+  flex-shrink: 0;
 }
 
 .mode-tab {
   border: 1px solid var(--lp-border);
   background: var(--lp-canvas);
   color: var(--lp-text-muted);
-  font-size: 11px;
+  font-size: 10.5px;
   font-weight: 700;
-  padding: 5px 9px;
+  padding: 4px 8px;
   border-radius: var(--lp-radius-sm);
+  white-space: nowrap;
   cursor: pointer;
 }
 
 .mode-tab.active {
   background: var(--lp-accent);
   border-color: var(--lp-accent);
-  color: var(--lp-text-contrast);
+  color: #FFFFFF;
 }
 
 .resp-body {
@@ -324,28 +1232,35 @@ function formatBytes(n: number): string {
 }
 
 .empty-resp {
-  padding: 36px 12px;
+  padding: 28px 12px;
   text-align: center;
   color: var(--lp-text-muted);
-  font-size: 12px;
+  font-size: 11.5px;
 }
 
-.body-wrap {
+.body-wrap,
+.ticket-wrap {
   display: flex;
   flex-direction: column;
-  gap: 8px;
+  gap: 7px;
   height: 100%;
 }
 
-.body-toolbar {
+.body-toolbar,
+.ticket-toolbar {
   display: flex;
   align-items: center;
   justify-content: space-between;
-  gap: 8px;
+  gap: 5px;
+  flex-wrap: wrap;
+}
+
+.ticket-toolbar {
+  justify-content: flex-start;
 }
 
 .resolved-mini {
-  font-size: 11px;
+  font-size: 10.5px;
   color: var(--lp-text-muted);
   overflow: hidden;
   text-overflow: ellipsis;
@@ -372,6 +1287,194 @@ function formatBytes(n: number): string {
   white-space: pre-wrap;
   word-break: break-word;
   overflow-y: auto;
+}
+
+/* Ticket / Voucher Receipt Card */
+.voucher-card {
+  display: flex;
+  flex-direction: column;
+  gap: 8px;
+  padding: 12px;
+  border-radius: 6px;
+  border: 1px dashed var(--lp-accent-muted);
+  background: var(--lp-surface-elevated);
+}
+
+.voucher-head {
+  display: flex;
+  align-items: flex-start;
+  justify-content: space-between;
+  gap: 8px;
+  padding-bottom: 8px;
+  border-bottom: 1px dashed var(--lp-border);
+}
+
+.voucher-title {
+  font-size: 13px;
+  font-weight: 800;
+  color: var(--lp-text);
+}
+
+.voucher-sub {
+  font-size: 10.5px;
+  color: var(--lp-text-muted);
+}
+
+.ticket-search {
+  padding: 5px 8px;
+  font-size: 11.5px;
+}
+
+.voucher-section {
+  border: 1px solid var(--lp-border);
+  border-radius: 5px;
+  background: var(--lp-canvas);
+  overflow: hidden;
+}
+
+.voucher-sec-head {
+  width: 100%;
+  border: none;
+  background: var(--lp-surface);
+  color: var(--lp-text);
+  display: flex;
+  align-items: center;
+  justify-content: space-between;
+  padding: 5px 8px;
+  font-size: 11px;
+  font-weight: 800;
+  letter-spacing: 0.04em;
+  text-transform: uppercase;
+  cursor: pointer;
+}
+
+.sec-chev {
+  color: var(--lp-accent);
+  margin-right: 4px;
+}
+
+.sec-count {
+  font-size: 9.5px;
+  padding: 1px 5px;
+}
+
+.voucher-rows {
+  display: flex;
+  flex-direction: column;
+  gap: 2px;
+  padding: 6px 8px;
+}
+
+.voucher-row {
+  display: flex;
+  align-items: baseline;
+  justify-content: space-between;
+  gap: 10px;
+  padding: 4px 6px;
+  border-left: 3px solid transparent;
+  border-bottom: 1px dotted var(--lp-border);
+  font-size: 11.5px;
+}
+
+.voucher-row:last-child {
+  border-bottom: none;
+}
+
+.voucher-row.highlighted {
+  background: var(--lp-accent-soft);
+  border-radius: 3px;
+}
+
+.voucher-lbl {
+  font-size: 11px;
+  font-weight: 700;
+  color: var(--lp-text-muted);
+  flex-shrink: 0;
+}
+
+.voucher-val {
+  text-align: right;
+  color: var(--lp-text);
+  word-break: break-word;
+}
+
+.val-bold {
+  font-weight: 800;
+  font-size: 12.5px;
+}
+
+.voucher-val-badge {
+  font-size: 10.5px;
+}
+
+/* Ticket Designer */
+.designer-box {
+  display: flex;
+  flex-direction: column;
+  gap: 8px;
+  padding: 10px;
+}
+
+.designer-meta {
+  display: grid;
+  grid-template-columns: 1fr 1fr;
+  gap: 8px;
+}
+
+.designer-actions {
+  display: flex;
+  gap: 6px;
+  flex-wrap: wrap;
+}
+
+.designer-rows {
+  display: flex;
+  flex-direction: column;
+  gap: 6px;
+}
+
+.design-row {
+  padding: 7px 8px;
+  display: flex;
+  flex-direction: column;
+  gap: 5px;
+}
+
+.design-grid-top {
+  display: grid;
+  grid-template-columns: 1fr 1fr 0.9fr;
+  gap: 5px;
+}
+
+.design-grid-bot {
+  display: flex;
+  align-items: center;
+  gap: 6px;
+  flex-wrap: wrap;
+}
+
+.fmt-sel {
+  width: 108px;
+  padding: 4px 6px;
+  font-size: 11px;
+}
+
+.mini-color {
+  width: 30px;
+  height: 24px;
+  padding: 1px;
+  border: 1px solid var(--lp-border);
+  border-radius: 4px;
+  background: var(--lp-surface-elevated);
+  cursor: pointer;
+}
+
+.mini-chk {
+  display: inline-flex;
+  align-items: center;
+  gap: 3px;
+  font-size: 11px;
+  cursor: pointer;
 }
 
 .assert-list,
@@ -435,8 +1538,89 @@ function formatBytes(n: number): string {
 
 .hist-top {
   display: flex;
-  justify-content: flex-end;
+  align-items: center;
+  justify-content: space-between;
+  gap: 6px;
+  flex-wrap: wrap;
   margin-bottom: 8px;
+}
+
+.hist-scope-pills {
+  display: flex;
+  gap: 4px;
+  flex-wrap: wrap;
+}
+
+.hist-var-badge {
+  font-size: 9px;
+  padding: 1px 5px;
+}
+
+.body-toolbar-acts {
+  display: flex;
+  align-items: center;
+  gap: 5px;
+  flex-shrink: 0;
+}
+
+.smart-assert-modal {
+  max-width: 540px;
+  display: flex;
+  flex-direction: column;
+  gap: 11px;
+}
+
+.sa-head {
+  display: flex;
+  align-items: center;
+  justify-content: space-between;
+  gap: 8px;
+}
+
+.sa-desc {
+  margin: 0;
+  font-size: 12px;
+  color: var(--lp-text-muted);
+}
+
+.sa-grid {
+  display: grid;
+  grid-template-columns: 1fr 1fr;
+  gap: 8px;
+}
+
+.sa-field {
+  display: flex;
+  flex-direction: column;
+  gap: 4px;
+}
+
+.sa-preview {
+  padding: 9px 11px;
+  display: flex;
+  flex-direction: column;
+  gap: 5px;
+  font-size: 11px;
+}
+
+.sa-preview-top {
+  display: flex;
+  align-items: center;
+  justify-content: space-between;
+  gap: 8px;
+  font-weight: 700;
+}
+
+.sa-preview-rule {
+  color: var(--lp-accent-muted);
+  font-weight: 700;
+  word-break: break-all;
+}
+
+.sa-actions {
+  display: flex;
+  justify-content: flex-end;
+  gap: 8px;
 }
 
 .hist-left {

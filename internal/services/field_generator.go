@@ -212,6 +212,96 @@ func ApplyAdvancedFieldGenerators(api *models.APIDefinition, forceAll bool) bool
 	return seqMutated
 }
 
+// ApplyVariablePools injects active values from linked global or variant-local VariablePools into api.RawBody right before execution.
+// Returns true if any JSON path was injected or updated.
+// Owner: Liliana Roksanne Diaz Maldonado
+// Modified: 2026-12-01
+func ApplyVariablePools(api *models.APIDefinition, pools []models.VariablePool) bool {
+	if api == nil || len(api.Schema) == 0 || len(pools) == 0 {
+		return false
+	}
+
+	poolByID := make(map[string]models.VariablePool, len(pools))
+	for _, p := range pools {
+		poolByID[strings.TrimSpace(p.ID)] = p
+	}
+
+	apiVariant := strings.TrimSpace(api.Variant)
+	updates := make(map[string]any)
+
+	for i := range api.Schema {
+		field := &api.Schema[i]
+		if field.Advanced == nil || strings.TrimSpace(field.Path) == "" {
+			continue
+		}
+		if strings.ToLower(strings.TrimSpace(field.Advanced.Mode)) != "pool" {
+			continue
+		}
+		poolID := strings.TrimSpace(field.Advanced.PoolID)
+		pool, ok := poolByID[poolID]
+		if !ok {
+			continue
+		}
+		// Enforce variant scope coherence: variant-local pools apply only to APIs in that variant.
+		if strings.ToLower(strings.TrimSpace(pool.Scope)) == "variant" && strings.TrimSpace(pool.VariantID) != "" {
+			if apiVariant != strings.TrimSpace(pool.VariantID) {
+				continue
+			}
+		}
+		valStr := pool.ActiveValue
+		if valStr == "" && len(pool.Values) > 0 {
+			valStr = pool.Values[0]
+		}
+		updates[field.Path] = coercePoolFieldValue(field.Type, valStr)
+	}
+
+	if len(updates) == 0 {
+		return false
+	}
+
+	obj := map[string]any{}
+	if trimmed := strings.TrimSpace(api.RawBody); trimmed != "" {
+		dec := json.NewDecoder(strings.NewReader(trimmed))
+		dec.UseNumber()
+		if err := dec.Decode(&obj); err != nil {
+			return false
+		}
+	}
+	for dotPath, val := range updates {
+		setNestedJSONKey(obj, dotPath, val)
+	}
+	var buf strings.Builder
+	enc := json.NewEncoder(&buf)
+	enc.SetEscapeHTML(false)
+	enc.SetIndent("", "  ")
+	if err := enc.Encode(obj); err == nil {
+		api.RawBody = strings.TrimRight(buf.String(), "\n")
+		return true
+	}
+	return false
+}
+
+// coercePoolFieldValue converts a string pool value to number/boolean when the schema field requests it.
+// Owner: Liliana Roksanne Diaz Maldonado
+// Modified: 2026-12-01
+func coercePoolFieldValue(fieldType, raw string) any {
+	switch strings.ToLower(strings.TrimSpace(fieldType)) {
+	case "number":
+		if num, err := strconv.ParseFloat(strings.TrimSpace(raw), 64); err == nil {
+			return num
+		}
+	case "boolean":
+		low := strings.ToLower(strings.TrimSpace(raw))
+		if low == "true" {
+			return true
+		}
+		if low == "false" {
+			return false
+		}
+	}
+	return raw
+}
+
 // randomDigits generates n cryptographically random decimal digits.
 // Owner: Liliana Roksanne Diaz Maldonado
 // Modified: 2026-12-01

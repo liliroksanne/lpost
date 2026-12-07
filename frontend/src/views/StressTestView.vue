@@ -20,6 +20,38 @@ const copiedReport = ref(false);
 
 const activeMetrics = computed(() => store.liveStressTick ?? store.lastStressResult);
 
+// effectiveStressVariant resolves the active variant context for Target API / Flow selection.
+const effectiveStressVariant = computed<string>(() => {
+  const sv = (store.activeStress?.variant ?? '').trim();
+  if (sv) return sv;
+  if (store.activeVariantId && store.activeVariantId !== '__general__') return store.activeVariantId;
+  return '';
+});
+
+const variantScopedApis = computed(() => {
+  const v = effectiveStressVariant.value;
+  if (!v) return store.apiSummaries;
+  return store.apiSummaries.filter((a) => (a.variant ?? '').trim() === v);
+});
+
+const otherVariantApis = computed(() => {
+  const v = effectiveStressVariant.value;
+  if (!v) return [];
+  return store.apiSummaries.filter((a) => (a.variant ?? '').trim() !== v);
+});
+
+const variantScopedFlows = computed(() => {
+  const v = effectiveStressVariant.value;
+  if (!v) return store.flowSummaries;
+  return store.flowSummaries.filter((f) => (f.variant ?? '').trim() === v);
+});
+
+const otherVariantFlows = computed(() => {
+  const v = effectiveStressVariant.value;
+  if (!v) return [];
+  return store.flowSummaries.filter((f) => (f.variant ?? '').trim() !== v);
+});
+
 // rpsPolyline computes normalized SVG coordinates for the live RPS trend curve.
 // Owner: Liliana Roksanne Diaz Maldonado
 // Modified: 2026-12-01
@@ -179,18 +211,30 @@ async function copyReportJSON(): Promise<void> {
       </div>
 
       <div class="scroll-list">
-        <div v-if="store.stressSummaries.length === 0" class="empty-hint lp-mono">
+        <div v-if="store.filteredStressSummaries.length === 0" class="empty-hint lp-mono">
           {{ t('stress.empty') }}
         </div>
         <div
-          v-for="prof in store.stressSummaries"
+          v-for="prof in store.filteredStressSummaries"
           :key="prof.id"
           class="prof-item"
           :class="{ active: store.activeStress?.id === prof.id }"
           @click="store.selectStressProfile(prof.id)"
         >
           <div class="prof-meta">
-            <div class="prof-name lp-mono">{{ prof.name }}</div>
+            <div class="prof-name lp-mono">
+              <span>{{ prof.name }}</span>
+              <span
+                v-if="!store.activeVariantId && prof.variant && store.getVariantById(prof.variant)"
+                class="item-var-tag"
+                :style="{
+                  borderColor: store.getVariantById(prof.variant)?.color || 'var(--lp-accent)',
+                  color: store.getVariantById(prof.variant)?.color || 'var(--lp-accent-muted)',
+                }"
+              >
+                {{ store.getVariantById(prof.variant)?.name }}
+              </span>
+            </div>
             <div class="prof-sub lp-mono">
               {{ prof.targetType.toUpperCase() }}: {{ prof.targetId || '—' }} · {{ prof.concurrency }} VUs
             </div>
@@ -209,6 +253,17 @@ async function copyReportJSON(): Promise<void> {
           <div class="title-row">
             <span class="lp-section-header">{{ t('stress.configTitle') }}</span>
             <span class="lp-badge">{{ store.activeStress.id }}</span>
+            <select
+              v-if="store.projectVariants.length > 0"
+              v-model="store.activeStress.variant"
+              class="lp-select stress-variant-select"
+              :title="t('variants.reqVariantLabel')"
+            >
+              <option value="">{{ t('variants.general') }}</option>
+              <option v-for="v in store.projectVariants" :key="v.id" :value="v.id">
+                {{ v.name }}
+              </option>
+            </select>
           </div>
           <div class="btn-row">
             <button
@@ -242,14 +297,54 @@ async function copyReportJSON(): Promise<void> {
               <select v-model="store.activeStress.targetId" class="lp-select">
                 <option value="">--</option>
                 <template v-if="store.activeStress.targetType === 'flow'">
-                  <option v-for="fl in store.flowSummaries" :key="fl.id" :value="fl.id">
-                    {{ fl.name }} ({{ fl.id }})
-                  </option>
+                  <template v-if="effectiveStressVariant && otherVariantFlows.length > 0">
+                    <optgroup
+                      :label="
+                        t('variants.activeVariantGroup', {
+                          name: store.getVariantById(effectiveStressVariant)?.name || effectiveStressVariant,
+                        })
+                      "
+                    >
+                      <option v-for="fl in variantScopedFlows" :key="fl.id" :value="fl.id">
+                        {{ fl.name }} ({{ fl.id }})
+                      </option>
+                    </optgroup>
+                    <optgroup :label="t('variants.otherVariantsGroup')">
+                      <option v-for="fl in otherVariantFlows" :key="fl.id" :value="fl.id">
+                        {{ fl.name }}{{ fl.variant ? ` · ${store.getVariantById(fl.variant)?.name || fl.variant}` : '' }} ({{ fl.id }})
+                      </option>
+                    </optgroup>
+                  </template>
+                  <template v-else>
+                    <option v-for="fl in variantScopedFlows" :key="fl.id" :value="fl.id">
+                      {{ fl.name }} ({{ fl.id }})
+                    </option>
+                  </template>
                 </template>
                 <template v-else>
-                  <option v-for="api in store.apiSummaries" :key="api.id" :value="api.id">
-                    [{{ api.method }}] {{ api.name }} ({{ api.path }})
-                  </option>
+                  <template v-if="effectiveStressVariant && otherVariantApis.length > 0">
+                    <optgroup
+                      :label="
+                        t('variants.activeVariantGroup', {
+                          name: store.getVariantById(effectiveStressVariant)?.name || effectiveStressVariant,
+                        })
+                      "
+                    >
+                      <option v-for="api in variantScopedApis" :key="api.id" :value="api.id">
+                        [{{ api.method }}] {{ api.name }} ({{ api.path }})
+                      </option>
+                    </optgroup>
+                    <optgroup :label="t('variants.otherVariantsGroup')">
+                      <option v-for="api in otherVariantApis" :key="api.id" :value="api.id">
+                        [{{ api.method }}] {{ api.name }}{{ api.variant ? ` · ${store.getVariantById(api.variant)?.name || api.variant}` : '' }} ({{ api.path }})
+                      </option>
+                    </optgroup>
+                  </template>
+                  <template v-else>
+                    <option v-for="api in variantScopedApis" :key="api.id" :value="api.id">
+                      [{{ api.method }}] {{ api.name }} ({{ api.path }})
+                    </option>
+                  </template>
                 </template>
               </select>
             </div>
@@ -430,17 +525,17 @@ async function copyReportJSON(): Promise<void> {
               </div>
             </div>
             <svg viewBox="0 0 320 100" class="spark-svg" preserveAspectRatio="none">
-              <line x1="0" y1="92" x2="320" y2="92" stroke="#D6CAD3" stroke-width="1" />
-              <line x1="0" y1="50" x2="320" y2="50" stroke="#D6CAD3" stroke-dasharray="3 3" stroke-width="1" />
+              <line x1="0" y1="92" x2="320" y2="92" stroke="var(--lp-border)" stroke-width="1" />
+              <line x1="0" y1="50" x2="320" y2="50" stroke="var(--lp-border)" stroke-dasharray="3 3" stroke-width="1" />
               <polyline
                 fill="none"
-                stroke="#EB5E9B"
+                stroke="var(--lp-accent)"
                 stroke-width="2.4"
                 :points="rpsPolyline"
               />
               <polyline
                 fill="none"
-                stroke="#9E3B6B"
+                stroke="var(--lp-info)"
                 stroke-width="2"
                 stroke-dasharray="4 2"
                 :points="p95Polyline"
@@ -697,11 +792,11 @@ async function copyReportJSON(): Promise<void> {
 }
 
 .leg-rps {
-  color: #EB5E9B;
+  color: var(--lp-accent);
 }
 
 .leg-p95 {
-  color: #9E3B6B;
+  color: var(--lp-info);
 }
 
 .spark-svg {
@@ -737,5 +832,29 @@ async function copyReportJSON(): Promise<void> {
 .center-empty {
   padding: 36px 12px;
   text-align: center;
+}
+
+.prof-name {
+  display: flex;
+  align-items: center;
+  gap: 5px;
+}
+
+.item-var-tag {
+  font-size: 9px;
+  font-weight: 800;
+  padding: 0 4px;
+  border-radius: 3px;
+  border: 1px solid var(--lp-accent);
+  background: var(--lp-surface-elevated);
+  flex-shrink: 0;
+  margin-left: auto;
+}
+
+.stress-variant-select {
+  width: 120px;
+  padding: 3px 7px;
+  font-size: 11px;
+  font-weight: 700;
 }
 </style>

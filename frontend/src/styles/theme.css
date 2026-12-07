@@ -5,52 +5,70 @@
  */
 
 :root {
-  --lp-canvas: #F6F3F6;
-  --lp-surface: #EFEAEF;
-  --lp-surface-elevated: #FAF8FA;
-  --lp-border: #D6CAD3;
-  --lp-accent: #EB5E9B;
-  --lp-accent-hover: #D94686;
-  --lp-accent-muted: #9E3B6B;
-  --lp-accent-soft: rgba(235, 94, 155, 0.14);
-  --lp-text: #1E161B;
-  --lp-text-contrast: #1B1318;
-  --lp-text-muted: #6E5D68;
-  --lp-selected-bg: #DFD8DE;
-  --lp-selected-border: #B4A5B1;
-  --lp-selected-text: #2E232B;
-  --lp-overlay-backdrop: rgba(246, 243, 246, 0.78);
-  --lp-shadow: rgba(30, 22, 27, 0.18);
-  --lp-success: #1F8A5B;
-  --lp-warning: #C87D18;
-  --lp-error: #D6365C;
+  --lp-canvas: #E8D9E2;
+  --lp-surface: #EFE3EA;
+  --lp-surface-elevated: #F8F2F5;
+  --lp-border: #D4BCC9;
+  --lp-accent: #A90B6A;
+  --lp-accent-hover: #8C0757;
+  --lp-accent-muted: #7C1555;
+  --lp-accent-soft: rgba(169, 11, 106, 0.12);
+  --lp-text: #2C1A24;
+  --lp-text-contrast: #1F1119;
+  --lp-text-muted: #6E5262;
+  --lp-selected-bg: #E3CEDB;
+  --lp-selected-border: #B88DA7;
+  --lp-selected-text: #3A162C;
+  --lp-overlay-backdrop: rgba(232, 217, 226, 0.82);
+  --lp-shadow: rgba(58, 22, 44, 0.18);
+  --lp-success: #16794B;
+  --lp-success-soft: #DFF4E8;
+  --lp-success-border: #97D8B4;
+  --lp-info: #0E6F8C;
+  --lp-info-soft: #DFF2FA;
+  --lp-info-border: #92CFE3;
+  --lp-warning: #8C6410;
+  --lp-warning-soft: #F9EFCB;
+  --lp-warning-border: #DFC67A;
+  --lp-error: #B4234A;
+  --lp-error-soft: #F8E2E7;
+  --lp-error-border: #DF9BA9;
 
   --lp-font-sans: 'Segoe UI', 'Inter', system-ui, -apple-system, sans-serif;
   --lp-font-mono: 'JetBrains Mono', 'Cascadia Code', 'Fira Code', 'Consolas', monospace;
-  --lp-radius-sm: 4px;
-  --lp-radius-md: 6px;
+  --lp-radius-sm: 5px;
+  --lp-radius-md: 8px;
 }
 
 [data-theme="dark"] {
-  --lp-canvas: #161116;
-  --lp-surface: #211A21;
-  --lp-surface-elevated: #2A212A;
-  --lp-border: #463745;
-  --lp-accent: #EB5E9B;
-  --lp-accent-hover: #F273AB;
-  --lp-accent-muted: #F396BE;
-  --lp-accent-soft: rgba(235, 94, 155, 0.22);
-  --lp-text: #F4ECF2;
+  --lp-canvas: #181016;
+  --lp-surface: #231720;
+  --lp-surface-elevated: #2E1F2A;
+  --lp-border: #4D3546;
+  --lp-accent: #C81D82;
+  --lp-accent-hover: #DF389B;
+  --lp-accent-muted: #F08AC5;
+  --lp-accent-soft: rgba(200, 29, 130, 0.22);
+  --lp-text: #F6ECF2;
   --lp-text-contrast: #FFFFFF;
-  --lp-text-muted: #B6A4B2;
-  --lp-selected-bg: #3D313C;
-  --lp-selected-border: #6F5B6D;
-  --lp-selected-text: #F4ECF2;
-  --lp-overlay-backdrop: rgba(22, 17, 22, 0.78);
-  --lp-shadow: rgba(0, 0, 0, 0.48);
-  --lp-success: #34D399;
+  --lp-text-muted: #BCA3B3;
+  --lp-selected-bg: #402A3A;
+  --lp-selected-border: #7C5270;
+  --lp-selected-text: #F8EDF4;
+  --lp-overlay-backdrop: rgba(24, 16, 22, 0.80);
+  --lp-shadow: rgba(0, 0, 0, 0.50);
+  --lp-success: #4ADE80;
+  --lp-success-soft: rgba(74, 222, 128, 0.14);
+  --lp-success-border: rgba(74, 222, 128, 0.40);
+  --lp-info: #38BDF8;
+  --lp-info-soft: rgba(56, 189, 248, 0.14);
+  --lp-info-border: rgba(56, 189, 248, 0.40);
   --lp-warning: #FBBF24;
+  --lp-warning-soft: rgba(251, 191, 36, 0.14);
+  --lp-warning-border: rgba(251, 191, 36, 0.40);
   --lp-error: #FB7185;
+  --lp-error-soft: rgba(251, 113, 133, 0.14);
+  --lp-error-border: rgba(251, 113, 133, 0.40);
 }
 
 * {
@@ -222,24 +240,27 @@ body,
 }
 
 .lp-badge-success {
-  border-color: var(--lp-success);
+  background: var(--lp-success-soft);
+  border-color: var(--lp-success-border);
   color: var(--lp-success);
 }
 
 .lp-badge-warning {
-  border-color: var(--lp-warning);
+  background: var(--lp-warning-soft);
+  border-color: var(--lp-warning-border);
   color: var(--lp-warning);
 }
 
 .lp-badge-error {
-  border-color: var(--lp-error);
+  background: var(--lp-error-soft);
+  border-color: var(--lp-error-border);
   color: var(--lp-error);
 }
 
 .lp-modal-backdrop {
   position: fixed;
   inset: 0;
-  background: rgba(30, 22, 27, 0.45);
+  background: rgba(44, 26, 36, 0.46);
   display: flex;
   align-items: center;
   justify-content: center;
@@ -252,53 +273,53 @@ body,
   max-width: 640px;
   max-height: 88vh;
   overflow-y: auto;
-  background: var(--lp-canvas);
+  background: var(--lp-surface-elevated);
   border: 1px solid var(--lp-accent-muted);
   border-radius: var(--lp-radius-md);
-  box-shadow: 0 18px 42px rgba(30, 22, 27, 0.22);
+  box-shadow: 0 18px 42px var(--lp-shadow);
   padding: 20px;
 }
 
-/* JSON & {{variable}} Regex Syntax Highlighting Tokens (Light Cyberpunk Console) */
+/* JSON & {{variable}} Regex Syntax Highlighting Tokens (Dusty Rose / Berry Magenta) */
 .syn-key {
-  color: #9E3B6B;
+  color: #8C0F5C;
   font-weight: 700;
 }
 
 .syn-str {
-  color: #1B7A4E;
+  color: #16794B;
 }
 
 .syn-num {
-  color: #B45309;
+  color: #8C6410;
   font-weight: 600;
 }
 
 .syn-bool {
-  color: #7C3AED;
+  color: #0E6F8C;
   font-weight: 700;
 }
 
 .syn-null {
-  color: #D6365C;
+  color: #B4234A;
   font-style: italic;
 }
 
 .syn-punct {
-  color: #6E5D68;
+  color: #6E5262;
 }
 
 .syn-var {
-  color: #B81D65;
-  background: rgba(235, 94, 155, 0.22);
+  color: #8C0757;
+  background: rgba(169, 11, 106, 0.16);
   border-radius: 3px;
   padding: 0 2px;
   font-weight: 800;
 }
 
-/* Dark Cyberpunk Console JSON & {{variable}} Syntax Tokens */
+/* Dark Berry Console JSON & {{variable}} Syntax Tokens */
 [data-theme="dark"] .syn-key {
-  color: #F48BB9;
+  color: #F48EC8;
 }
 
 [data-theme="dark"] .syn-str {
@@ -310,7 +331,7 @@ body,
 }
 
 [data-theme="dark"] .syn-bool {
-  color: #C4B5FD;
+  color: #7DD3FC;
 }
 
 [data-theme="dark"] .syn-null {
@@ -318,22 +339,22 @@ body,
 }
 
 [data-theme="dark"] .syn-punct {
-  color: #B6A4B2;
+  color: #BCA3B3;
 }
 
 [data-theme="dark"] .syn-var {
-  color: #FF8EC2;
-  background: rgba(235, 94, 155, 0.28);
+  color: #FF94D2;
+  background: rgba(200, 29, 130, 0.30);
 }
 
 .syn-search-hit {
-  background: rgba(250, 204, 21, 0.55);
+  background: #F9EFCB;
   color: inherit;
   border-radius: 2px;
-  box-shadow: 0 0 0 1px rgba(202, 138, 4, 0.55);
+  box-shadow: 0 0 0 1px #DFC67A;
 }
 
 [data-theme="dark"] .syn-search-hit {
-  background: rgba(235, 94, 155, 0.45);
-  box-shadow: 0 0 0 1px rgba(244, 114, 182, 0.8);
+  background: rgba(200, 29, 130, 0.45);
+  box-shadow: 0 0 0 1px rgba(240, 138, 197, 0.8);
 }

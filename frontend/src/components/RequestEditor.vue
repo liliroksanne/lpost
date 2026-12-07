@@ -18,6 +18,27 @@ import JsonSyntaxEditor from '@/components/JsonSyntaxEditor.vue';
 const store = useWorkspaceStore();
 const { t } = useI18n();
 
+const isUsingGlobalAuth = computed<boolean>(() => {
+  const apiType = (store.activeApi?.auth?.type || 'none').toLowerCase();
+  const globalType = (store.activeProject?.globalAuth?.type || 'none').toLowerCase();
+  return (apiType === 'none' || apiType === 'inherit' || apiType === '') && globalType !== 'none' && globalType !== '';
+});
+
+const effectiveAuthBadge = computed<string>(() => {
+  const apiType = (store.activeApi?.auth?.type || 'none').toLowerCase();
+  const globalType = (store.activeProject?.globalAuth?.type || 'none').toLowerCase();
+  if (apiType === 'no_auth') {
+    return t('auth.noAuthShort');
+  }
+  if (apiType === 'none' || apiType === 'inherit' || apiType === '') {
+    if (globalType && globalType !== 'none') {
+      return `GLOBAL · ${globalType.toUpperCase()}`;
+    }
+    return 'GLOBAL';
+  }
+  return apiType.toUpperCase();
+});
+
 const activeTab = computed<RequestEditorTab>({
   get: () => store.uiState.requestTab,
   set: (tab) => {
@@ -28,6 +49,37 @@ const savedFlash = ref(false);
 
 const editingAdvancedIndex = ref<number | null>(null);
 const copyModalFields = ref<SchemaFieldDef[] | null>(null);
+
+// Inline API rename directly from the RequestEditor top header.
+const renamingActiveApi = ref(false);
+const activeApiNameDraft = ref('');
+const activeApiNameInputRef = ref<HTMLInputElement | null>(null);
+
+// startInlineApiRename opens inline editing for the active API's display name right in the header.
+// Owner: Liliana Roksanne Diaz Maldonado
+// Modified: 2026-12-01
+async function startInlineApiRename(): Promise<void> {
+  if (!store.activeApi) return;
+  renamingActiveApi.value = true;
+  activeApiNameDraft.value = store.activeApi.name;
+  await nextTick();
+  activeApiNameInputRef.value?.focus();
+  activeApiNameInputRef.value?.select();
+}
+
+// commitInlineApiRename persists canonical API name-ID rename safely when edited from the RequestEditor header.
+// Owner: Liliana Roksanne Diaz Maldonado
+// Modified: 2026-12-01
+async function commitInlineApiRename(): Promise<void> {
+  if (!renamingActiveApi.value || !store.activeApi) return;
+  const oldId = store.activeApi.id;
+  const oldName = store.activeApi.name;
+  const next = activeApiNameDraft.value.trim();
+  renamingActiveApi.value = false;
+  if (!next || next === oldName) return;
+  await store.renameApi(oldId, next);
+  midiSound.play('save');
+}
 
 // Parameter search state for Form View, Raw JSON, and JSON Definition.
 const formSearchOpen = ref(false);
@@ -46,16 +98,16 @@ const schemaSearchInputRef = ref<HTMLInputElement | null>(null);
 const activeSchemaColorIdx = ref<number | null>(null);
 
 const labelColorPresets = [
-  { name: 'Rosa', hex: '#D94686' },
+  { name: 'Magenta', hex: '#A90B6A' },
+  { name: 'Ciruela', hex: '#7C1555' },
+  { name: 'Cian', hex: '#0E6F8C' },
+  { name: 'Menta', hex: '#16794B' },
+  { name: 'Ámbar', hex: '#8C6410' },
+  { name: 'Carmesí', hex: '#B4234A' },
   { name: 'Morado', hex: '#7C3AED' },
   { name: 'Azul', hex: '#2563EB' },
-  { name: 'Cian', hex: '#0891B2' },
   { name: 'Turquesa', hex: '#0F766E' },
-  { name: 'Verde', hex: '#15803D' },
-  { name: 'Ámbar', hex: '#B45309' },
-  { name: 'Naranja', hex: '#EA580C' },
-  { name: 'Rojo', hex: '#DC2626' },
-  { name: 'Fucsia', hex: '#C026D3' },
+  { name: 'Naranja', hex: '#C2410C' },
   { name: 'Índigo', hex: '#4F46E5' },
   { name: 'Cielo', hex: '#0284C7' },
 ];
@@ -77,6 +129,65 @@ const filteredFormFields = computed(() => {
     );
   });
 });
+
+// Collapsible state for nested JSON object sections (e.g. emvData.*, customer.address.*) plus Query/Headers drawers.
+const collapsedFormGroups = ref<Record<string, boolean>>({});
+const queryDrawerOpen = ref(false);
+const headersDrawerOpen = ref(false);
+
+// groupedFormFields clusters dot-path schema attributes by parent object so nested JSONs render as collapsible sections.
+// Owner: Liliana Roksanne Diaz Maldonado
+// Modified: 2026-12-01
+const groupedFormFields = computed<{ key: string; title: string; fields: SchemaFieldDef[]; isNested: boolean }[]>(() => {
+  const map = new Map<string, SchemaFieldDef[]>();
+  const order: string[] = [];
+  for (const field of filteredFormFields.value) {
+    const cleanPath = (field.path || '').trim();
+    const dotIdx = cleanPath.lastIndexOf('.');
+    const groupKey = dotIdx > 0 ? cleanPath.slice(0, dotIdx) : '__root__';
+    if (!map.has(groupKey)) {
+      map.set(groupKey, []);
+      order.push(groupKey);
+    }
+    map.get(groupKey)!.push(field);
+  }
+  return order.map((key) => ({
+    key,
+    title: key === '__root__' ? t('req.rootGroupTitle') : key,
+    fields: map.get(key)!,
+    isNested: key !== '__root__',
+  }));
+});
+
+const hasNestedFormGroups = computed(() => groupedFormFields.value.some((g) => g.isNested));
+
+// isFormGroupCollapsed returns false while searching so nested matches remain immediately visible.
+// Owner: Liliana Roksanne Diaz Maldonado
+// Modified: 2026-12-01
+function isFormGroupCollapsed(groupKey: string): boolean {
+  if (formSearchQuery.value.trim()) return false;
+  return Boolean(collapsedFormGroups.value[groupKey]);
+}
+
+// toggleFormGroup expands or collapses a nested JSON form group.
+// Owner: Liliana Roksanne Diaz Maldonado
+// Modified: 2026-12-01
+function toggleFormGroup(groupKey: string): void {
+  collapsedFormGroups.value[groupKey] = !collapsedFormGroups.value[groupKey];
+  midiSound.play('click');
+}
+
+// setAllFormGroupsCollapsed expands or collapses all nested form groups in one click.
+// Owner: Liliana Roksanne Diaz Maldonado
+// Modified: 2026-12-01
+function setAllFormGroupsCollapsed(collapsed: boolean): void {
+  for (const g of groupedFormFields.value) {
+    if (g.isNested || groupedFormFields.value.length > 1) {
+      collapsedFormGroups.value[g.key] = collapsed;
+    }
+  }
+  midiSound.play('click');
+}
 
 // filteredSchemaRows preserves original schema indices while filtering rows in JSON Definition view.
 // Owner: Liliana Roksanne Diaz Maldonado
@@ -421,9 +532,33 @@ function advancedBadgeLabel(field: SchemaFieldDef): string {
       return `SERIAL · ${adv.maxDigits || adv.length || 16}${adv.includeHyphens ? '-' : ''}`;
     case 'enum':
       return `ENUM (${adv.enumValues?.length ?? 0})`;
+    case 'pool': {
+      const p = store.getPoolById(adv.poolId);
+      return p ? `🎱 POOL · ${p.name}` : '🎱 POOL';
+    }
     default:
       return '';
   }
+}
+
+// poolManagedFields lists schema fields on activeApi currently governed by a Variable Pool.
+const poolManagedFields = computed(() => {
+  const schema = store.activeApi?.schema ?? [];
+  return schema
+    .filter((f) => f.advanced?.mode === 'pool' && f.advanced?.poolId)
+    .map((f) => {
+      const pool = store.getPoolById(f.advanced?.poolId);
+      return {
+        field: f,
+        pool,
+      };
+    })
+    .filter((item) => item.pool !== null);
+});
+
+async function onFormPoolValuePick(poolId: string, nextValue: string): Promise<void> {
+  if (!poolId) return;
+  await store.propagateVariablePool(poolId, nextValue);
 }
 
 // formatRawJson pretty-prints the Raw JSON editor payload in place.
@@ -562,28 +697,69 @@ async function handleSend(): Promise<void> {
         <div class="req-title-group">
           <button
             type="button"
-            class="lp-btn mini-btn"
+            class="lp-btn compact-btn"
             :title="t('req.toggleSidebar')"
             @click="store.sidebarCollapsed = !store.sidebarCollapsed"
           >
             {{ store.sidebarCollapsed ? '▶' : '◀' }}
           </button>
-          <span class="lp-section-header">{{ t('req.section') }}</span>
-          <span class="lp-badge">{{ store.activeApi.id }}</span>
-          <span class="lp-badge" :class="store.savingApi ? 'lp-badge-warning' : 'lp-badge-success'">
-            {{ store.savingApi ? t('req.autoSaving') : t('req.autoSaved') }}
-          </span>
-        </div>
-        <div class="req-top-actions">
           <button
             type="button"
-            class="lp-btn mini-btn"
+            class="lp-btn compact-btn"
             :class="store.editorExpanded ? 'lp-btn-selected' : ''"
             :title="store.editorExpanded ? t('req.restoreEditor') : t('req.expandEditor')"
             @click="store.editorExpanded = !store.editorExpanded"
           >
             {{ store.editorExpanded ? '⤡' : '⤢' }}
           </button>
+          <input
+            v-if="renamingActiveApi"
+            ref="activeApiNameInputRef"
+            v-model="activeApiNameDraft"
+            class="lp-input api-rename-in"
+            @keyup.enter="commitInlineApiRename"
+            @keyup.esc="renamingActiveApi = false"
+            @blur="commitInlineApiRename"
+          />
+          <button
+            v-else
+            type="button"
+            class="lp-badge api-id-badge api-name-btn"
+            :title="`${store.activeApi.name} (${store.activeApi.id}) — ${t('sidebar.rename')}`"
+            @click="startInlineApiRename"
+          >
+            <span class="api-name-txt">{{ store.activeApi.name }}</span>
+            <span class="edit-ico">✎</span>
+          </button>
+          <span
+            class="lp-badge"
+            :class="
+              store.savingApi || store.isApiDirty(store.activeApi.id)
+                ? 'lp-badge-warning'
+                : 'lp-badge-success'
+            "
+          >
+            {{
+              store.savingApi
+                ? t('req.autoSaving')
+                : store.isApiDirty(store.activeApi.id)
+                  ? t('save.unsavedTag')
+                  : t('req.autoSaved')
+            }}
+          </span>
+        </div>
+        <div class="req-top-actions">
+          <select
+            v-if="store.projectVariants.length > 0"
+            v-model="store.activeApi.variant"
+            class="lp-select variant-inline-select"
+            :title="t('variants.reqVariantLabel')"
+          >
+            <option value="">{{ t('variants.general') }}</option>
+            <option v-for="v in store.projectVariants" :key="v.id" :value="v.id">
+              {{ v.name }}
+            </option>
+          </select>
           <input
             v-model="store.activeApi.folder"
             list="lpost-existing-folders"
@@ -594,17 +770,22 @@ async function handleSend(): Promise<void> {
             <option v-for="folder in store.existingFolders" :key="folder" :value="folder" />
           </datalist>
           <button
-            class="lp-btn mini-btn"
+            class="lp-btn compact-btn"
             :title="t('sidebar.copyApi')"
             @click="handleCopyCurrentApi"
           >
             📋
           </button>
-          <button class="lp-btn mini-btn" :disabled="store.savingApi" @click="handleSave">
+          <button
+            class="lp-btn compact-btn"
+            :disabled="store.savingApi"
+            :title="t('save.shortcutHint')"
+            @click="handleSave"
+          >
             {{ savedFlash ? t('req.saved') : t('req.save') }}
           </button>
           <button
-            class="lp-btn lp-btn-primary mini-btn"
+            class="lp-btn lp-btn-primary compact-btn"
             :disabled="store.executing"
             @click="handleSend"
           >
@@ -661,10 +842,10 @@ async function handleSend(): Promise<void> {
         </button>
         <button
           class="mode-tab lp-mono"
-          :class="{ active: activeTab === 'auth' }"
+          :class="{ active: activeTab === 'auth', 'auth-global-tab': isUsingGlobalAuth }"
           @click="activeTab = 'auth'"
         >
-          {{ t('req.modeAuth') }} [{{ store.activeApi.auth.type.toUpperCase() }}]
+          {{ t('req.modeAuth') }} [{{ effectiveAuthBadge }}]
         </button>
         <button
           class="mode-tab lp-mono"
@@ -699,6 +880,24 @@ async function handleSend(): Promise<void> {
                 >
                   🎲 {{ t('req.schemaColorRandomizeShort') }}
                 </button>
+                <button
+                  v-if="hasNestedFormGroups"
+                  type="button"
+                  class="lp-btn tiny-btn"
+                  :title="t('req.expandAllGroups')"
+                  @click="setAllFormGroupsCollapsed(false)"
+                >
+                  ▾+
+                </button>
+                <button
+                  v-if="hasNestedFormGroups"
+                  type="button"
+                  class="lp-btn tiny-btn"
+                  :title="t('req.collapseAllGroups')"
+                  @click="setAllFormGroupsCollapsed(true)"
+                >
+                  ▸-
+                </button>
                 <button class="lp-btn tiny-btn" @click="inferSchema">{{ t('req.inferSchema') }}</button>
                 <button class="lp-btn tiny-btn" @click="syncDefaultsToJson">{{ t('req.applyDefaults') }}</button>
               </div>
@@ -731,112 +930,179 @@ async function handleSend(): Promise<void> {
             <div v-else-if="filteredFormFields.length === 0" class="hint-text lp-mono">
               {{ t('req.searchNoMatches') }}
             </div>
-            <div v-else class="form-fields-grid">
+            <div v-else class="nested-groups-stack">
               <div
-                v-for="(field, idx) in filteredFormFields"
-                :key="field.path || idx"
-                class="dyn-field"
-                :class="{ invalid: isFieldMissingRequired(field), colored: !!field.labelColor }"
-                :style="field.labelColor ? { borderLeftColor: field.labelColor } : undefined"
+                v-for="group in groupedFormFields"
+                :key="group.key"
+                class="nested-group-box"
+                :class="{ 'is-nested': group.isNested }"
               >
-                <div class="dyn-field-top">
-                  <label
-                    class="lp-label dyn-label"
-                    :style="field.labelColor ? { color: field.labelColor } : undefined"
+                <button
+                  v-if="group.isNested || groupedFormFields.length > 1"
+                  type="button"
+                  class="nested-group-head lp-mono"
+                  @click="toggleFormGroup(group.key)"
+                >
+                  <span class="nested-group-left">
+                    <span class="nested-chev">{{ isFormGroupCollapsed(group.key) ? '▸' : '▾' }}</span>
+                    <span>{{ group.isNested ? `{ } ${group.title}` : group.title }}</span>
+                  </span>
+                  <span class="lp-badge nested-count">{{ group.fields.length }}</span>
+                </button>
+
+                <div v-if="!isFormGroupCollapsed(group.key)" class="form-fields-grid">
+                  <div
+                    v-for="(field, idx) in group.fields"
+                    :key="field.path || idx"
+                    class="dyn-field"
+                    :class="{ invalid: isFieldMissingRequired(field), colored: !!field.labelColor }"
+                    :style="field.labelColor ? { borderLeftColor: field.labelColor } : undefined"
                   >
-                    {{ field.label || field.path }}
-                    <span class="field-path">({{ field.path }} · {{ field.type }})</span>
-                  </label>
-                  <div class="dyn-badges">
-                    <span v-if="advancedBadgeLabel(field)" class="lp-badge adv-mini-badge">
-                      {{ advancedBadgeLabel(field) }}
+                    <div class="dyn-field-top">
+                      <label
+                        class="lp-label dyn-label"
+                        :style="field.labelColor ? { color: field.labelColor } : undefined"
+                      >
+                        {{ field.label || field.path }}
+                        <span class="field-path">({{ field.path }} · {{ field.type }})</span>
+                      </label>
+                      <div class="dyn-badges">
+                        <span v-if="advancedBadgeLabel(field)" class="lp-badge adv-mini-badge">
+                          {{ advancedBadgeLabel(field) }}
+                        </span>
+                        <span v-if="field.required" class="req-pill lp-mono">{{ t('req.requiredTag') }}</span>
+                      </div>
+                    </div>
+
+                    <!-- Variable Pool Combobox (Propagates across consuming APIs) -->
+                    <div
+                      v-if="field.advanced?.mode === 'pool' && store.getPoolById(field.advanced.poolId)"
+                      class="pool-form-row"
+                    >
+                      <select
+                        class="lp-select"
+                        :value="store.getPoolById(field.advanced.poolId)?.activeValue || readFormFieldString(field)"
+                        @change="
+                          onFormPoolValuePick(
+                            field.advanced!.poolId!,
+                            ($event.target as HTMLSelectElement).value,
+                          )
+                        "
+                      >
+                        <option
+                          v-for="opt in store.getPoolById(field.advanced.poolId)?.values ?? []"
+                          :key="opt"
+                          :value="opt"
+                        >
+                          {{ opt }}
+                        </option>
+                      </select>
+                      <button
+                        type="button"
+                        class="lp-btn tiny-btn"
+                        :title="t('pools.openTooltip')"
+                        @click="store.showVariablePoolsModal = true"
+                      >
+                        🎱
+                      </button>
+                    </div>
+
+                    <!-- Enum Combobox -->
+                    <select
+                      v-else-if="field.advanced?.mode === 'enum' && (field.advanced.enumValues?.length ?? 0) > 0"
+                      class="lp-select"
+                      :value="readFormFieldString(field)"
+                      @change="onFormFieldInput(field, ($event.target as HTMLSelectElement).value)"
+                    >
+                      <option value="">--</option>
+                      <option v-for="opt in field.advanced.enumValues" :key="opt" :value="opt">
+                        {{ opt }}
+                      </option>
+                    </select>
+
+                    <!-- Boolean Checkbox -->
+                    <label v-else-if="field.type === 'boolean'" class="bool-check lp-mono">
+                      <input
+                        type="checkbox"
+                        :checked="readFormFieldBool(field)"
+                        @change="onFormFieldInput(field, ($event.target as HTMLInputElement).checked)"
+                      />
+                      <span>{{ readFormFieldBool(field) ? 'true' : 'false' }}</span>
+                    </label>
+
+                    <!-- Text / Number / Generator Input -->
+                    <div v-else class="gen-input-row">
+                      <input
+                        class="lp-input"
+                        :type="field.type === 'number' ? 'number' : 'text'"
+                        :value="readFormFieldString(field)"
+                        :placeholder="field.defaultValue"
+                        @input="onFormFieldInput(field, ($event.target as HTMLInputElement).value)"
+                      />
+                      <button
+                        v-if="
+                          field.advanced?.mode &&
+                          field.advanced.mode !== 'none' &&
+                          field.advanced.mode !== 'enum'
+                        "
+                        class="lp-btn tiny-btn"
+                        :title="t('adv.generateNow')"
+                        @click="generateFieldNow(field)"
+                      >
+                        ⚡
+                      </button>
+                    </div>
+
+                    <span v-if="isFieldMissingRequired(field)" class="err-hint lp-mono">
+                      {{ t('req.missingRequired') }}
                     </span>
-                    <span v-if="field.required" class="req-pill lp-mono">{{ t('req.requiredTag') }}</span>
                   </div>
                 </div>
-
-                <!-- Enum Combobox -->
-                <select
-                  v-if="field.advanced?.mode === 'enum' && (field.advanced.enumValues?.length ?? 0) > 0"
-                  class="lp-select"
-                  :value="readFormFieldString(field)"
-                  @change="onFormFieldInput(field, ($event.target as HTMLSelectElement).value)"
-                >
-                  <option value="">--</option>
-                  <option v-for="opt in field.advanced.enumValues" :key="opt" :value="opt">
-                    {{ opt }}
-                  </option>
-                </select>
-
-                <!-- Boolean Checkbox -->
-                <label v-else-if="field.type === 'boolean'" class="bool-check lp-mono">
-                  <input
-                    type="checkbox"
-                    :checked="readFormFieldBool(field)"
-                    @change="onFormFieldInput(field, ($event.target as HTMLInputElement).checked)"
-                  />
-                  <span>{{ readFormFieldBool(field) ? 'true' : 'false' }}</span>
-                </label>
-
-                <!-- Text / Number / Generator Input -->
-                <div v-else class="gen-input-row">
-                  <input
-                    class="lp-input"
-                    :type="field.type === 'number' ? 'number' : 'text'"
-                    :value="readFormFieldString(field)"
-                    :placeholder="field.defaultValue"
-                    @input="onFormFieldInput(field, ($event.target as HTMLInputElement).value)"
-                  />
-                  <button
-                    v-if="
-                      field.advanced?.mode &&
-                      field.advanced.mode !== 'none' &&
-                      field.advanced.mode !== 'enum'
-                    "
-                    class="lp-btn tiny-btn"
-                    :title="t('adv.generateNow')"
-                    @click="generateFieldNow(field)"
-                  >
-                    ⚡
-                  </button>
-                </div>
-
-                <span v-if="isFieldMissingRequired(field)" class="err-hint lp-mono">
-                  {{ t('req.missingRequired') }}
-                </span>
               </div>
             </div>
           </div>
 
-          <div class="sub-block lp-card-muted">
-            <div class="sub-header">
-              <span class="lp-label">{{ t('req.queryParams') }}</span>
-              <button class="lp-btn tiny-btn" @click="addQueryParam">{{ t('req.addRow') }}</button>
+          <div class="sub-block lp-card-muted compact-drawer">
+            <div class="sub-header clickable-head" @click="queryDrawerOpen = !queryDrawerOpen">
+              <span class="lp-label">
+                {{ queryDrawerOpen ? '▾' : '▸' }} {{ t('req.queryParams') }} ({{ store.activeApi.queryParams.length }})
+              </span>
+              <button class="lp-btn tiny-btn" @click.stop="queryDrawerOpen = true; addQueryParam()">
+                {{ t('req.addRow') }}
+              </button>
             </div>
-            <div v-for="(item, idx) in store.activeApi.queryParams" :key="idx" class="kv-row">
-              <input v-model="item.enabled" type="checkbox" />
-              <input v-model="item.key" class="lp-input" :placeholder="t('req.keyPlaceholder')" />
-              <input v-model="item.value" class="lp-input" :placeholder="t('req.valuePlaceholder')" />
-              <button class="lp-btn tiny-btn" @click="store.activeApi.queryParams.splice(idx, 1)">×</button>
-            </div>
+            <template v-if="queryDrawerOpen || store.activeApi.queryParams.length > 0">
+              <div v-for="(item, idx) in store.activeApi.queryParams" :key="idx" class="kv-row">
+                <input v-model="item.enabled" type="checkbox" />
+                <input v-model="item.key" class="lp-input" :placeholder="t('req.keyPlaceholder')" />
+                <input v-model="item.value" class="lp-input" :placeholder="t('req.valuePlaceholder')" />
+                <button class="lp-btn tiny-btn" @click="store.activeApi.queryParams.splice(idx, 1)">×</button>
+              </div>
+            </template>
           </div>
 
-          <div class="sub-block lp-card-muted">
-            <div class="sub-header">
-              <span class="lp-label">{{ t('req.headers') }}</span>
-              <button class="lp-btn tiny-btn" @click="addHeader">{{ t('req.addRow') }}</button>
+          <div class="sub-block lp-card-muted compact-drawer">
+            <div class="sub-header clickable-head" @click="headersDrawerOpen = !headersDrawerOpen">
+              <span class="lp-label">
+                {{ headersDrawerOpen ? '▾' : '▸' }} {{ t('req.headers') }} ({{ store.activeApi.headers.length }})
+              </span>
+              <button class="lp-btn tiny-btn" @click.stop="headersDrawerOpen = true; addHeader()">
+                {{ t('req.addRow') }}
+              </button>
             </div>
-            <div v-for="(item, idx) in store.activeApi.headers" :key="idx" class="kv-row">
-              <input v-model="item.enabled" type="checkbox" />
-              <input v-model="item.key" class="lp-input" :placeholder="t('req.keyPlaceholder')" />
-              <input v-model="item.value" class="lp-input" :placeholder="t('req.valuePlaceholder')" />
-              <button class="lp-btn tiny-btn" @click="store.activeApi.headers.splice(idx, 1)">×</button>
-            </div>
+            <template v-if="headersDrawerOpen || store.activeApi.headers.length > 0">
+              <div v-for="(item, idx) in store.activeApi.headers" :key="idx" class="kv-row">
+                <input v-model="item.enabled" type="checkbox" />
+                <input v-model="item.key" class="lp-input" :placeholder="t('req.keyPlaceholder')" />
+                <input v-model="item.value" class="lp-input" :placeholder="t('req.valuePlaceholder')" />
+                <button class="lp-btn tiny-btn" @click="store.activeApi.headers.splice(idx, 1)">×</button>
+              </div>
+            </template>
           </div>
         </div>
 
         <!-- MODE 2: RAW JSON VIEW -->
-        <div v-else-if="activeTab === 'raw'" class="pane-stack">
+        <div v-else-if="activeTab === 'raw'" class="pane-stack pane-fill">
           <div class="sub-header">
             <span v-if="!parsedBodyState.valid" class="lp-badge lp-badge-error">
               {{ t('req.invalidJson') }}
@@ -853,6 +1119,25 @@ async function handleSend(): Promise<void> {
               </button>
               <button class="lp-btn tiny-btn" @click="formatRawJson">{{ t('req.formatJson') }}</button>
               <button class="lp-btn tiny-btn" @click="inferSchema">{{ t('req.inferSchema') }}</button>
+            </div>
+          </div>
+
+          <!-- Raw JSON Pool Notice Banner -->
+          <div v-if="poolManagedFields.length > 0" class="raw-pool-notice lp-mono">
+            <div class="raw-pool-top">
+              <span>🔒 {{ t('pools.rawJsonNoticeTitle') }}</span>
+              <button
+                type="button"
+                class="lp-btn tiny-btn"
+                @click="store.showVariablePoolsModal = true"
+              >
+                🎱 {{ t('pools.manageBtn') }}
+              </button>
+            </div>
+            <div class="raw-pool-chips">
+              <span v-for="item in poolManagedFields" :key="item.field.path" class="lp-badge">
+                {{ item.field.path }} → {{ item.pool?.name }}: "{{ item.pool?.activeValue || '—' }}"
+              </span>
             </div>
           </div>
 
@@ -1028,7 +1313,7 @@ async function handleSend(): Promise<void> {
                 <input
                   type="color"
                   class="color-picker-in"
-                  :value="field.labelColor || '#9E3B6B'"
+                  :value="field.labelColor || '#A90B6A'"
                   :title="t('req.schemaColorTitle')"
                   @input="field.labelColor = ($event.target as HTMLInputElement).value"
                 />
@@ -1087,7 +1372,13 @@ async function handleSend(): Promise<void> {
           <div>
             <label class="lp-label">{{ t('auth.typeLabel') }}</label>
             <select v-model="store.activeApi.auth.type" class="lp-select">
-              <option value="none">{{ t('auth.inherit') }}</option>
+              <option value="none">
+                {{
+                  store.activeProject?.globalAuth?.type && store.activeProject.globalAuth.type !== 'none'
+                    ? t('auth.inheritActive', { type: store.activeProject.globalAuth.type.toUpperCase() })
+                    : t('auth.inherit')
+                }}
+              </option>
               <option value="no_auth">{{ t('auth.noAuthOverride') }}</option>
               <option value="jwt">{{ t('auth.jwt') }}</option>
               <option value="oauth2">{{ t('auth.oauth2') }}</option>
@@ -1309,8 +1600,8 @@ async function handleSend(): Promise<void> {
   position: relative;
   display: flex;
   flex-direction: column;
-  gap: 10px;
-  padding: 12px;
+  gap: 5px;
+  padding: 8px 10px;
   min-height: 0;
   overflow: hidden;
 }
@@ -1319,51 +1610,114 @@ async function handleSend(): Promise<void> {
   display: flex;
   align-items: center;
   justify-content: space-between;
-  gap: 8px;
-  flex-wrap: wrap;
+  gap: 6px;
+  flex-wrap: nowrap;
+  min-width: 0;
 }
 
-.req-title-group,
+.req-title-group {
+  display: flex;
+  align-items: center;
+  gap: 5px;
+  min-width: 0;
+  overflow: hidden;
+}
+
 .req-top-actions {
   display: flex;
   align-items: center;
-  gap: 6px;
+  gap: 5px;
+  flex-shrink: 0;
+}
+
+.api-id-badge {
+  max-width: 220px;
+  overflow: hidden;
+  text-overflow: ellipsis;
+  white-space: nowrap;
+}
+
+.api-name-btn {
+  display: inline-flex;
+  align-items: center;
+  gap: 5px;
+  cursor: pointer;
+}
+
+.api-name-btn:hover {
+  border-color: var(--lp-accent);
+  color: var(--lp-accent-hover);
+}
+
+.api-name-txt {
+  overflow: hidden;
+  text-overflow: ellipsis;
+  white-space: nowrap;
+}
+
+.edit-ico {
+  font-size: 10px;
+  opacity: 0.75;
+  flex-shrink: 0;
+}
+
+.api-rename-in {
+  width: 190px;
+  padding: 3px 7px;
+  font-size: 11.5px;
+  font-weight: 700;
 }
 
 .folder-input {
-  width: 130px;
-  padding: 5px 8px;
+  width: 105px;
+  padding: 4px 7px;
   font-size: 11px;
 }
 
-.mini-btn {
-  padding: 6px 10px;
+.variant-inline-select {
+  width: 108px;
+  padding: 4px 6px;
   font-size: 11px;
+  font-weight: 700;
 }
 
-.tiny-btn {
+.compact-btn {
   padding: 4px 8px;
   font-size: 10.5px;
 }
 
+.mini-btn {
+  padding: 5px 9px;
+  font-size: 11px;
+}
+
+.tiny-btn {
+  padding: 3px 7px;
+  font-size: 10px;
+}
+
 .url-bar {
   display: flex;
-  gap: 8px;
+  gap: 6px;
 }
 
 .method-select {
-  width: 110px;
+  width: 96px;
   flex-shrink: 0;
+  padding: 5px 7px;
+  font-size: 12px;
   font-weight: 800;
 }
 
 .path-input {
   flex: 1;
+  padding: 5px 8px;
+  font-size: 12.5px;
 }
 
 .resolved-strip {
-  font-size: 11px;
-  padding: 5px 8px;
+  font-size: 10.5px;
+  padding: 2px 7px;
   border-radius: var(--lp-radius-sm);
   background: var(--lp-surface);
   border: 1px solid var(--lp-border);
@@ -1374,7 +1728,7 @@ async function handleSend(): Promise<void> {
 
 .resolved-label {
   color: var(--lp-text-muted);
-  margin-right: 6px;
+  margin-right: 5px;
 }
 
 .resolved-val {
@@ -1386,18 +1740,21 @@ async function handleSend(): Promise<void> {
   display: flex;
   gap: 4px;
   border-bottom: 1px solid var(--lp-border);
-  padding-bottom: 6px;
-  flex-wrap: wrap;
+  padding-bottom: 4px;
+  flex-wrap: nowrap;
+  overflow-x: auto;
+  flex-shrink: 0;
 }
 
 .mode-tab {
   border: 1px solid var(--lp-accent);
   background: var(--lp-accent);
   color: #FFFFFF;
-  font-size: 11.5px;
+  font-size: 10.5px;
   font-weight: 800;
-  padding: 6px 12px;
+  padding: 4px 9px;
   border-radius: 5px 5px 0 0;
+  white-space: nowrap;
   cursor: pointer;
 }
 
@@ -1413,12 +1770,76 @@ async function handleSend(): Promise<void> {
   overflow-y: auto;
   min-height: 0;
   padding-right: 2px;
+  display: flex;
+  flex-direction: column;
 }
 
 .pane-stack {
   display: flex;
   flex-direction: column;
-  gap: 10px;
+  gap: 7px;
+}
+
+.pane-fill {
+  flex: 1;
+  min-height: 0;
+}
+
+.nested-groups-stack {
+  display: flex;
+  flex-direction: column;
+  gap: 8px;
+}
+
+.nested-group-box.is-nested {
+  border: 1px solid var(--lp-border);
+  border-left: 3px solid var(--lp-accent-muted);
+  border-radius: 5px;
+  background: var(--lp-surface-elevated);
+  padding: 6px 8px;
+}
+
+.nested-group-head {
+  width: 100%;
+  display: flex;
+  align-items: center;
+  justify-content: space-between;
+  gap: 6px;
+  border: none;
+  background: transparent;
+  color: var(--lp-text);
+  font-size: 11px;
+  font-weight: 800;
+  padding: 2px 2px 5px 2px;
+  cursor: pointer;
+  text-align: left;
+}
+
+.nested-group-left {
+  display: inline-flex;
+  align-items: center;
+  gap: 6px;
+}
+
+.nested-chev {
+  color: var(--lp-accent);
+}
+
+.nested-count {
+  font-size: 9.5px;
+  padding: 1px 6px;
+}
+
+.compact-drawer {
+  padding: 6px 8px;
+}
+
+.clickable-head {
+  cursor: pointer;
+}
+
+.clickable-head .lp-label {
+  margin-bottom: 0;
 }
 
 .global-inherit-banner {
@@ -1686,5 +2107,37 @@ async function handleSend(): Promise<void> {
   text-align: center;
   color: var(--lp-text-muted);
   font-size: 12px;
+}
+
+.pool-form-row {
+  display: flex;
+  gap: 5px;
+  align-items: center;
+}
+
+.raw-pool-notice {
+  display: flex;
+  flex-direction: column;
+  gap: 5px;
+  padding: 7px 9px;
+  border-radius: 5px;
+  background: var(--lp-info-soft);
+  border: 1px solid var(--lp-info-border);
+  color: var(--lp-info);
+  font-size: 10.5px;
+}
+
+.raw-pool-top {
+  display: flex;
+  align-items: center;
+  justify-content: space-between;
+  gap: 8px;
+  font-weight: 700;
+}
+
+.raw-pool-chips {
+  display: flex;
+  flex-wrap: wrap;
+  gap: 4px;
 }
 </style>

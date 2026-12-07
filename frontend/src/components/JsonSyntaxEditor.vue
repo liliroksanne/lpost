@@ -127,13 +127,12 @@ function onInput(event: Event): void {
   position: relative;
   width: 100%;
   flex: 1;
-  min-height: 360px;
-  height: clamp(360px, 52vh, 720px);
+  min-height: 260px;
+  height: 100%;
   border: 1px solid var(--lp-border);
   border-radius: var(--lp-radius-sm);
   background: var(--lp-surface);
   overflow: hidden;
-  resize: vertical;
   transition: border-color 0.15s ease, box-shadow 0.15s ease;
 }
 
@@ -178,7 +177,7 @@ function onInput(event: Event): void {
 }
 
 .syn-textarea::selection {
-  background: rgba(235, 94, 155, 0.28);
+  background: rgba(169, 11, 106, 0.24);
   color: transparent;
 }
 </style>

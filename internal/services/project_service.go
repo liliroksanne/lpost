@@ -416,6 +416,672 @@ func (s *ProjectService) SaveGlobalAuth(projectID string, auth models.AuthConfig
 	return s.repo.GetProjectByID(canonical)
 }
 
+// SaveVariant creates or updates a named project Variant (e.g. Prosa, Openpay, EVO) with notes and optional API cloning from another variant.
+// Owner: Liliana Roksanne Diaz Maldonado
+// Modified: 2026-12-01
+func (s *ProjectService) SaveVariant(
+	projectID string,
+	variant models.ProjectVariant,
+	copyFromVariantID string,
+	copyNotes bool,
+) (*models.Project, error) {
+	projCanonical := models.SlugifyName(projectID)
+	if projCanonical == "" {
+		return nil, errors.New("project id is required")
+	}
+	cleanName := strings.TrimSpace(variant.Name)
+	if cleanName == "" {
+		return nil, errors.New("variant name is required")
+	}
+
+	project, err := s.repo.GetProjectByID(projCanonical)
+	if err != nil {
+		return nil, err
+	}
+
+	now := time.Now().UTC().Format(time.RFC3339Nano)
+	variants := append([]models.ProjectVariant(nil), project.Variants...)
+	existingID := models.SlugifyName(variant.ID)
+	updatedExisting := false
+
+	if existingID != "" {
+		for i := range variants {
+			if variants[i].ID == existingID {
+				variants[i].Name = cleanName
+				variants[i].Notes = variant.Notes
+				if strings.TrimSpace(variant.Color) != "" {
+					variants[i].Color = strings.TrimSpace(variant.Color)
+				}
+				variants[i].UpdatedAt = now
+				updatedExisting = true
+				break
+			}
+		}
+	}
+
+	var createdID string
+	if !updatedExisting {
+		candidateID := models.SlugifyName(cleanName)
+		if candidateID == "" {
+			return nil, errors.New("variant name must contain alphanumeric characters")
+		}
+		for _, v := range variants {
+			if v.ID == candidateID {
+				return nil, fmt.Errorf("variant %q (%s) already exists in project %q", cleanName, candidateID, projCanonical)
+			}
+		}
+		notes := variant.Notes
+		cleanCopyFrom := strings.TrimSpace(copyFromVariantID)
+		if copyNotes && strings.TrimSpace(notes) == "" && cleanCopyFrom != "" && cleanCopyFrom != "__general__" && cleanCopyFrom != "__all__" {
+			for _, v := range variants {
+				if v.ID == cleanCopyFrom {
+					notes = v.Notes
+					break
+				}
+			}
+		}
+		color := strings.TrimSpace(variant.Color)
+		if color == "" {
+			color = "#A90B6A"
+		}
+		createdID = candidateID
+		variants = append(variants, models.ProjectVariant{
+			ID:        candidateID,
+			Name:      cleanName,
+			Notes:     notes,
+			Color:     color,
+			CreatedAt: now,
+			UpdatedAt: now,
+		})
+	}
+
+	if err := s.repo.UpdateVariants(projCanonical, variants); err != nil {
+		return nil, err
+	}
+
+	// If creating a new variant and copying from an existing variant/general/all, clone matching APIs, QA Flows, and Stress Profiles cleanly.
+	cleanCopyFrom := strings.TrimSpace(copyFromVariantID)
+	if !updatedExisting && createdID != "" && cleanCopyFrom != "" {
+		matchesSource := func(itemVariant string) bool {
+			v := strings.TrimSpace(itemVariant)
+			switch cleanCopyFrom {
+			case "__all__":
+				return true
+			case "__general__":
+				return v == ""
+			default:
+				return v == cleanCopyFrom
+			}
+		}
+
+		clonedAPIIDMap := make(map[string]string)
+		if s.apiRepo != nil {
+			allAPIs, listErr := s.apiRepo.ListAllAPIs(projCanonical)
+			if listErr != nil {
+				return nil, listErr
+			}
+			var sourceIDs []string
+			for _, api := range allAPIs {
+				if matchesSource(api.Variant) {
+					sourceIDs = append(sourceIDs, api.ID)
+				}
+			}
+			if len(sourceIDs) > 0 {
+				var copyErr error
+				clonedAPIIDMap, copyErr = s.copyAPIsToVariantWithMap(projCanonical, sourceIDs, createdID)
+				if copyErr != nil {
+					return nil, copyErr
+				}
+			}
+		}
+
+		clonedFlowIDMap := make(map[string]string)
+		if s.flowRepo != nil {
+			allFlows, listErr := s.flowRepo.ListAllFlows(projCanonical)
+			if listErr == nil {
+				for _, fl := range allFlows {
+					if !matchesSource(fl.Variant) {
+						continue
+					}
+					baseID := stripVariantSuffix(fl.ID, fl.Variant)
+					newID, allocErr := s.allocateVariantFlowID(projCanonical, baseID, createdID)
+					if allocErr != nil {
+						return nil, allocErr
+					}
+					clone := fl
+					clone.ID = newID
+					clone.Variant = createdID
+					clone.CreatedAt = ""
+					clone.UpdatedAt = ""
+					if len(fl.Blocks) > 0 {
+						clone.Blocks = append([]models.FlowBlock(nil), fl.Blocks...)
+						for bi := range clone.Blocks {
+							if mapped, ok := clonedAPIIDMap[clone.Blocks[bi].APIID]; ok {
+								clone.Blocks[bi].APIID = mapped
+							}
+						}
+					}
+					if err := s.flowRepo.UpsertFlow(&clone); err != nil {
+						return nil, err
+					}
+					clonedFlowIDMap[fl.ID] = newID
+				}
+			}
+		}
+
+		if s.stressRepo != nil {
+			allStress, listErr := s.stressRepo.ListAllStressProfiles(projCanonical)
+			if listErr == nil {
+				for _, sp := range allStress {
+					if !matchesSource(sp.Variant) {
+						continue
+					}
+					baseID := stripVariantSuffix(sp.ID, sp.Variant)
+					newID, allocErr := s.allocateVariantStressID(projCanonical, baseID, createdID)
+					if allocErr != nil {
+						return nil, allocErr
+					}
+					clone := sp
+					clone.ID = newID
+					clone.Variant = createdID
+					clone.CreatedAt = ""
+					clone.UpdatedAt = ""
+					if clone.TargetType == "flow" {
+						if mapped, ok := clonedFlowIDMap[clone.TargetID]; ok {
+							clone.TargetID = mapped
+						}
+					} else {
+						if mapped, ok := clonedAPIIDMap[clone.TargetID]; ok {
+							clone.TargetID = mapped
+						}
+					}
+					if err := s.stressRepo.UpsertStressProfile(&clone); err != nil {
+						return nil, err
+					}
+				}
+			}
+		}
+	}
+
+	return s.repo.GetProjectByID(projCanonical)
+}
+
+// DeleteVariant removes a variant from projectID and either soft-deletes its APIs/Flows/Stress or moves them back to General.
+// Owner: Liliana Roksanne Diaz Maldonado
+// Modified: 2026-12-01
+func (s *ProjectService) DeleteVariant(projectID, variantID string, deleteAPIs bool) (*models.Project, error) {
+	projCanonical := models.SlugifyName(projectID)
+	varCanonical := models.SlugifyName(variantID)
+	if projCanonical == "" || varCanonical == "" {
+		return nil, errors.New("project id and variant id are required")
+	}
+
+	project, err := s.repo.GetProjectByID(projCanonical)
+	if err != nil {
+		return nil, err
+	}
+
+	next := make([]models.ProjectVariant, 0, len(project.Variants))
+	for _, v := range project.Variants {
+		if v.ID != varCanonical {
+			next = append(next, v)
+		}
+	}
+
+	if err := s.repo.UpdateVariants(projCanonical, next); err != nil {
+		return nil, err
+	}
+
+	if s.apiRepo != nil {
+		if deleteAPIs {
+			if err := s.apiRepo.SoftDeleteAPIsByVariant(projCanonical, varCanonical); err != nil {
+				return nil, err
+			}
+		} else {
+			if err := s.apiRepo.ClearVariantFromAPIs(projCanonical, varCanonical); err != nil {
+				return nil, err
+			}
+		}
+	}
+	if s.flowRepo != nil {
+		if deleteAPIs {
+			_ = s.flowRepo.SoftDeleteFlowsByVariant(projCanonical, varCanonical)
+		} else {
+			_ = s.flowRepo.ClearVariantFromFlows(projCanonical, varCanonical)
+		}
+	}
+	if s.stressRepo != nil {
+		if deleteAPIs {
+			_ = s.stressRepo.SoftDeleteStressByVariant(projCanonical, varCanonical)
+		} else {
+			_ = s.stressRepo.ClearVariantFromStress(projCanonical, varCanonical)
+		}
+	}
+
+	return s.repo.GetProjectByID(projCanonical)
+}
+
+// CopyAPIsToVariant clones the specified APIs into targetVariantID (empty string = General) with unique canonical IDs.
+// Owner: Liliana Roksanne Diaz Maldonado
+// Modified: 2026-12-01
+func (s *ProjectService) CopyAPIsToVariant(projectID string, apiIDs []string, targetVariantID string) ([]models.APISummary, error) {
+	projCanonical := models.SlugifyName(projectID)
+	if projCanonical == "" {
+		return nil, errors.New("project id is required")
+	}
+	if _, err := s.copyAPIsToVariantWithMap(projCanonical, apiIDs, targetVariantID); err != nil {
+		return nil, err
+	}
+	return s.apiRepo.ListAPISummaries(projCanonical)
+}
+
+// copyAPIsToVariantWithMap clones APIs into targetVariantID and returns an oldID->newID mapping for dependent Flows/Stress profiles.
+// Owner: Liliana Roksanne Diaz Maldonado
+// Modified: 2026-12-01
+func (s *ProjectService) copyAPIsToVariantWithMap(projectID string, apiIDs []string, targetVariantID string) (map[string]string, error) {
+	if s.apiRepo == nil {
+		return nil, errors.New("api repository is not attached")
+	}
+	cleanTarget := strings.TrimSpace(targetVariantID)
+	if cleanTarget == "__general__" {
+		cleanTarget = ""
+	}
+	suffix := cleanTarget
+	if suffix == "" {
+		suffix = "general"
+	}
+
+	idMap := make(map[string]string, len(apiIDs))
+	sortOrder, _ := s.apiRepo.NextAPISortOrder(projectID)
+	for _, rawID := range apiIDs {
+		id := models.SlugifyName(rawID)
+		if id == "" {
+			continue
+		}
+		src, err := s.apiRepo.GetAPI(projectID, id)
+		if err != nil {
+			continue
+		}
+		baseID := stripVariantSuffix(src.ID, src.Variant)
+		newID, err := s.allocateVariantAPIID(projectID, baseID, suffix)
+		if err != nil {
+			return nil, err
+		}
+		clone := *src
+		clone.ID = newID
+		clone.Variant = cleanTarget
+		clone.SortOrder = sortOrder
+		clone.CreatedAt = ""
+		clone.UpdatedAt = ""
+		sortOrder++
+		if err := s.apiRepo.UpsertAPI(&clone); err != nil {
+			return nil, err
+		}
+		idMap[src.ID] = newID
+	}
+	return idMap, nil
+}
+
+func stripVariantSuffix(id, variant string) string {
+	prevVar := strings.TrimSpace(variant)
+	if prevVar != "" && strings.HasSuffix(id, "-"+prevVar) {
+		if trimmed := strings.TrimSuffix(id, "-"+prevVar); trimmed != "" {
+			return trimmed
+		}
+	}
+	return id
+}
+
+func (s *ProjectService) allocateVariantFlowID(projectID, baseID, suffix string) (string, error) {
+	candidate := baseID + "-" + suffix
+	exists, err := s.flowRepo.FlowExists(projectID, candidate)
+	if err != nil {
+		return "", err
+	}
+	if !exists {
+		return candidate, nil
+	}
+	for i := 2; ; i++ {
+		next := fmt.Sprintf("%s-%s-%d", baseID, suffix, i)
+		exists, err = s.flowRepo.FlowExists(projectID, next)
+		if err != nil {
+			return "", err
+		}
+		if !exists {
+			return next, nil
+		}
+	}
+}
+
+func (s *ProjectService) allocateVariantStressID(projectID, baseID, suffix string) (string, error) {
+	candidate := baseID + "-" + suffix
+	exists, err := s.stressRepo.StressProfileExists(projectID, candidate)
+	if err != nil {
+		return "", err
+	}
+	if !exists {
+		return candidate, nil
+	}
+	for i := 2; ; i++ {
+		next := fmt.Sprintf("%s-%s-%d", baseID, suffix, i)
+		exists, err = s.stressRepo.StressProfileExists(projectID, next)
+		if err != nil {
+			return "", err
+		}
+		if !exists {
+			return next, nil
+		}
+	}
+}
+
+// MoveAPIsToVariant reassigns the specified APIs to targetVariantID (empty string = General).
+// Owner: Liliana Roksanne Diaz Maldonado
+// Modified: 2026-12-01
+func (s *ProjectService) MoveAPIsToVariant(projectID string, apiIDs []string, targetVariantID string) ([]models.APISummary, error) {
+	projCanonical := models.SlugifyName(projectID)
+	if projCanonical == "" {
+		return nil, errors.New("project id is required")
+	}
+	if s.apiRepo == nil {
+		return nil, errors.New("api repository is not attached")
+	}
+	cleanTarget := strings.TrimSpace(targetVariantID)
+	if cleanTarget == "__general__" {
+		cleanTarget = ""
+	}
+	if err := s.apiRepo.UpdateAPIVariants(projCanonical, apiIDs, cleanTarget); err != nil {
+		return nil, err
+	}
+	return s.apiRepo.ListAPISummaries(projCanonical)
+}
+
+// ReorderVariants persists a new display sequence for projectID's Variants in SQLite.
+// Owner: Liliana Roksanne Diaz Maldonado
+// Modified: 2026-12-01
+func (s *ProjectService) ReorderVariants(projectID string, orderedIDs []string) (*models.Project, error) {
+	projCanonical := models.SlugifyName(projectID)
+	if projCanonical == "" {
+		return nil, errors.New("project id is required")
+	}
+	project, err := s.repo.GetProjectByID(projCanonical)
+	if err != nil {
+		return nil, err
+	}
+	byID := make(map[string]models.ProjectVariant, len(project.Variants))
+	for _, v := range project.Variants {
+		byID[v.ID] = v
+	}
+	seen := make(map[string]bool, len(project.Variants))
+	next := make([]models.ProjectVariant, 0, len(project.Variants))
+	for _, rawID := range orderedIDs {
+		id := strings.TrimSpace(rawID)
+		if v, ok := byID[id]; ok && !seen[id] {
+			next = append(next, v)
+			seen[id] = true
+		}
+	}
+	for _, v := range project.Variants {
+		if !seen[v.ID] {
+			next = append(next, v)
+		}
+	}
+	if err := s.repo.UpdateVariants(projCanonical, next); err != nil {
+		return nil, err
+	}
+	return s.repo.GetProjectByID(projCanonical)
+}
+
+// SaveVariablePool creates or updates a global or variant-local VariablePool in projectID.
+// Owner: Liliana Roksanne Diaz Maldonado
+// Modified: 2026-12-01
+func (s *ProjectService) SaveVariablePool(projectID string, pool models.VariablePool) (*models.Project, error) {
+	projCanonical := models.SlugifyName(projectID)
+	if projCanonical == "" {
+		return nil, errors.New("project id is required")
+	}
+	cleanName := strings.TrimSpace(pool.Name)
+	if cleanName == "" {
+		return nil, errors.New("pool name is required")
+	}
+
+	project, err := s.repo.GetProjectByID(projCanonical)
+	if err != nil {
+		return nil, err
+	}
+
+	scope := strings.ToLower(strings.TrimSpace(pool.Scope))
+	if scope != "variant" {
+		scope = "global"
+	}
+	variantID := ""
+	if scope == "variant" {
+		variantID = models.SlugifyName(pool.VariantID)
+		if variantID == "" {
+			scope = "global"
+		}
+	}
+
+	cleanValues := make([]string, 0, len(pool.Values))
+	seenVal := make(map[string]bool)
+	for _, raw := range pool.Values {
+		v := strings.TrimSpace(raw)
+		if v != "" && !seenVal[v] {
+			seenVal[v] = true
+			cleanValues = append(cleanValues, v)
+		}
+	}
+	activeVal := strings.TrimSpace(pool.ActiveValue)
+	if activeVal != "" && !seenVal[activeVal] {
+		cleanValues = append([]string{activeVal}, cleanValues...)
+	}
+	if activeVal == "" && len(cleanValues) > 0 {
+		activeVal = cleanValues[0]
+	}
+
+	now := time.Now().UTC().Format(time.RFC3339Nano)
+	pools := append([]models.VariablePool(nil), project.Pools...)
+	existingID := models.SlugifyName(pool.ID)
+	updated := false
+
+	if existingID != "" {
+		for i := range pools {
+			if pools[i].ID == existingID {
+				pools[i].Name = cleanName
+				pools[i].Scope = scope
+				pools[i].VariantID = variantID
+				pools[i].Values = cleanValues
+				pools[i].ActiveValue = activeVal
+				pools[i].Description = strings.TrimSpace(pool.Description)
+				pools[i].UpdatedAt = now
+				updated = true
+				break
+			}
+		}
+	}
+
+	if !updated {
+		baseID := models.SlugifyName(cleanName)
+		if baseID == "" {
+			return nil, errors.New("pool name must contain alphanumeric characters")
+		}
+		if scope == "variant" && variantID != "" {
+			baseID = baseID + "-" + variantID
+		}
+		newID := baseID
+		for idx := 2; ; idx++ {
+			collision := false
+			for _, p := range pools {
+				if p.ID == newID {
+					collision = true
+					break
+				}
+			}
+			if !collision {
+				break
+			}
+			newID = fmt.Sprintf("%s-%d", baseID, idx)
+		}
+		pools = append(pools, models.VariablePool{
+			ID:          newID,
+			Name:        cleanName,
+			Scope:       scope,
+			VariantID:   variantID,
+			Values:      cleanValues,
+			ActiveValue: activeVal,
+			Description: strings.TrimSpace(pool.Description),
+			UpdatedAt:   now,
+		})
+	}
+
+	if err := s.repo.UpdatePools(projCanonical, pools); err != nil {
+		return nil, err
+	}
+	return s.repo.GetProjectByID(projCanonical)
+}
+
+// DeleteVariablePool removes poolID from projectID's pools list in SQLite.
+// Owner: Liliana Roksanne Diaz Maldonado
+// Modified: 2026-12-01
+func (s *ProjectService) DeleteVariablePool(projectID, poolID string) (*models.Project, error) {
+	projCanonical := models.SlugifyName(projectID)
+	cleanPoolID := models.SlugifyName(poolID)
+	if projCanonical == "" || cleanPoolID == "" {
+		return nil, errors.New("project id and pool id are required")
+	}
+	project, err := s.repo.GetProjectByID(projCanonical)
+	if err != nil {
+		return nil, err
+	}
+	next := make([]models.VariablePool, 0, len(project.Pools))
+	for _, p := range project.Pools {
+		if p.ID != cleanPoolID {
+			next = append(next, p)
+		}
+	}
+	if err := s.repo.UpdatePools(projCanonical, next); err != nil {
+		return nil, err
+	}
+	return s.repo.GetProjectByID(projCanonical)
+}
+
+// PropagateVariablePool updates a pool's ActiveValue and immediately writes that value into every consuming API's RawBody and field defaultValue (respecting global vs variant scope).
+// Owner: Liliana Roksanne Diaz Maldonado
+// Modified: 2026-12-01
+func (s *ProjectService) PropagateVariablePool(projectID, poolID, activeValue string) (*models.PoolPropagationResult, error) {
+	projCanonical := models.SlugifyName(projectID)
+	cleanPoolID := models.SlugifyName(poolID)
+	if projCanonical == "" || cleanPoolID == "" {
+		return nil, errors.New("project id and pool id are required")
+	}
+	project, err := s.repo.GetProjectByID(projCanonical)
+	if err != nil {
+		return nil, err
+	}
+
+	pools := append([]models.VariablePool(nil), project.Pools...)
+	foundIdx := -1
+	for i := range pools {
+		if pools[i].ID == cleanPoolID {
+			foundIdx = i
+			break
+		}
+	}
+	if foundIdx == -1 {
+		return nil, fmt.Errorf("variable pool %q not found", cleanPoolID)
+	}
+
+	cleanVal := strings.TrimSpace(activeValue)
+	pools[foundIdx].ActiveValue = cleanVal
+	if cleanVal != "" {
+		exists := false
+		for _, v := range pools[foundIdx].Values {
+			if v == cleanVal {
+				exists = true
+				break
+			}
+		}
+		if !exists {
+			pools[foundIdx].Values = append([]string{cleanVal}, pools[foundIdx].Values...)
+		}
+	}
+	pools[foundIdx].UpdatedAt = time.Now().UTC().Format(time.RFC3339Nano)
+
+	if err := s.repo.UpdatePools(projCanonical, pools); err != nil {
+		return nil, err
+	}
+
+	targetPool := pools[foundIdx]
+	updatedIDs := make([]string, 0)
+
+	if s.apiRepo != nil {
+		allAPIs, listErr := s.apiRepo.ListAllAPIs(projCanonical)
+		if listErr != nil {
+			return nil, listErr
+		}
+		for i := range allAPIs {
+			api := &allAPIs[i]
+			if strings.ToLower(strings.TrimSpace(targetPool.Scope)) == "variant" && strings.TrimSpace(targetPool.VariantID) != "" {
+				if strings.TrimSpace(api.Variant) != strings.TrimSpace(targetPool.VariantID) {
+					continue
+				}
+			}
+			touched := false
+			for fi := range api.Schema {
+				f := &api.Schema[fi]
+				if f.Advanced != nil &&
+					strings.ToLower(strings.TrimSpace(f.Advanced.Mode)) == "pool" &&
+					strings.TrimSpace(f.Advanced.PoolID) == targetPool.ID {
+					f.DefaultValue = cleanVal
+					touched = true
+				}
+			}
+			if touched {
+				ApplyVariablePools(api, []models.VariablePool{targetPool})
+				if saveErr := s.apiRepo.UpsertAPI(api); saveErr != nil {
+					return nil, saveErr
+				}
+				updatedIDs = append(updatedIDs, api.ID)
+			}
+		}
+	}
+
+	hydrated, err := s.repo.GetProjectByID(projCanonical)
+	if err != nil {
+		return nil, err
+	}
+	return &models.PoolPropagationResult{
+		PoolID:          targetPool.ID,
+		ActiveValue:     cleanVal,
+		UpdatedAPICount: len(updatedIDs),
+		UpdatedAPIIDs:   updatedIDs,
+		Project:         *hydrated,
+	}, nil
+}
+
+// allocateVariantAPIID finds an unused canonical API ID within projectID using a variant-scoped suffix.
+// Owner: Liliana Roksanne Diaz Maldonado
+// Modified: 2026-12-01
+func (s *ProjectService) allocateVariantAPIID(projectID, baseID, suffix string) (string, error) {
+	candidate := baseID + "-" + suffix
+	exists, err := s.apiRepo.APIExists(projectID, candidate)
+	if err != nil {
+		return "", err
+	}
+	if !exists {
+		return candidate, nil
+	}
+	for i := 2; ; i++ {
+		next := fmt.Sprintf("%s-%s-%d", baseID, suffix, i)
+		exists, err = s.apiRepo.APIExists(projectID, next)
+		if err != nil {
+			return "", err
+		}
+		if !exists {
+			return next, nil
+		}
+	}
+}
+
 // ExportProjectJSON serializes a project into the portable lpost.project v1 JSON contract.
 // Owner: Liliana Roksanne Diaz Maldonado
 // Modified: 2026-12-01
@@ -486,6 +1152,8 @@ func (s *ProjectService) ExportProjectJSONWithOptions(projectID string, scrubSec
 			CustomBaseURL:  project.CustomBaseURL,
 			Variables:      project.Variables,
 			GlobalAuth:     globalAuth,
+			Variants:       project.Variants,
+			Pools:          project.Pools,
 			Environments:   envs,
 			APIs:           apis,
 			Flows:          flows,
@@ -594,6 +1262,8 @@ func (s *ProjectService) ImportProjectJSON(rawJSON string, mode models.ImportMod
 		CustomBaseURL: strings.TrimSpace(bundle.Project.CustomBaseURL),
 		Variables:     bundle.Project.Variables,
 		GlobalAuth:    bundle.Project.GlobalAuth,
+		Variants:      bundle.Project.Variants,
+		Pools:         bundle.Project.Pools,
 		SortOrder:     sortOrder,
 		IsOpen:        true,
 		Environments:  envs,

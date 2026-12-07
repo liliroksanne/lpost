@@ -26,7 +26,15 @@
 | 9 | **Color personalizado y aleatorizador (`🎲`) por etiqueta de parámetro (`SchemaFieldDef.labelColor`)** | **MEDIA** | Agrega campo opcional `labelColor: String = ""` en `SchemaFieldDef` (persistente en JSON/Drive). Colorea etiqueta + borde izquierdo en Formulario e incluye botón `🎲 Aleatorizar Colores` sin repetir consecutivos. | `LPostModels.kt`, `ApiWorkbenchScreen.kt` |
 | 10 | **Buscador rápido de parámetros en Formulario, JSON Crudo y Definición JSON** | **ALTA** | Sin cambio de datos; agrega botón `🔍 Buscar` para filtrar campos en Formulario/Esquema y buscar/resaltar coincidencias en JSON Crudo. | `ApiWorkbenchScreen.kt` |
 | 11 | **Paridad HTTP Postman (`Content-Type: application/json`, `Accept: */*`, `User-Agent`) + Consola inferior HTTP Wire Log** | **ALTA** | Auto-inyecta `Content-Type: application/json` cuando el body es JSON y no está en headers; guarda log en sesión con request/response reales + Copiar cURL + alertas de diagnóstico. | `HttpRunnerService.kt`, `WorkspaceController.kt`, `LPostApp.kt` |
-| 12 | **Paneles redimensionables con divisores arrastrables** | **SOLO DESKTOP / TABLET** | En teléfono vertical no se requiere; opcional en tablets Android (modo paisaje ≥ 840dp). | Opcional (`LPostApp.kt` tablet layout) |
+| 12 | **Secciones colapsables para JSONs anidados en Formulario + Ctrl+S multi-API** | **ALTA** | Agrupa `SchemaFieldDef` por prefijo de ruta (`emvData.*`, `customer.*`) en bloques colapsables; rastrea APIs con cambios pendientes (`dirtyApiDrafts`) para confirmación de guardado múltiple. | `ApiWorkbenchScreen.kt`, `WorkspaceController.kt` |
+| 13 | **Vista Response `🧾 Ticket / Voucher` (labels colapsables) + Diseñador + Prompt IA estricto (`lpost.response.view` v1)** | **ALTA** | Agrega `responseView: ResponseViewDef?` en `APIDefinition` (`apis.response_view_json`) y contrato `lpost.response.view` v1 (`title`, `subtitle`, `fields[{path,label,section,labelColor,format,highlight,collapsible}]`). | `LPostModels.kt`, `ApiWorkbenchScreen.kt`, `LocalWorkspaceStore.kt` |
+| 14 | **Menú contextual clic derecho (APIs y Carpetas) + Renombrar API/Carpeta en línea** | **ALTA** | En Android usar long-press (`combinedClickable`) en APIs y carpetas para abrir `DropdownMenu` (Renombrar, Copiar, Duplicar, Eliminar) y clic directo en el título de la API para renombrar. | `ApiWorkbenchScreen.kt`, `WorkspaceController.kt` |
+| 15 | **Selección múltiple (`Shift+Clic` / `Ctrl+Clic`) y eliminación masiva de APIs y Carpetas** | **ALTA** | Permite seleccionar múltiples APIs o múltiples carpetas para eliminarlas en lote con confirmación (`deleteApis`, `deleteFolders`). En Android replicar con modo selección múltiple al mantener presionado + barra superior `Eliminar (N)`. | `ApiWorkbenchScreen.kt`, `WorkspaceController.kt` |
+| 16 | **Variantes por proyecto (ej. Prosa, Openpay, EVO) en APIs, Flujos QA y Estrés, con Notas, reordenamiento arrastrando y combobox de desbordamiento** | **ALTA** | Agrega `variants: List<ProjectVariant>` (`projects.variants_json`) y `variant: String = ""` en `APIDefinition`, `FlowDefinition` y `StressProfile` (`apis.variant`, `flows.variant`, `stress_profiles.variant`). Incluye barra de Variantes con reordenamiento (`ReorderProjectVariants`), combobox cuando no caben, notas colapsables y clonación con remapeo de `apiId`/`targetId`. | `LPostModels.kt`, `LocalWorkspaceStore.kt`, `WorkspaceController.kt`, `ApiWorkbenchScreen.kt`, `QaFlowScreen.kt`, `StressTestScreen.kt` |
+| 17 | **Historial de cambios y Deshacer (`Ctrl+Z`) por sección (Altas, Ediciones, Borrados) + Badge `AUTH [GLOBAL · TIPO]`** | **ALTA** | Registra snapshots reversibles en sesión para revertir altas, ediciones, borrados y movimientos en APIs/Flujos/Estrés/Variantes; además muestra `[GLOBAL · OAUTH2]` (en vez de `[NONE]`) cuando una API hereda el Auth Global del proyecto. | `WorkspaceController.kt`, `ApiWorkbenchScreen.kt`, `LPostApp.kt` |
+| 18 | **Pools de Variables (Globales o Locales a Variante) + Propagación masiva a APIs + Aviso en JSON Crudo** | **ALTA** | Agrega `pools: List<VariablePool>` (`projects.pools_json`) y `SchemaFieldAdvanced.mode = "pool"` + `poolId`. Inyecta `activeValue` automáticamente al enviar, propaga en 1 clic a todas las APIs consumidoras y muestra aviso bloqueado en JSON Crudo. Compatible con `lpost.project` y Drive Sync. | `LPostModels.kt`, `LocalWorkspaceStore.kt`, `WorkspaceController.kt`, `HttpRunnerService.kt`, `ApiWorkbenchScreen.kt` |
+| 19 | **Aserción Inteligente desde selección en JSON de Respuesta + Historial de ejecuciones aislado por API / Variante** | **ALTA** | Seleccionar texto en el JSON de respuesta abre pop-up con JSONPath y vista previa en vivo (`✓ PASARÍA`); el historial filtra por `Esta API` / `Esta Variante` / `Todo` y limpiar historial solo borra el alcance activo sin tocar otras variantes. | `ApiWorkbenchScreen.kt`, `WorkspaceController.kt` |
+| 20 | **Menú contextual universal en inputs (Cortar/Copiar/Pegar/Seleccionar todo/Deshacer) y Paneles redimensionables** | **SOLO DESKTOP / TABLET** | En Android el menú de selección de texto nativo ya cubre Cortar/Copiar/Pegar en `OutlinedTextField`; paneles redimensionables opcionales en tablets ≥ 840dp. | Opcional (`LPostApp.kt` tablet layout) |
 
 ---
 
@@ -67,20 +75,21 @@
   - Tokens CSS: [`frontend/src/styles/theme.css`](file:///C:/Git/lpost/frontend/src/styles/theme.css) (`:root` y `[data-theme="dark"]`)
   - Consola de carga adaptable: [`frontend/src/components/TerminalSpinnerOverlay.vue`](file:///C:/Git/lpost/frontend/src/components/TerminalSpinnerOverlay.vue)
   - Toggle en barra superior y Configuración: [`ProjectTabBar.vue`](file:///C:/Git/lpost/frontend/src/components/ProjectTabBar.vue), [`SettingsHubView.vue`](file:///C:/Git/lpost/frontend/src/views/SettingsHubView.vue)
-- **Paleta oficial a replicar en `LPostTheme.kt`:**
+- **Paleta oficial a replicar en `LPostTheme.kt` (Rosa Polvo / Magenta Ciruela):**
   - **Light Mode (Default):**
-    - `canvas = #F6F3F6`, `surface = #EFEAEF`, `surfaceElevated = #FAF8FA`, `border = #D6CAD3`
-    - `accent = #EB5E9B`, `accentHover = #D94686`, `accentMuted = #9E3B6B`
-    - `text = #1E161B`, `textMuted = #6E5D68`
-    - `selectedBg = #DFD8DE`, `selectedBorder = #B4A5B1`, `selectedText = #2E232B`
+    - `canvas = #E8D9E2`, `surface = #EFE3EA`, `surfaceElevated = #F8F2F5`, `border = #D4BCC9`
+    - `accent = #A90B6A`, `accentHover = #8C0757`, `accentMuted = #7C1555`
+    - `text = #2C1A24`, `textMuted = #6E5262`
+    - `selectedBg = #E3CEDB`, `selectedBorder = #B88DA7`, `selectedText = #3A162C`
+    - Semánticos pastel: `success = #16794B` (`soft = #DFF4E8`, `border = #97D8B4`), `info = #0E6F8C` (`soft = #DFF2FA`, `border = #92CFE3`), `warning = #8C6410` (`soft = #F9EFCB`, `border = #DFC67A`), `error = #B4234A` (`soft = #F8E2E7`, `border = #DF9BA9`)
   - **Dark Mode:**
-    - `canvas = #161116`, `surface = #211A21`, `surfaceElevated = #2A212A`, `border = #463745`
-    - `accent = #EB5E9B`, `accentHover = #F273AB`, `accentMuted = #F396BE`
-    - `text = #F4ECF2`, `textMuted = #B6A4B2`
-    - `selectedBg = #3D313C`, `selectedBorder = #6F5B6D`, `selectedText = #F4ECF2`
-    - `success = #34D399`, `warning = #FBBF24`, `error = #FB7185`
+    - `canvas = #181016`, `surface = #231720`, `surfaceElevated = #2E1F2A`, `border = #4D3546`
+    - `accent = #C81D82`, `accentHover = #DF389B`, `accentMuted = #F08AC5`
+    - `text = #F6ECF2`, `textMuted = #BCA3B3`
+    - `selectedBg = #402A3A`, `selectedBorder = #7C5270`, `selectedText = #F8EDF4`
+    - `success = #4ADE80`, `info = #38BDF8`, `warning = #FBBF24`, `error = #FB7185`
 - **Overlay de carga al enviar petición:**
-  - Usar `surfaceElevated` (blanco `#FAF8FA` en Light, `#2A212A` en Dark) con borde `accent` (`#EB5E9B`) y texto `text` — nunca negro fijo en Light Mode.
+  - Usar `surfaceElevated` (`#F8F2F5` en Light, `#2E1F2A` en Dark) con borde `accent` (`#A90B6A` / `#C81D82`) y texto `text` — nunca negro fijo en Light Mode.
 - **Persistencia:** Guardar `themeMode: "light" | "dark"` en `SharedPreferences` / estado local y exponer botón `☀️ / 🌙` en el TopBar y en `CloudSettingsScreen.kt`.
 
 ---

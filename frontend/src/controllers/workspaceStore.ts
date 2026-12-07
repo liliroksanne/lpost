@@ -13,6 +13,9 @@ import type {
   AuthConfig,
   BootstrapInput,
   BootstrapStatus,
+  ChangeActionKind,
+  ChangeHistoryEntry,
+  ChangeSection,
   CloudDriveConfigInput,
   CloudDriveFolder,
   CloudDriveStatus,
@@ -31,9 +34,11 @@ import type {
   ImportMode,
   ImportResult,
   LocaleInfo,
+  PoolPropagationResult,
   PostmanImportResult,
   Project,
   ProjectTabSummary,
+  ProjectVariant,
   RequestEditorTab,
   ResponseViewerTab,
   SchemaFieldDef,
@@ -45,6 +50,7 @@ import type {
   SyncConflict,
   SyncRunResult,
   ThemeMode,
+  VariablePool,
   WorkspaceSection,
   WorkspaceUIState,
 } from '@/models/workspace';
@@ -59,6 +65,7 @@ const defaultUIState = (): WorkspaceUIState => ({
   responseTab: 'body',
   themeMode: 'light',
   selectedApiByProject: {},
+  selectedVariantByProject: {},
   selectedFlowByProject: {},
   selectedStressByProject: {},
   collapsedFoldersByProject: {},
@@ -121,6 +128,9 @@ export const useWorkspaceStore = defineStore('workspace', () => {
   const executionHistory = ref<ExecutionRecord[]>([]);
   const executing = ref(false);
   const savingApi = ref(false);
+  // Tracks APIs modified since the last explicit Save / Ctrl+S so multi-API save prompts accurately.
+  const dirtyApiDrafts = ref<Record<string, APIDefinition>>({});
+  const lastSaveFlash = ref('');
 
   // Phase 4 lazy-loaded stress testing state strictly scoped to activeProject.
   const stressSummaries = ref<StressProfileSummary[]>([]);
@@ -153,7 +163,160 @@ export const useWorkspaceStore = defineStore('workspace', () => {
   const showAboutModal = ref(false);
   const showBootstrapModal = ref(false);
   const showDriveBackupModal = ref(false);
+  const showChangeHistoryModal = ref(false);
+  const showVariablePoolsModal = ref(false);
   const showSettingsTab = ref(false);
+
+  // Per-project reversible Change History (supports Ctrl+Z per section and reverting creates, edits, deletes, renames, moves).
+  const changeHistory = ref<ChangeHistoryEntry[]>([]);
+  let replayingUndo = false;
+  let lastApiBaseline: { key: string; json: string; snapshot: APIDefinition } | null = null;
+  let lastFlowBaseline: { key: string; json: string; snapshot: FlowDefinition } | null = null;
+  let lastStressBaseline: { key: string; json: string; snapshot: StressProfile } | null = null;
+
+  function cloneDeep<T>(obj: T): T {
+    return JSON.parse(JSON.stringify(obj));
+  }
+
+  function stripTimestamps<T extends Record<string, unknown>>(obj: T): string {
+    const copy = { ...obj };
+    delete copy.updatedAt;
+    delete copy.createdAt;
+    delete copy.pendingSync;
+    return JSON.stringify(copy);
+  }
+
+  function syncApiBaseline(api: APIDefinition | null): void {
+    if (!api) {
+      lastApiBaseline = null;
+      return;
+    }
+    const snap = cloneDeep(api);
+    lastApiBaseline = {
+      key: `${snap.projectId}::${snap.id}`,
+      json: stripTimestamps(snap as unknown as Record<string, unknown>),
+      snapshot: snap,
+    };
+  }
+
+  function syncFlowBaseline(flow: FlowDefinition | null): void {
+    if (!flow) {
+      lastFlowBaseline = null;
+      return;
+    }
+    const snap = cloneDeep(flow);
+    lastFlowBaseline = {
+      key: `${snap.projectId}::${snap.id}`,
+      json: stripTimestamps(snap as unknown as Record<string, unknown>),
+      snapshot: snap,
+    };
+  }
+
+  function syncStressBaseline(stress: StressProfile | null): void {
+    if (!stress) {
+      lastStressBaseline = null;
+      return;
+    }
+    const snap = cloneDeep(stress);
+    lastStressBaseline = {
+      key: `${snap.projectId}::${snap.id}`,
+      json: stripTimestamps(snap as unknown as Record<string, unknown>),
+      snapshot: snap,
+    };
+  }
+
+  // pushChange records a reversible workspace action in changeHistory (capped at 80 entries).
+  // Owner: Liliana Roksanne Diaz Maldonado
+  // Modified: 2026-12-01
+  function pushChange(
+    section: ChangeSection,
+    kind: ChangeActionKind,
+    summary: string,
+    undo: () => Promise<void>,
+    projectIdOverride?: string,
+  ): void {
+    if (replayingUndo) return;
+    const projId = projectIdOverride ?? activeProject.value?.id ?? '';
+    if (!projId) return;
+    const entry: ChangeHistoryEntry = {
+      id: `chg-${Date.now()}-${Math.random().toString(36).slice(2, 7)}`,
+      timestamp: new Date().toISOString(),
+      projectId: projId,
+      section,
+      kind,
+      summary,
+      undone: false,
+      undo,
+    };
+    changeHistory.value = [entry, ...changeHistory.value].slice(0, 80);
+  }
+
+  const activeProjectChangeHistory = computed<ChangeHistoryEntry[]>(() => {
+    const projId = activeProject.value?.id;
+    if (!projId) return [];
+    return changeHistory.value.filter((c) => c.projectId === projId);
+  });
+
+  const undoableChangeCount = computed<number>(
+    () => activeProjectChangeHistory.value.filter((c) => !c.undone).length,
+  );
+
+  function flashNotice(text: string): void {
+    lastSaveFlash.value = text;
+    setTimeout(() => {
+      if (lastSaveFlash.value === text) {
+        lastSaveFlash.value = '';
+      }
+    }, 2400);
+  }
+
+  // undoChangeById reverts a specific change entry (edit, create, delete, rename, or move) against SQLite.
+  // Owner: Liliana Roksanne Diaz Maldonado
+  // Modified: 2026-12-01
+  async function undoChangeById(entryId: string): Promise<boolean> {
+    const entry = changeHistory.value.find((c) => c.id === entryId && !c.undone);
+    if (!entry) return false;
+    replayingUndo = true;
+    try {
+      await entry.undo();
+      entry.undone = true;
+      midiSound.play('toggle');
+      flashNotice(`↶ ${entry.summary}`);
+      return true;
+    } catch (err) {
+      showError('LPOST // UNDO ERROR', err instanceof Error ? err.message : String(err));
+      return false;
+    } finally {
+      replayingUndo = false;
+    }
+  }
+
+  // undoLastChangeForSection reverts the latest active change for the given workspace section (Ctrl+Z).
+  // Owner: Liliana Roksanne Diaz Maldonado
+  // Modified: 2026-12-01
+  async function undoLastChangeForSection(section: WorkspaceSection): Promise<boolean> {
+    const projId = activeProject.value?.id;
+    if (!projId) return false;
+    const mapped: ChangeSection | null =
+      section === 'apis' || section === 'flows' || section === 'stress' ? section : null;
+    let target = mapped
+      ? changeHistory.value.find((c) => c.projectId === projId && !c.undone && c.section === mapped)
+      : undefined;
+    if (!target) {
+      target = changeHistory.value.find((c) => c.projectId === projId && !c.undone);
+    }
+    if (!target) return false;
+    return undoChangeById(target.id);
+  }
+
+  function clearChangeHistory(): void {
+    const projId = activeProject.value?.id;
+    if (!projId) {
+      changeHistory.value = [];
+      return;
+    }
+    changeHistory.value = changeHistory.value.filter((c) => c.projectId !== projId);
+  }
   const sidebarCollapsed = ref(false);
   const editorExpanded = ref(false);
 
@@ -196,16 +359,53 @@ export const useWorkspaceStore = defineStore('workspace', () => {
     return Array.from(set).sort((a, b) => a.localeCompare(b));
   });
 
-  // scheduleApiAutoSave debounces edits to activeApi so every change persists automatically.
+  // dirtyApiKey builds a unique project+api key for tracking unsaved drafts across API switches.
+  // Owner: Liliana Roksanne Diaz Maldonado
+  // Modified: 2026-12-01
+  function dirtyApiKey(projectId: string, apiId: string): string {
+    return `${projectId}::${apiId}`;
+  }
+
+  // isApiDirty reports whether apiID in activeProject has edits pending explicit Save / Ctrl+S.
+  // Owner: Liliana Roksanne Diaz Maldonado
+  // Modified: 2026-12-01
+  function isApiDirty(apiId: string): boolean {
+    const projId = activeProject.value?.id;
+    if (!projId) return false;
+    return Boolean(dirtyApiDrafts.value[dirtyApiKey(projId, apiId)]);
+  }
+
+  const dirtyApiCount = computed(() => Object.keys(dirtyApiDrafts.value).length);
+
+  // scheduleApiAutoSave tracks dirty APIs for Ctrl+S multi-API confirmation and debounces safe persistence + Undo snapshot.
   // Owner: Liliana Roksanne Diaz Maldonado
   // Modified: 2026-12-01
   watch(
     activeApi,
     (val) => {
-      if (hydratingEntities || !val) return;
+      if (hydratingEntities || replayingUndo || !val) return;
+      dirtyApiDrafts.value[dirtyApiKey(val.projectId, val.id)] = cloneDeep(val);
       if (apiAutoSaveTimer) clearTimeout(apiAutoSaveTimer);
       apiAutoSaveTimer = setTimeout(async () => {
-        if (!activeApi.value || hydratingEntities) return;
+        if (!activeApi.value || hydratingEntities || replayingUndo) return;
+        const currentSnap = cloneDeep(activeApi.value);
+        const curKey = `${currentSnap.projectId}::${currentSnap.id}`;
+        const curJson = stripTimestamps(currentSnap as unknown as Record<string, unknown>);
+        if (lastApiBaseline && lastApiBaseline.key === curKey && lastApiBaseline.json !== curJson) {
+          const prevSnap = cloneDeep(lastApiBaseline.snapshot);
+          pushChange(
+            'apis',
+            'edit',
+            `Editar API '${prevSnap.name}'`,
+            async () => {
+              await wailsBridge.saveAPI(prevSnap);
+              await refreshActiveProjectEntities(prevSnap.id, activeFlow.value?.id, activeStress.value?.id);
+              syncApiBaseline(activeApi.value);
+            },
+            prevSnap.projectId,
+          );
+          syncApiBaseline(currentSnap);
+        }
         try {
           savingApi.value = true;
           await wailsBridge.saveAPI(activeApi.value);
@@ -215,21 +415,39 @@ export const useWorkspaceStore = defineStore('workspace', () => {
         } finally {
           savingApi.value = false;
         }
-      }, 450);
+      }, 900);
     },
     { deep: true },
   );
 
-  // scheduleFlowAutoSave debounces edits to activeFlow so workflow blocks never vanish on restart.
+  // scheduleFlowAutoSave debounces edits to activeFlow so workflow blocks persist and record Undo snapshots.
   // Owner: Liliana Roksanne Diaz Maldonado
   // Modified: 2026-12-01
   watch(
     activeFlow,
     (val) => {
-      if (hydratingEntities || !val) return;
+      if (hydratingEntities || replayingUndo || !val) return;
       if (flowAutoSaveTimer) clearTimeout(flowAutoSaveTimer);
       flowAutoSaveTimer = setTimeout(async () => {
-        if (!activeFlow.value || hydratingEntities) return;
+        if (!activeFlow.value || hydratingEntities || replayingUndo) return;
+        const currentSnap = cloneDeep(activeFlow.value);
+        const curKey = `${currentSnap.projectId}::${currentSnap.id}`;
+        const curJson = stripTimestamps(currentSnap as unknown as Record<string, unknown>);
+        if (lastFlowBaseline && lastFlowBaseline.key === curKey && lastFlowBaseline.json !== curJson) {
+          const prevSnap = cloneDeep(lastFlowBaseline.snapshot);
+          pushChange(
+            'flows',
+            'edit',
+            `Editar Flujo '${prevSnap.name}'`,
+            async () => {
+              await wailsBridge.saveFlow(prevSnap);
+              await refreshActiveProjectEntities(activeApi.value?.id, prevSnap.id, activeStress.value?.id);
+              syncFlowBaseline(activeFlow.value);
+            },
+            prevSnap.projectId,
+          );
+          syncFlowBaseline(currentSnap);
+        }
         try {
           savingFlow.value = true;
           await wailsBridge.saveFlow(activeFlow.value);
@@ -239,21 +457,39 @@ export const useWorkspaceStore = defineStore('workspace', () => {
         } finally {
           savingFlow.value = false;
         }
-      }, 450);
+      }, 650);
     },
     { deep: true },
   );
 
-  // scheduleStressAutoSave debounces edits to activeStress so stress profiles persist automatically.
+  // scheduleStressAutoSave debounces edits to activeStress so stress profiles persist and record Undo snapshots.
   // Owner: Liliana Roksanne Diaz Maldonado
   // Modified: 2026-12-01
   watch(
     activeStress,
     (val) => {
-      if (hydratingEntities || !val) return;
+      if (hydratingEntities || replayingUndo || !val) return;
       if (stressAutoSaveTimer) clearTimeout(stressAutoSaveTimer);
       stressAutoSaveTimer = setTimeout(async () => {
-        if (!activeStress.value || hydratingEntities) return;
+        if (!activeStress.value || hydratingEntities || replayingUndo) return;
+        const currentSnap = cloneDeep(activeStress.value);
+        const curKey = `${currentSnap.projectId}::${currentSnap.id}`;
+        const curJson = stripTimestamps(currentSnap as unknown as Record<string, unknown>);
+        if (lastStressBaseline && lastStressBaseline.key === curKey && lastStressBaseline.json !== curJson) {
+          const prevSnap = cloneDeep(lastStressBaseline.snapshot);
+          pushChange(
+            'stress',
+            'edit',
+            `Editar Estrés '${prevSnap.name}'`,
+            async () => {
+              await wailsBridge.saveStressProfile(prevSnap);
+              await refreshActiveProjectEntities(activeApi.value?.id, activeFlow.value?.id, prevSnap.id);
+              syncStressBaseline(activeStress.value);
+            },
+            prevSnap.projectId,
+          );
+          syncStressBaseline(currentSnap);
+        }
         try {
           savingStress.value = true;
           await wailsBridge.saveStressProfile(activeStress.value);
@@ -263,7 +499,7 @@ export const useWorkspaceStore = defineStore('workspace', () => {
         } finally {
           savingStress.value = false;
         }
-      }, 450);
+      }, 650);
     },
     { deep: true },
   );
@@ -402,6 +638,468 @@ export const useWorkspaceStore = defineStore('workspace', () => {
       const updated = await wailsBridge.saveProjectGlobalAuth(activeProject.value.id, auth);
       activeProject.value = updated;
       midiSound.play('save');
+    } catch (err) {
+      showError('LPOST // ERROR', err instanceof Error ? err.message : String(err));
+    }
+  }
+
+  // projectVariants returns the ordered list of named client/host variants for activeProject.
+  const projectVariants = computed<ProjectVariant[]>(() => activeProject.value?.variants ?? []);
+
+  // activeVariantId holds '' (All), '__general__' (Unassigned APIs), or a ProjectVariant.id for activeProject.
+  const activeVariantId = computed<string>(() => {
+    const projId = activeProject.value?.id;
+    if (!projId) return '';
+    const saved = uiState.value.selectedVariantByProject?.[projId] ?? '';
+    if (!saved || saved === '__general__') return saved;
+    return projectVariants.value.some((v) => v.id === saved) ? saved : '';
+  });
+
+  // activeVariant returns the currently selected ProjectVariant object, or null when viewing All / General.
+  const activeVariant = computed<ProjectVariant | null>(() => {
+    const id = activeVariantId.value;
+    if (!id || id === '__general__') return null;
+    return projectVariants.value.find((v) => v.id === id) ?? null;
+  });
+
+  // filteredApiSummaries scopes the sidebar API list to the active Variant (or shows all when All is chosen).
+  const filteredApiSummaries = computed<APISummary[]>(() => {
+    const sel = activeVariantId.value;
+    if (!sel) return apiSummaries.value;
+    if (sel === '__general__') {
+      return apiSummaries.value.filter((a) => !(a.variant ?? '').trim());
+    }
+    return apiSummaries.value.filter((a) => (a.variant ?? '').trim() === sel);
+  });
+
+  // filteredFlowSummaries scopes QA automated flows to the active Variant (or shows all when All is chosen).
+  const filteredFlowSummaries = computed<FlowSummary[]>(() => {
+    const sel = activeVariantId.value;
+    if (!sel) return flowSummaries.value;
+    if (sel === '__general__') {
+      return flowSummaries.value.filter((f) => !(f.variant ?? '').trim());
+    }
+    return flowSummaries.value.filter((f) => (f.variant ?? '').trim() === sel);
+  });
+
+  // filteredStressSummaries scopes Stress Test profiles to the active Variant (or shows all when All is chosen).
+  const filteredStressSummaries = computed<StressProfileSummary[]>(() => {
+    const sel = activeVariantId.value;
+    if (!sel) return stressSummaries.value;
+    if (sel === '__general__') {
+      return stressSummaries.value.filter((s) => !(s.variant ?? '').trim());
+    }
+    return stressSummaries.value.filter((s) => (s.variant ?? '').trim() === sel);
+  });
+
+  // getVariantById resolves a variant metadata entry by its canonical ID.
+  // Owner: Liliana Roksanne Diaz Maldonado
+  // Modified: 2026-12-01
+  function getVariantById(variantId?: string): ProjectVariant | null {
+    const clean = (variantId ?? '').trim();
+    if (!clean) return null;
+    return projectVariants.value.find((v) => v.id === clean) ?? null;
+  }
+
+  // selectVariant switches the active Variant filter for activeProject, persists it, and focuses matching API/Flow/Stress items.
+  // Owner: Liliana Roksanne Diaz Maldonado
+  // Modified: 2026-12-01
+  async function selectVariant(variantId: string): Promise<void> {
+    const projId = activeProject.value?.id;
+    if (!projId) return;
+    midiSound.play('click');
+    if (!uiState.value.selectedVariantByProject) {
+      uiState.value.selectedVariantByProject = {};
+    }
+    uiState.value.selectedVariantByProject[projId] = variantId;
+    await persistUIState();
+
+    // If active API, Flow, or Stress Profile is outside the selected variant, automatically focus the first matching one.
+    const visibleApis = filteredApiSummaries.value;
+    if (visibleApis.length > 0 && (!activeApi.value || !visibleApis.some((a) => a.id === activeApi.value?.id))) {
+      await selectApi(visibleApis[0].id);
+    }
+    const visibleFlows = filteredFlowSummaries.value;
+    if (visibleFlows.length > 0 && (!activeFlow.value || !visibleFlows.some((f) => f.id === activeFlow.value?.id))) {
+      await selectFlow(visibleFlows[0].id);
+    }
+    const visibleStress = filteredStressSummaries.value;
+    if (visibleStress.length > 0 && (!activeStress.value || !visibleStress.some((s) => s.id === activeStress.value?.id))) {
+      await selectStressProfile(visibleStress[0].id);
+    }
+  }
+
+  // saveVariant creates or updates a Variant (optionally cloning APIs and notes from an existing variant).
+  // Owner: Liliana Roksanne Diaz Maldonado
+  // Modified: 2026-12-01
+  async function saveVariant(
+    variant: ProjectVariant,
+    copyFromVariantId = '',
+    copyNotes = true,
+  ): Promise<ProjectVariant | null> {
+    if (!activeProject.value) return null;
+    const projId = activeProject.value.id;
+    const isCreating = !variant.id;
+    const prevVariant = isCreating
+      ? null
+      : cloneDeep((activeProject.value.variants ?? []).find((v) => v.id === variant.id) ?? null);
+    try {
+      const prevIds = new Set((activeProject.value.variants ?? []).map((v) => v.id));
+      const updated = await wailsBridge.saveProjectVariant(
+        projId,
+        variant,
+        copyFromVariantId,
+        copyNotes,
+      );
+      activeProject.value = updated;
+      midiSound.play('save');
+
+      const created = isCreating
+        ? (updated.variants ?? []).find((v) => !prevIds.has(v.id)) ?? null
+        : (updated.variants ?? []).find((v) => v.id === variant.id) ?? null;
+
+      if (isCreating && created) {
+        pushChange(
+          'variants',
+          'create',
+          `Alta Variante '${created.name}'`,
+          async () => {
+            const after = await wailsBridge.deleteProjectVariant(projId, created.id, true);
+            activeProject.value = after;
+            if (uiState.value.selectedVariantByProject?.[projId] === created.id) {
+              uiState.value.selectedVariantByProject[projId] = '';
+              await persistUIState();
+            }
+            await refreshActiveProjectEntities(activeApi.value?.id, activeFlow.value?.id, activeStress.value?.id);
+          },
+          projId,
+        );
+      } else if (!isCreating && prevVariant) {
+        pushChange(
+          'variants',
+          'edit',
+          `Editar Variante '${prevVariant.name}'`,
+          async () => {
+            const after = await wailsBridge.saveProjectVariant(projId, prevVariant, '', false);
+            activeProject.value = after;
+          },
+          projId,
+        );
+      }
+
+      await refreshActiveProjectEntities(activeApi.value?.id, activeFlow.value?.id, activeStress.value?.id);
+      if (isCreating && created) {
+        await selectVariant(created.id);
+      }
+      return created;
+    } catch (err) {
+      showError('LPOST // ERROR', err instanceof Error ? err.message : String(err));
+      throw err;
+    }
+  }
+
+  // saveVariantNotes persists updated free-form notes for an existing Variant without altering its APIs.
+  // Owner: Liliana Roksanne Diaz Maldonado
+  // Modified: 2026-12-01
+  async function saveVariantNotes(variantId: string, notes: string): Promise<void> {
+    if (!activeProject.value) return;
+    const existing = (activeProject.value.variants ?? []).find((v) => v.id === variantId);
+    if (!existing) return;
+    await saveVariant({ ...existing, notes }, '', false);
+  }
+
+  // deleteVariant removes a Variant and either soft-deletes its APIs/Flows/Stress or moves them back to General.
+  // Owner: Liliana Roksanne Diaz Maldonado
+  // Modified: 2026-12-01
+  async function deleteVariant(variantId: string, deleteAPIs = false): Promise<void> {
+    if (!activeProject.value) return;
+    const projId = activeProject.value.id;
+    const prevVariant = cloneDeep((activeProject.value.variants ?? []).find((v) => v.id === variantId) ?? null);
+    const prevOrder = (activeProject.value.variants ?? []).map((v) => v.id);
+    const affectedApis: APIDefinition[] = [];
+    const affectedFlows: FlowDefinition[] = [];
+    const affectedStress: StressProfile[] = [];
+    try {
+      for (const a of apiSummaries.value.filter((x) => (x.variant ?? '').trim() === variantId)) {
+        try {
+          affectedApis.push(await wailsBridge.getAPI(projId, a.id));
+        } catch {
+          // Ignore unreadable item.
+        }
+      }
+      for (const f of flowSummaries.value.filter((x) => (x.variant ?? '').trim() === variantId)) {
+        try {
+          affectedFlows.push(await wailsBridge.getFlow(projId, f.id));
+        } catch {
+          // Ignore unreadable item.
+        }
+      }
+      for (const s of stressSummaries.value.filter((x) => (x.variant ?? '').trim() === variantId)) {
+        try {
+          affectedStress.push(await wailsBridge.getStressProfile(projId, s.id));
+        } catch {
+          // Ignore unreadable item.
+        }
+      }
+
+      const updated = await wailsBridge.deleteProjectVariant(projId, variantId, deleteAPIs);
+      activeProject.value = updated;
+      if (uiState.value.selectedVariantByProject?.[projId] === variantId) {
+        uiState.value.selectedVariantByProject[projId] = '';
+        await persistUIState();
+      }
+      const nextKeep = deleteAPIs && activeApi.value?.variant === variantId ? undefined : activeApi.value?.id;
+      await refreshActiveProjectEntities(nextKeep, activeFlow.value?.id, activeStress.value?.id);
+      midiSound.play('delete');
+
+      if (prevVariant) {
+        pushChange(
+          'variants',
+          'delete',
+          `Borrado Variante '${prevVariant.name}'`,
+          async () => {
+            let restored = await wailsBridge.saveProjectVariant(
+              projId,
+              { ...prevVariant, id: '' },
+              '',
+              false,
+            );
+            restored = await wailsBridge.reorderProjectVariants(projId, prevOrder);
+            activeProject.value = restored;
+            for (const api of affectedApis) {
+              await wailsBridge.saveAPI(api);
+            }
+            for (const fl of affectedFlows) {
+              await wailsBridge.saveFlow(fl);
+            }
+            for (const sp of affectedStress) {
+              await wailsBridge.saveStressProfile(sp);
+            }
+            await refreshActiveProjectEntities(activeApi.value?.id, activeFlow.value?.id, activeStress.value?.id);
+          },
+          projId,
+        );
+      }
+    } catch (err) {
+      showError('LPOST // ERROR', err instanceof Error ? err.message : String(err));
+    }
+  }
+
+  // projectPools returns all global and variant-local Variable Pools defined on activeProject.
+  const projectPools = computed<VariablePool[]>(() => activeProject.value?.pools ?? []);
+
+  // availablePoolsForVariant returns Global pools plus pools local to variantId (defaults to activeVariantId).
+  // Owner: Liliana Roksanne Diaz Maldonado
+  // Modified: 2026-12-01
+  function availablePoolsForVariant(variantId?: string): VariablePool[] {
+    const targetVar = (variantId !== undefined ? variantId : activeVariantId.value).trim();
+    return projectPools.value.filter((p) => {
+      if ((p.scope || 'global') !== 'variant') return true;
+      if (!targetVar || targetVar === '__general__') return true;
+      return (p.variantId ?? '').trim() === targetVar;
+    });
+  }
+
+  // getPoolById resolves a VariablePool entry by its canonical ID.
+  // Owner: Liliana Roksanne Diaz Maldonado
+  // Modified: 2026-12-01
+  function getPoolById(poolId?: string): VariablePool | null {
+    const clean = (poolId ?? '').trim();
+    if (!clean) return null;
+    return projectPools.value.find((p) => p.id === clean) ?? null;
+  }
+
+  // saveVariablePool creates or updates a global or variant-local Variable Pool in SQLite.
+  // Owner: Liliana Roksanne Diaz Maldonado
+  // Modified: 2026-12-01
+  async function saveVariablePool(pool: VariablePool): Promise<Project | null> {
+    if (!activeProject.value) return null;
+    const projId = activeProject.value.id;
+    const isCreating = !pool.id;
+    const prevPool = isCreating ? null : cloneDeep(projectPools.value.find((p) => p.id === pool.id) ?? null);
+    const prevIds = new Set(projectPools.value.map((p) => p.id));
+    try {
+      const updated = await wailsBridge.saveVariablePool(projId, pool);
+      activeProject.value = updated;
+      midiSound.play('save');
+      if (isCreating) {
+        const created = (updated.pools ?? []).find((p) => !prevIds.has(p.id));
+        if (created) {
+          pushChange(
+            'variants',
+            'create',
+            `Alta Pool '${created.name}'`,
+            async () => {
+              activeProject.value = await wailsBridge.deleteVariablePool(projId, created.id);
+            },
+            projId,
+          );
+        }
+      } else if (prevPool) {
+        pushChange(
+          'variants',
+          'edit',
+          `Editar Pool '${prevPool.name}'`,
+          async () => {
+            activeProject.value = await wailsBridge.saveVariablePool(projId, prevPool);
+          },
+          projId,
+        );
+      }
+      return updated;
+    } catch (err) {
+      showError('LPOST // ERROR', err instanceof Error ? err.message : String(err));
+      throw err;
+    }
+  }
+
+  // deleteVariablePool removes a Variable Pool from activeProject.
+  // Owner: Liliana Roksanne Diaz Maldonado
+  // Modified: 2026-12-01
+  async function deleteVariablePool(poolId: string): Promise<void> {
+    if (!activeProject.value) return;
+    const projId = activeProject.value.id;
+    const prevPool = cloneDeep(projectPools.value.find((p) => p.id === poolId) ?? null);
+    try {
+      activeProject.value = await wailsBridge.deleteVariablePool(projId, poolId);
+      midiSound.play('delete');
+      if (prevPool) {
+        pushChange(
+          'variants',
+          'delete',
+          `Borrado Pool '${prevPool.name}'`,
+          async () => {
+            activeProject.value = await wailsBridge.saveVariablePool(projId, { ...prevPool, id: '' });
+          },
+          projId,
+        );
+      }
+    } catch (err) {
+      showError('LPOST // ERROR', err instanceof Error ? err.message : String(err));
+    }
+  }
+
+  // propagateVariablePool updates a pool's active value and writes it across all consuming APIs immediately.
+  // Owner: Liliana Roksanne Diaz Maldonado
+  // Modified: 2026-12-01
+  async function propagateVariablePool(poolId: string, activeValue: string): Promise<PoolPropagationResult | null> {
+    if (!activeProject.value) return null;
+    const projId = activeProject.value.id;
+    const prevPool = cloneDeep(projectPools.value.find((p) => p.id === poolId) ?? null);
+    try {
+      const res = await wailsBridge.propagateVariablePool(projId, poolId, activeValue);
+      activeProject.value = res.project;
+      await refreshActiveProjectEntities(activeApi.value?.id, activeFlow.value?.id, activeStress.value?.id);
+      midiSound.play('success');
+      if (prevPool) {
+        pushChange(
+          'variants',
+          'edit',
+          `Propagar Pool '${prevPool.name}' = '${activeValue}' (${res.updatedApiCount} APIs)`,
+          async () => {
+            const reverted = await wailsBridge.propagateVariablePool(projId, poolId, prevPool.activeValue);
+            activeProject.value = reverted.project;
+            await refreshActiveProjectEntities(activeApi.value?.id, activeFlow.value?.id, activeStress.value?.id);
+          },
+          projId,
+        );
+      }
+      return res;
+    } catch (err) {
+      showError('LPOST // ERROR', err instanceof Error ? err.message : String(err));
+      return null;
+    }
+  }
+
+  // reorderVariants persists drag-and-drop variant display order in SQLite and records an Undo entry.
+  // Owner: Liliana Roksanne Diaz Maldonado
+  // Modified: 2026-12-01
+  async function reorderVariants(orderedIds: string[]): Promise<void> {
+    if (!activeProject.value) return;
+    const projId = activeProject.value.id;
+    const prevOrder = (activeProject.value.variants ?? []).map((v) => v.id);
+    try {
+      activeProject.value = await wailsBridge.reorderProjectVariants(projId, orderedIds);
+      midiSound.play('drop');
+      pushChange(
+        'variants',
+        'move',
+        'Reordenar Variantes',
+        async () => {
+          activeProject.value = await wailsBridge.reorderProjectVariants(projId, prevOrder);
+        },
+        projId,
+      );
+    } catch (err) {
+      showError('LPOST // ERROR', err instanceof Error ? err.message : String(err));
+    }
+  }
+
+  // copyApisToVariant clones one or more APIs into targetVariantId (empty = General).
+  // Owner: Liliana Roksanne Diaz Maldonado
+  // Modified: 2026-12-01
+  async function copyApisToVariant(apiIds: string[], targetVariantId: string): Promise<void> {
+    if (!activeProject.value || apiIds.length === 0) return;
+    const projId = activeProject.value.id;
+    const beforeIds = new Set(apiSummaries.value.map((a) => a.id));
+    try {
+      const next = await wailsBridge.copyAPIsToVariant(projId, apiIds, targetVariantId);
+      apiSummaries.value = next;
+      const createdIds = next.filter((a) => !beforeIds.has(a.id)).map((a) => a.id);
+      if (createdIds.length > 0) {
+        pushChange(
+          'apis',
+          'create',
+          `Copiar ${createdIds.length} API(s) a variante`,
+          async () => {
+            for (const id of createdIds) {
+              await wailsBridge.deleteAPI(projId, id);
+            }
+            await refreshActiveProjectEntities(activeApi.value?.id, activeFlow.value?.id, activeStress.value?.id);
+          },
+          projId,
+        );
+      }
+      midiSound.play('save');
+    } catch (err) {
+      showError('LPOST // ERROR', err instanceof Error ? err.message : String(err));
+    }
+  }
+
+  // moveApisToVariant reassigns one or more APIs to targetVariantId (empty = General).
+  // Owner: Liliana Roksanne Diaz Maldonado
+  // Modified: 2026-12-01
+  async function moveApisToVariant(apiIds: string[], targetVariantId: string): Promise<void> {
+    if (!activeProject.value || apiIds.length === 0) return;
+    const projId = activeProject.value.id;
+    const prevById = apiIds.map((id) => ({
+      id,
+      variant: apiSummaries.value.find((a) => a.id === id)?.variant ?? '',
+    }));
+    try {
+      apiSummaries.value = await wailsBridge.moveAPIsToVariant(projId, apiIds, targetVariantId);
+      if (activeApi.value && apiIds.includes(activeApi.value.id)) {
+        activeApi.value.variant = targetVariantId === '__general__' ? '' : targetVariantId;
+      }
+      pushChange(
+        'apis',
+        'move',
+        `Mover ${apiIds.length} API(s) de variante`,
+        async () => {
+          const groups = new Map<string, string[]>();
+          for (const item of prevById) {
+            const list = groups.get(item.variant) ?? [];
+            list.push(item.id);
+            groups.set(item.variant, list);
+          }
+          for (const [prevVar, ids] of groups.entries()) {
+            await wailsBridge.moveAPIsToVariant(projId, ids, prevVar || '__general__');
+          }
+          await refreshActiveProjectEntities(activeApi.value?.id, activeFlow.value?.id, activeStress.value?.id);
+        },
+        projId,
+      );
+      midiSound.play('drop');
     } catch (err) {
       showError('LPOST // ERROR', err instanceof Error ? err.message : String(err));
     }
@@ -665,6 +1363,9 @@ export const useWorkspaceStore = defineStore('workspace', () => {
       } else {
         activeStress.value = null;
       }
+      syncApiBaseline(activeApi.value);
+      syncFlowBaseline(activeFlow.value);
+      syncStressBaseline(activeStress.value);
     } finally {
       hydratingEntities = false;
     }
@@ -698,6 +1399,9 @@ export const useWorkspaceStore = defineStore('workspace', () => {
       unsubHttpLog = wailsBridge.onHttpLog((entry) => {
         httpLogs.value = [entry, ...httpLogs.value].slice(0, 100);
         selectedHttpLogId.value = entry.id;
+        if (entry.error || entry.statusCode === 0 || entry.statusCode >= 400) {
+          httpLogOpen.value = true;
+        }
       });
 
       try {
@@ -706,6 +1410,7 @@ export const useWorkspaceStore = defineStore('workspace', () => {
           ...defaultUIState(),
           ...parsed,
           selectedApiByProject: parsed.selectedApiByProject ?? {},
+          selectedVariantByProject: parsed.selectedVariantByProject ?? {},
           selectedFlowByProject: parsed.selectedFlowByProject ?? {},
           selectedStressByProject: parsed.selectedStressByProject ?? {},
           collapsedFoldersByProject: parsed.collapsedFoldersByProject ?? {},
@@ -941,6 +1646,7 @@ export const useWorkspaceStore = defineStore('workspace', () => {
     hydratingEntities = true;
     try {
       activeApi.value = await wailsBridge.getAPI(activeProject.value.id, apiID);
+      syncApiBaseline(activeApi.value);
       uiState.value.selectedApiByProject[activeProject.value.id] = apiID;
       await persistUIState();
     } catch (err) {
@@ -950,18 +1656,50 @@ export const useWorkspaceStore = defineStore('workspace', () => {
     }
   }
 
-  // createApi creates a new name-keyed API inside activeProject and selects it.
+  // createApi creates a new name-keyed API inside activeProject (scoped to the active variant if selected).
   // Owner: Liliana Roksanne Diaz Maldonado
   // Modified: 2026-12-01
-  async function createApi(name: string, folder: string, method: string, path: string): Promise<void> {
+  async function createApi(
+    name: string,
+    folder: string,
+    method: string,
+    path: string,
+    variantOverride?: string,
+  ): Promise<void> {
     if (!activeProject.value) return;
     errorMessage.value = '';
     try {
-      const created = await wailsBridge.createAPI(activeProject.value.id, name, folder, method, path);
+      const effectiveVariant =
+        variantOverride !== undefined
+          ? variantOverride === '__general__'
+            ? ''
+            : variantOverride
+          : activeVariantId.value && activeVariantId.value !== '__general__'
+            ? activeVariantId.value
+            : '';
+      const created = await wailsBridge.createAPIInVariant(
+        activeProject.value.id,
+        name,
+        folder,
+        effectiveVariant,
+        method,
+        path,
+      );
+      const projId = activeProject.value.id;
       activeApi.value = created;
-      uiState.value.selectedApiByProject[activeProject.value.id] = created.id;
+      uiState.value.selectedApiByProject[projId] = created.id;
       await refreshActiveProjectEntities(created.id, activeFlow.value?.id);
       await persistUIState();
+      pushChange(
+        'apis',
+        'create',
+        `Alta API '${created.name}'`,
+        async () => {
+          await wailsBridge.deleteAPI(projId, created.id);
+          await refreshActiveProjectEntities(undefined, activeFlow.value?.id, activeStress.value?.id);
+        },
+        projId,
+      );
     } catch (err) {
       const msg = err instanceof Error ? err.message : String(err);
       showError('LPOST // ERROR', msg);
@@ -969,7 +1707,7 @@ export const useWorkspaceStore = defineStore('workspace', () => {
     }
   }
 
-  // saveActiveApi persists the currently edited APIDefinition to SQLite.
+  // saveActiveApi persists the currently edited APIDefinition to SQLite and clears its pending-save flag.
   // Owner: Liliana Roksanne Diaz Maldonado
   // Modified: 2026-12-01
   async function saveActiveApi(): Promise<void> {
@@ -978,7 +1716,13 @@ export const useWorkspaceStore = defineStore('workspace', () => {
     errorMessage.value = '';
     try {
       const saved = await wailsBridge.saveAPI(activeApi.value);
-      activeApi.value = saved;
+      hydratingEntities = true;
+      try {
+        activeApi.value = saved;
+      } finally {
+        hydratingEntities = false;
+      }
+      delete dirtyApiDrafts.value[dirtyApiKey(saved.projectId, saved.id)];
       apiSummaries.value = await wailsBridge.listAPIs(saved.projectId);
     } catch (err) {
       const msg = err instanceof Error ? err.message : String(err);
@@ -989,17 +1733,111 @@ export const useWorkspaceStore = defineStore('workspace', () => {
     }
   }
 
+  // saveAllPendingChanges commits every dirty API draft, active flow, active stress profile, and UI state.
+  // Owner: Liliana Roksanne Diaz Maldonado
+  // Modified: 2026-12-01
+  async function saveAllPendingChanges(): Promise<number> {
+    savingApi.value = true;
+    let savedCount = 0;
+    try {
+      if (activeApi.value) {
+        dirtyApiDrafts.value[dirtyApiKey(activeApi.value.projectId, activeApi.value.id)] = JSON.parse(
+          JSON.stringify(activeApi.value),
+        );
+      }
+      const entries = Object.entries(dirtyApiDrafts.value);
+      for (const [key, draft] of entries) {
+        const saved = await wailsBridge.saveAPI(draft);
+        delete dirtyApiDrafts.value[key];
+        savedCount++;
+        if (activeApi.value && activeApi.value.id === saved.id && activeApi.value.projectId === saved.projectId) {
+          hydratingEntities = true;
+          try {
+            activeApi.value = saved;
+          } finally {
+            hydratingEntities = false;
+          }
+        }
+      }
+      if (activeProject.value) {
+        apiSummaries.value = await wailsBridge.listAPIs(activeProject.value.id);
+      }
+      if (activeFlow.value) {
+        await wailsBridge.saveFlow(activeFlow.value);
+      }
+      if (activeStress.value) {
+        await wailsBridge.saveStressProfile(activeStress.value);
+      }
+      await persistUIState();
+      return savedCount;
+    } finally {
+      savingApi.value = false;
+    }
+  }
+
+  // handleSaveShortcut processes Ctrl+S globally, prompting when >1 API has pending edits before saving all vs current.
+  // Owner: Liliana Roksanne Diaz Maldonado
+  // Modified: 2026-12-01
+  async function handleSaveShortcut(
+    title: string,
+    multiPromptFn: (count: number, names: string) => string,
+    saveAllLabel: string,
+    savedSingleLabel: string,
+    savedAllLabel: (count: number) => string,
+  ): Promise<void> {
+    if (activeApi.value && isApiDirty(activeApi.value.id)) {
+      dirtyApiDrafts.value[dirtyApiKey(activeApi.value.projectId, activeApi.value.id)] = JSON.parse(
+        JSON.stringify(activeApi.value),
+      );
+    }
+    const dirtyList = Object.values(dirtyApiDrafts.value);
+    if (dirtyList.length > 1) {
+      const names = dirtyList.map((d) => d.name || d.id).join(', ');
+      const saveAll = await askConfirm(title, multiPromptFn(dirtyList.length, names), saveAllLabel);
+      if (saveAll) {
+        const n = await saveAllPendingChanges();
+        midiSound.play('save');
+        lastSaveFlash.value = savedAllLabel(n);
+      } else {
+        if (activeApi.value) await saveActiveApi();
+        if (activeFlow.value) await wailsBridge.saveFlow(activeFlow.value);
+        if (activeStress.value) await wailsBridge.saveStressProfile(activeStress.value);
+        await persistUIState();
+        midiSound.play('save');
+        lastSaveFlash.value = savedSingleLabel;
+      }
+    } else {
+      await saveAllPendingChanges();
+      midiSound.play('save');
+      lastSaveFlash.value = savedSingleLabel;
+    }
+    setTimeout(() => {
+      lastSaveFlash.value = '';
+    }, 2000);
+  }
+
   // duplicateApi clones an API inside activeProject with a -copy suffix.
   // Owner: Liliana Roksanne Diaz Maldonado
   // Modified: 2026-12-01
   async function duplicateApi(apiID: string): Promise<void> {
     if (!activeProject.value) return;
+    const projId = activeProject.value.id;
     errorMessage.value = '';
     try {
-      const clone = await wailsBridge.duplicateAPI(activeProject.value.id, apiID);
-      uiState.value.selectedApiByProject[activeProject.value.id] = clone.id;
+      const clone = await wailsBridge.duplicateAPI(projId, apiID);
+      uiState.value.selectedApiByProject[projId] = clone.id;
       await refreshActiveProjectEntities(clone.id, activeFlow.value?.id);
       await persistUIState();
+      pushChange(
+        'apis',
+        'create',
+        `Duplicar API '${clone.name}'`,
+        async () => {
+          await wailsBridge.deleteAPI(projId, clone.id);
+          await refreshActiveProjectEntities(undefined, activeFlow.value?.id, activeStress.value?.id);
+        },
+        projId,
+      );
     } catch (err) {
       showError('LPOST // ERROR', err instanceof Error ? err.message : String(err));
     }
@@ -1010,60 +1848,175 @@ export const useWorkspaceStore = defineStore('workspace', () => {
   // Modified: 2026-12-01
   async function renameApi(oldID: string, newName: string): Promise<void> {
     if (!activeProject.value) return;
+    const projId = activeProject.value.id;
+    const oldName = apiSummaries.value.find((a) => a.id === oldID)?.name ?? oldID;
     errorMessage.value = '';
     try {
-      const renamed = await wailsBridge.renameAPI(activeProject.value.id, oldID, newName);
-      uiState.value.selectedApiByProject[activeProject.value.id] = renamed.id;
+      const renamed = await wailsBridge.renameAPI(projId, oldID, newName);
+      uiState.value.selectedApiByProject[projId] = renamed.id;
       await refreshActiveProjectEntities(renamed.id, activeFlow.value?.id);
       await persistUIState();
+      pushChange(
+        'apis',
+        'rename',
+        `Renombrar API '${oldName}' → '${renamed.name}'`,
+        async () => {
+          const reverted = await wailsBridge.renameAPI(projId, renamed.id, oldName);
+          uiState.value.selectedApiByProject[projId] = reverted.id;
+          await refreshActiveProjectEntities(reverted.id, activeFlow.value?.id, activeStress.value?.id);
+          await persistUIState();
+        },
+        projId,
+      );
     } catch (err) {
       showError('LPOST // ERROR', err instanceof Error ? err.message : String(err));
     }
   }
 
-  // deleteApi soft-deletes an API from activeProject.
+  // deleteApi soft-deletes an API from activeProject (capturing a full Undo snapshot).
   // Owner: Liliana Roksanne Diaz Maldonado
   // Modified: 2026-12-01
   async function deleteApi(apiID: string): Promise<void> {
+    await deleteApis([apiID]);
+  }
+
+  // deleteApis soft-deletes multiple APIs from activeProject in a single batch refresh (capturing full Undo snapshots).
+  // Owner: Liliana Roksanne Diaz Maldonado
+  // Modified: 2026-12-01
+  async function deleteApis(apiIDs: string[]): Promise<void> {
     if (!activeProject.value) return;
+    const uniqueIds = Array.from(new Set(apiIDs.map((id) => id.trim()).filter(Boolean)));
+    if (uniqueIds.length === 0) return;
+    const projId = activeProject.value.id;
     errorMessage.value = '';
     try {
-      await wailsBridge.deleteAPI(activeProject.value.id, apiID);
-      const nextKeep = activeApi.value?.id === apiID ? undefined : activeApi.value?.id;
+      const snapshots: APIDefinition[] = [];
+      for (const id of uniqueIds) {
+        try {
+          snapshots.push(await wailsBridge.getAPI(projId, id));
+        } catch {
+          // Ignore unreadable snapshot.
+        }
+      }
+      for (const id of uniqueIds) {
+        await wailsBridge.deleteAPI(projId, id);
+        delete dirtyApiDrafts.value[dirtyApiKey(projId, id)];
+      }
+      const deletedActive = !!activeApi.value && uniqueIds.includes(activeApi.value.id);
+      const nextKeep = deletedActive ? undefined : activeApi.value?.id;
       await refreshActiveProjectEntities(nextKeep, activeFlow.value?.id);
+
+      if (snapshots.length > 0) {
+        const label =
+          snapshots.length === 1
+            ? `Borrado API '${snapshots[0].name}'`
+            : `Borrado ${snapshots.length} APIs`;
+        pushChange(
+          'apis',
+          'delete',
+          label,
+          async () => {
+            for (const snap of snapshots) {
+              await wailsBridge.saveAPI(snap);
+            }
+            await refreshActiveProjectEntities(snapshots[0].id, activeFlow.value?.id, activeStress.value?.id);
+          },
+          projId,
+        );
+      }
     } catch (err) {
       showError('LPOST // ERROR', err instanceof Error ? err.message : String(err));
     }
+  }
+
+  // renameFolder updates the folder name for every API inside oldFolderName while preserving order and collapsed state.
+  // Owner: Liliana Roksanne Diaz Maldonado
+  // Modified: 2026-12-01
+  async function renameFolder(oldFolderName: string, newFolderName: string): Promise<void> {
+    if (!activeProject.value) return;
+    const projId = activeProject.value.id;
+    const fromName = oldFolderName.trim();
+    const toName = newFolderName.trim();
+    if (!fromName || !toName || fromName === toName) return;
+
+    const payload: APIOrderItem[] = apiSummaries.value.map((a) => ({
+      id: a.id,
+      folder: a.folder.trim() === fromName ? toName : a.folder.trim(),
+      sortOrder: a.sortOrder,
+    }));
+    await reorderProjectApis(payload);
+
+    const collapsed = uiState.value.collapsedFoldersByProject[projId];
+    if (collapsed && collapsed.includes(fromName)) {
+      uiState.value.collapsedFoldersByProject[projId] = collapsed.map((f) => (f === fromName ? toName : f));
+    }
+    const order = uiState.value.folderOrderByProject[projId];
+    if (order && order.includes(fromName)) {
+      uiState.value.folderOrderByProject[projId] = order.map((f) => (f === fromName ? toName : f));
+    }
+    await persistUIState();
   }
 
   // deleteFolder soft-deletes every API inside folderName for activeProject and cleans folder UI metadata.
   // Owner: Liliana Roksanne Diaz Maldonado
   // Modified: 2026-12-01
   async function deleteFolder(folderName: string): Promise<void> {
+    await deleteFolders([folderName]);
+  }
+
+  // deleteFolders soft-deletes all APIs across multiple named folders and cleans folder UI metadata (with full Undo snapshots).
+  // Owner: Liliana Roksanne Diaz Maldonado
+  // Modified: 2026-12-01
+  async function deleteFolders(folderNames: string[]): Promise<void> {
     if (!activeProject.value) return;
     const projId = activeProject.value.id;
-    const cleanFolder = folderName.trim();
-    if (!cleanFolder) return;
+    const targetFolders = new Set(folderNames.map((f) => f.trim()).filter(Boolean));
+    if (targetFolders.size === 0) return;
     errorMessage.value = '';
     try {
-      const targets = apiSummaries.value.filter((a) => a.folder.trim() === cleanFolder);
+      const targets = apiSummaries.value.filter((a) => targetFolders.has(a.folder.trim()));
+      const snapshots: APIDefinition[] = [];
+      for (const api of targets) {
+        try {
+          snapshots.push(await wailsBridge.getAPI(projId, api.id));
+        } catch {
+          // Ignore unreadable item.
+        }
+      }
       for (const api of targets) {
         await wailsBridge.deleteAPI(projId, api.id);
+        delete dirtyApiDrafts.value[dirtyApiKey(projId, api.id)];
       }
 
       const collapsed = uiState.value.collapsedFoldersByProject[projId];
       if (collapsed) {
-        uiState.value.collapsedFoldersByProject[projId] = collapsed.filter((f) => f !== cleanFolder);
+        uiState.value.collapsedFoldersByProject[projId] = collapsed.filter((f) => !targetFolders.has(f));
       }
       const order = uiState.value.folderOrderByProject[projId];
       if (order) {
-        uiState.value.folderOrderByProject[projId] = order.filter((f) => f !== cleanFolder);
+        uiState.value.folderOrderByProject[projId] = order.filter((f) => !targetFolders.has(f));
       }
 
       const deletedActive = targets.some((a) => a.id === activeApi.value?.id);
       const nextKeep = deletedActive ? undefined : activeApi.value?.id;
       await refreshActiveProjectEntities(nextKeep, activeFlow.value?.id);
       await persistUIState();
+
+      if (snapshots.length > 0) {
+        const folderList = Array.from(targetFolders).join(', ');
+        pushChange(
+          'apis',
+          'delete',
+          `Borrado carpeta(s) '${folderList}' (${snapshots.length} APIs)`,
+          async () => {
+            for (const snap of snapshots) {
+              await wailsBridge.saveAPI(snap);
+            }
+            await refreshActiveProjectEntities(snapshots[0].id, activeFlow.value?.id, activeStress.value?.id);
+          },
+          projId,
+        );
+      }
     } catch (err) {
       showError('LPOST // ERROR', err instanceof Error ? err.message : String(err));
     }
@@ -1123,6 +2076,18 @@ export const useWorkspaceStore = defineStore('workspace', () => {
     executionHistory.value = await wailsBridge.listExecutionHistory(activeProject.value.id, '', 60);
   }
 
+  // clearHistoryByScope deletes execution history strictly for one API or one Variant without affecting other variants.
+  // Owner: Liliana Roksanne Diaz Maldonado
+  // Modified: 2026-12-01
+  async function clearHistoryByScope(apiID = '', variantID = ''): Promise<void> {
+    if (!activeProject.value) return;
+    await wailsBridge.deleteExecutionHistoryByScope(activeProject.value.id, apiID, variantID);
+    executionHistory.value = await wailsBridge.listExecutionHistory(activeProject.value.id, '', 60);
+    if (apiID && lastRun.value?.apiId === apiID) {
+      lastRun.value = null;
+    }
+  }
+
   // selectFlow saves pending edits on the current flow before lazily loading flowID.
   // Owner: Liliana Roksanne Diaz Maldonado
   // Modified: 2026-12-01
@@ -1135,6 +2100,7 @@ export const useWorkspaceStore = defineStore('workspace', () => {
     hydratingEntities = true;
     try {
       activeFlow.value = await wailsBridge.getFlow(activeProject.value.id, flowID);
+      syncFlowBaseline(activeFlow.value);
       uiState.value.selectedFlowByProject[activeProject.value.id] = flowID;
       lastFlowRun.value = null;
       lastFlowBatch.value = null;
@@ -1146,18 +2112,42 @@ export const useWorkspaceStore = defineStore('workspace', () => {
     }
   }
 
-  // createFlow creates a new visual workflow inside activeProject and selects it.
+  // createFlow creates a new visual workflow inside activeProject (scoped to the active variant if selected).
   // Owner: Liliana Roksanne Diaz Maldonado
   // Modified: 2026-12-01
-  async function createFlow(name: string, description = ''): Promise<void> {
+  async function createFlow(name: string, description = '', variantOverride?: string): Promise<void> {
     if (!activeProject.value) return;
     errorMessage.value = '';
     try {
-      const created = await wailsBridge.createFlow(activeProject.value.id, name, description);
+      const effectiveVariant =
+        variantOverride !== undefined
+          ? variantOverride === '__general__'
+            ? ''
+            : variantOverride
+          : activeVariantId.value && activeVariantId.value !== '__general__'
+            ? activeVariantId.value
+            : '';
+      const projId = activeProject.value.id;
+      const created = await wailsBridge.createFlowInVariant(
+        projId,
+        name,
+        description,
+        effectiveVariant,
+      );
       activeFlow.value = created;
-      uiState.value.selectedFlowByProject[activeProject.value.id] = created.id;
+      uiState.value.selectedFlowByProject[projId] = created.id;
       await refreshActiveProjectEntities(activeApi.value?.id, created.id);
       await persistUIState();
+      pushChange(
+        'flows',
+        'create',
+        `Alta Flujo QA '${created.name}'`,
+        async () => {
+          await wailsBridge.deleteFlow(projId, created.id);
+          await refreshActiveProjectEntities(activeApi.value?.id, undefined, activeStress.value?.id);
+        },
+        projId,
+      );
     } catch (err) {
       const msg = err instanceof Error ? err.message : String(err);
       showError('LPOST // ERROR', msg);
@@ -1190,27 +2180,61 @@ export const useWorkspaceStore = defineStore('workspace', () => {
   // Modified: 2026-12-01
   async function renameFlow(oldID: string, newName: string): Promise<void> {
     if (!activeProject.value) return;
+    const projId = activeProject.value.id;
+    const oldName = flowSummaries.value.find((f) => f.id === oldID)?.name ?? oldID;
     errorMessage.value = '';
     try {
-      const renamed = await wailsBridge.renameFlow(activeProject.value.id, oldID, newName);
-      uiState.value.selectedFlowByProject[activeProject.value.id] = renamed.id;
+      const renamed = await wailsBridge.renameFlow(projId, oldID, newName);
+      uiState.value.selectedFlowByProject[projId] = renamed.id;
       await refreshActiveProjectEntities(activeApi.value?.id, renamed.id);
       await persistUIState();
+      pushChange(
+        'flows',
+        'rename',
+        `Renombrar Flujo '${oldName}' → '${renamed.name}'`,
+        async () => {
+          const reverted = await wailsBridge.renameFlow(projId, renamed.id, oldName);
+          uiState.value.selectedFlowByProject[projId] = reverted.id;
+          await refreshActiveProjectEntities(activeApi.value?.id, reverted.id, activeStress.value?.id);
+          await persistUIState();
+        },
+        projId,
+      );
     } catch (err) {
       showError('LPOST // ERROR', err instanceof Error ? err.message : String(err));
     }
   }
 
-  // deleteFlow soft-deletes a workflow from SQLite.
+  // deleteFlow soft-deletes a workflow from SQLite (capturing a full Undo snapshot).
   // Owner: Liliana Roksanne Diaz Maldonado
   // Modified: 2026-12-01
   async function deleteFlow(flowID: string): Promise<void> {
     if (!activeProject.value) return;
+    const projId = activeProject.value.id;
     errorMessage.value = '';
     try {
-      await wailsBridge.deleteFlow(activeProject.value.id, flowID);
+      let snapshot: FlowDefinition | null = null;
+      try {
+        snapshot = await wailsBridge.getFlow(projId, flowID);
+      } catch {
+        // Ignore if unreadable.
+      }
+      await wailsBridge.deleteFlow(projId, flowID);
       const nextKeep = activeFlow.value?.id === flowID ? undefined : activeFlow.value?.id;
       await refreshActiveProjectEntities(activeApi.value?.id, nextKeep);
+      if (snapshot) {
+        const snap = snapshot;
+        pushChange(
+          'flows',
+          'delete',
+          `Borrado Flujo QA '${snap.name}'`,
+          async () => {
+            await wailsBridge.saveFlow(snap);
+            await refreshActiveProjectEntities(activeApi.value?.id, snap.id, activeStress.value?.id);
+          },
+          projId,
+        );
+      }
     } catch (err) {
       showError('LPOST // ERROR', err instanceof Error ? err.message : String(err));
     }
@@ -1279,6 +2303,7 @@ export const useWorkspaceStore = defineStore('workspace', () => {
     hydratingEntities = true;
     try {
       activeStress.value = await wailsBridge.getStressProfile(activeProject.value.id, profileID);
+      syncStressBaseline(activeStress.value);
       uiState.value.selectedStressByProject[activeProject.value.id] = profileID;
       await persistUIState();
     } catch (err) {
@@ -1288,26 +2313,80 @@ export const useWorkspaceStore = defineStore('workspace', () => {
     }
   }
 
-  // createStressProfile creates a new stress profile inside activeProject and activates it.
+  // createStressProfile creates a new stress profile inside activeProject (scoped to active variant if selected).
   // Owner: Liliana Roksanne Diaz Maldonado
   // Modified: 2026-12-01
-  async function createStressProfile(name: string, targetType = 'api', targetID = ''): Promise<void> {
+  async function createStressProfile(
+    name: string,
+    targetType = 'api',
+    targetID = '',
+    variantOverride?: string,
+  ): Promise<void> {
     if (!activeProject.value) return;
-    const defaultTarget = targetID || (targetType === 'flow' ? flowSummaries.value[0]?.id ?? '' : apiSummaries.value[0]?.id ?? '');
-    const created = await wailsBridge.createStressProfile(activeProject.value.id, name, targetType, defaultTarget);
-    uiState.value.selectedStressByProject[activeProject.value.id] = created.id;
+    const effectiveVariant =
+      variantOverride !== undefined
+        ? variantOverride === '__general__'
+          ? ''
+          : variantOverride
+        : activeVariantId.value && activeVariantId.value !== '__general__'
+          ? activeVariantId.value
+          : '';
+    const defaultTarget =
+      targetID ||
+      (targetType === 'flow'
+        ? filteredFlowSummaries.value[0]?.id ?? flowSummaries.value[0]?.id ?? ''
+        : filteredApiSummaries.value[0]?.id ?? apiSummaries.value[0]?.id ?? '');
+    const projId = activeProject.value.id;
+    const created = await wailsBridge.createStressProfileInVariant(
+      projId,
+      name,
+      targetType,
+      defaultTarget,
+      effectiveVariant,
+    );
+    uiState.value.selectedStressByProject[projId] = created.id;
     await refreshActiveProjectEntities(activeApi.value?.id, activeFlow.value?.id, created.id);
     await persistUIState();
+    pushChange(
+      'stress',
+      'create',
+      `Alta Perfil Estrés '${created.name}'`,
+      async () => {
+        await wailsBridge.deleteStressProfile(projId, created.id);
+        await refreshActiveProjectEntities(activeApi.value?.id, activeFlow.value?.id, undefined);
+      },
+      projId,
+    );
   }
 
-  // deleteStressProfile soft-deletes a stress profile from activeProject.
+  // deleteStressProfile soft-deletes a stress profile from activeProject (capturing a full Undo snapshot).
   // Owner: Liliana Roksanne Diaz Maldonado
   // Modified: 2026-12-01
   async function deleteStressProfile(profileID: string): Promise<void> {
     if (!activeProject.value) return;
-    await wailsBridge.deleteStressProfile(activeProject.value.id, profileID);
+    const projId = activeProject.value.id;
+    let snapshot: StressProfile | null = null;
+    try {
+      snapshot = await wailsBridge.getStressProfile(projId, profileID);
+    } catch {
+      // Ignore if unreadable.
+    }
+    await wailsBridge.deleteStressProfile(projId, profileID);
     const keepStress = activeStress.value?.id === profileID ? undefined : activeStress.value?.id;
     await refreshActiveProjectEntities(activeApi.value?.id, activeFlow.value?.id, keepStress);
+    if (snapshot) {
+      const snap = snapshot;
+      pushChange(
+        'stress',
+        'delete',
+        `Borrado Perfil Estrés '${snap.name}'`,
+        async () => {
+          await wailsBridge.saveStressProfile(snap);
+          await refreshActiveProjectEntities(activeApi.value?.id, activeFlow.value?.id, snap.id);
+        },
+        projId,
+      );
+    }
   }
 
   // executeActiveStress runs the active stress profile in Go goroutines while streaming live metrics.
@@ -1657,6 +2736,11 @@ export const useWorkspaceStore = defineStore('workspace', () => {
     executionHistory,
     executing,
     savingApi,
+    dirtyApiCount,
+    isApiDirty,
+    lastSaveFlash,
+    saveAllPendingChanges,
+    handleSaveShortcut,
     flowSummaries,
     activeFlow,
     lastFlowRun,
@@ -1678,7 +2762,15 @@ export const useWorkspaceStore = defineStore('workspace', () => {
     showAboutModal,
     showBootstrapModal,
     showDriveBackupModal,
+    showChangeHistoryModal,
+    showVariablePoolsModal,
     showSettingsTab,
+    changeHistory,
+    activeProjectChangeHistory,
+    undoableChangeCount,
+    undoChangeById,
+    undoLastChangeForSection,
+    clearChangeHistory,
     sidebarCollapsed,
     editorExpanded,
     openSettingsTab,
@@ -1715,6 +2807,26 @@ export const useWorkspaceStore = defineStore('workspace', () => {
     toggleMidiSound,
     loadDashboardAnalytics,
     saveProjectGlobalAuth,
+    projectVariants,
+    activeVariantId,
+    activeVariant,
+    filteredApiSummaries,
+    filteredFlowSummaries,
+    filteredStressSummaries,
+    getVariantById,
+    selectVariant,
+    saveVariant,
+    saveVariantNotes,
+    deleteVariant,
+    reorderVariants,
+    projectPools,
+    availablePoolsForVariant,
+    getPoolById,
+    saveVariablePool,
+    deleteVariablePool,
+    propagateVariablePool,
+    copyApisToVariant,
+    moveApisToVariant,
     copyApiDefinition,
     pasteCopiedApi,
     copySchemaFieldsToTarget,
@@ -1733,10 +2845,14 @@ export const useWorkspaceStore = defineStore('workspace', () => {
     duplicateApi,
     renameApi,
     deleteApi,
+    deleteApis,
+    renameFolder,
     deleteFolder,
+    deleteFolders,
     executeActiveApi,
     restoreHistoryRun,
     clearHistory,
+    clearHistoryByScope,
     selectFlow,
     createFlow,
     saveActiveFlow,

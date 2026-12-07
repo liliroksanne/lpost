@@ -778,6 +778,95 @@ func (a *AppController) SaveProjectGlobalAuth(projectID string, auth models.Auth
 	return a.projectService.SaveGlobalAuth(projectID, auth)
 }
 
+// SaveProjectVariant creates or updates a named project Variant with notes and optional API cloning from another variant.
+// Owner: Liliana Roksanne Diaz Maldonado
+// Modified: 2026-12-01
+func (a *AppController) SaveProjectVariant(
+	projectID string,
+	variant models.ProjectVariant,
+	copyFromVariantID string,
+	copyNotes bool,
+) (*models.Project, error) {
+	return a.projectService.SaveVariant(projectID, variant, copyFromVariantID, copyNotes)
+}
+
+// DeleteProjectVariant deletes a named variant and optionally soft-deletes or unlinks its member APIs.
+// Owner: Liliana Roksanne Diaz Maldonado
+// Modified: 2026-12-01
+func (a *AppController) DeleteProjectVariant(projectID, variantID string, deleteAPIs bool) (*models.Project, error) {
+	return a.projectService.DeleteVariant(projectID, variantID, deleteAPIs)
+}
+
+// CopyAPIsToVariant clones selected APIs into targetVariantID (empty string = General) with unique IDs.
+// Owner: Liliana Roksanne Diaz Maldonado
+// Modified: 2026-12-01
+func (a *AppController) CopyAPIsToVariant(projectID string, apiIDs []string, targetVariantID string) ([]models.APISummary, error) {
+	return a.projectService.CopyAPIsToVariant(projectID, apiIDs, targetVariantID)
+}
+
+// MoveAPIsToVariant reassigns selected APIs to targetVariantID (empty string = General).
+// Owner: Liliana Roksanne Diaz Maldonado
+// Modified: 2026-12-01
+func (a *AppController) MoveAPIsToVariant(projectID string, apiIDs []string, targetVariantID string) ([]models.APISummary, error) {
+	return a.projectService.MoveAPIsToVariant(projectID, apiIDs, targetVariantID)
+}
+
+// ReorderProjectVariants persists drag-and-drop ordering of project variants in SQLite.
+// Owner: Liliana Roksanne Diaz Maldonado
+// Modified: 2026-12-01
+func (a *AppController) ReorderProjectVariants(projectID string, orderedIDs []string) (*models.Project, error) {
+	return a.projectService.ReorderVariants(projectID, orderedIDs)
+}
+
+// SaveVariablePool creates or updates a global or variant-local VariablePool in projectID.
+// Owner: Liliana Roksanne Diaz Maldonado
+// Modified: 2026-12-01
+func (a *AppController) SaveVariablePool(projectID string, pool models.VariablePool) (*models.Project, error) {
+	return a.projectService.SaveVariablePool(projectID, pool)
+}
+
+// DeleteVariablePool removes a VariablePool from projectID.
+// Owner: Liliana Roksanne Diaz Maldonado
+// Modified: 2026-12-01
+func (a *AppController) DeleteVariablePool(projectID, poolID string) (*models.Project, error) {
+	return a.projectService.DeleteVariablePool(projectID, poolID)
+}
+
+// PropagateVariablePool updates a VariablePool's active value and writes it across all consuming APIs.
+// Owner: Liliana Roksanne Diaz Maldonado
+// Modified: 2026-12-01
+func (a *AppController) PropagateVariablePool(projectID, poolID, activeValue string) (*models.PoolPropagationResult, error) {
+	return a.projectService.PropagateVariablePool(projectID, poolID, activeValue)
+}
+
+// DeleteExecutionHistoryByScope clears execution history strictly for one API or one Variant without affecting other variants.
+// Owner: Liliana Roksanne Diaz Maldonado
+// Modified: 2026-12-01
+func (a *AppController) DeleteExecutionHistoryByScope(projectID, apiID, variantID string) error {
+	return a.apiService.DeleteHistoryByScope(projectID, apiID, variantID)
+}
+
+// CreateAPIInVariant creates a new API scoped to an optional project variant.
+// Owner: Liliana Roksanne Diaz Maldonado
+// Modified: 2026-12-01
+func (a *AppController) CreateAPIInVariant(projectID, name, folder, variant, method, path string) (*models.APIDefinition, error) {
+	return a.apiService.CreateAPIWithVariant(projectID, name, folder, variant, method, path)
+}
+
+// CreateFlowInVariant creates a new QA automated workflow scoped to an optional project variant.
+// Owner: Liliana Roksanne Diaz Maldonado
+// Modified: 2026-12-01
+func (a *AppController) CreateFlowInVariant(projectID, name, description, variant string) (*models.FlowDefinition, error) {
+	return a.flowService.CreateFlowWithVariant(projectID, name, description, variant)
+}
+
+// CreateStressProfileInVariant creates a new concurrent stress profile scoped to an optional project variant.
+// Owner: Liliana Roksanne Diaz Maldonado
+// Modified: 2026-12-01
+func (a *AppController) CreateStressProfileInVariant(projectID, name, targetType, targetID, variant string) (*models.StressProfile, error) {
+	return a.stressService.CreateProfileWithVariant(projectID, name, targetType, targetID, variant)
+}
+
 // OpenExternalURL opens a safe HTTP/HTTPS documentation or cloud console URL in the user's default browser.
 // Owner: Liliana Roksanne Diaz Maldonado
 // Modified: 2026-12-01

@@ -67,6 +67,7 @@ type BatchScenarioRow struct {
 type FlowSummary struct {
 	ID         string `json:"id"`
 	ProjectID  string `json:"projectId"`
+	Variant    string `json:"variant,omitempty"`
 	Name       string `json:"name"`
 	BlockCount int    `json:"blockCount"`
 	UpdatedAt  string `json:"updatedAt"`
@@ -78,6 +79,7 @@ type FlowSummary struct {
 type FlowDefinition struct {
 	ID             string             `json:"id"`
 	ProjectID      string             `json:"projectId"`
+	Variant        string             `json:"variant,omitempty"`
 	Name           string             `json:"name"`
 	Description    string             `json:"description"`
 	InputParams    []FlowInputParam   `json:"inputParams"`

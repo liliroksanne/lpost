@@ -89,6 +89,8 @@ func (d *Database) migrate() error {
 			custom_base_url TEXT NOT NULL DEFAULT '',
 			variables_json TEXT NOT NULL DEFAULT '{}',
 			global_auth_json TEXT NOT NULL DEFAULT '{"type":"none"}',
+			variants_json TEXT NOT NULL DEFAULT '[]',
+			pools_json TEXT NOT NULL DEFAULT '[]',
 			sort_order INTEGER NOT NULL DEFAULT 0,
 			is_open INTEGER NOT NULL DEFAULT 1,
 			created_at TEXT NOT NULL,
@@ -122,6 +124,7 @@ func (d *Database) migrate() error {
 			project_id TEXT NOT NULL,
 			id TEXT NOT NULL,
 			folder TEXT NOT NULL DEFAULT '',
+			variant TEXT NOT NULL DEFAULT '',
 			name TEXT NOT NULL,
 			description TEXT NOT NULL DEFAULT '',
 			method TEXT NOT NULL DEFAULT 'GET',
@@ -130,6 +133,7 @@ func (d *Database) migrate() error {
 			headers_json TEXT NOT NULL DEFAULT '[]',
 			raw_body TEXT NOT NULL DEFAULT '',
 			schema_json TEXT NOT NULL DEFAULT '[]',
+			response_view_json TEXT NOT NULL DEFAULT '{}',
 			auth_json TEXT NOT NULL DEFAULT '{"type":"none"}',
 			assertions_json TEXT NOT NULL DEFAULT '[]',
 			sort_order INTEGER NOT NULL DEFAULT 0,
@@ -168,6 +172,7 @@ func (d *Database) migrate() error {
 		`CREATE TABLE IF NOT EXISTS flows (
 			project_id TEXT NOT NULL,
 			id TEXT NOT NULL,
+			variant TEXT NOT NULL DEFAULT '',
 			name TEXT NOT NULL,
 			description TEXT NOT NULL DEFAULT '',
 			input_params_json TEXT NOT NULL DEFAULT '[]',
@@ -184,6 +189,7 @@ func (d *Database) migrate() error {
 		`CREATE TABLE IF NOT EXISTS stress_profiles (
 			project_id TEXT NOT NULL,
 			id TEXT NOT NULL,
+			variant TEXT NOT NULL DEFAULT '',
 			name TEXT NOT NULL,
 			description TEXT NOT NULL DEFAULT '',
 			target_type TEXT NOT NULL DEFAULT 'api',
@@ -211,7 +217,13 @@ func (d *Database) migrate() error {
 			return fmt.Errorf("execute migration statement: %w", err)
 		}
 	}
-	// Non-destructive column migration for existing SQLite databases created prior to Project.GlobalAuth.
+	// Non-destructive column migrations for existing SQLite databases.
 	_, _ = d.DB.Exec(`ALTER TABLE projects ADD COLUMN global_auth_json TEXT NOT NULL DEFAULT '{"type":"none"}';`)
+	_, _ = d.DB.Exec(`ALTER TABLE projects ADD COLUMN variants_json TEXT NOT NULL DEFAULT '[]';`)
+	_, _ = d.DB.Exec(`ALTER TABLE projects ADD COLUMN pools_json TEXT NOT NULL DEFAULT '[]';`)
+	_, _ = d.DB.Exec(`ALTER TABLE apis ADD COLUMN response_view_json TEXT NOT NULL DEFAULT '{}';`)
+	_, _ = d.DB.Exec(`ALTER TABLE apis ADD COLUMN variant TEXT NOT NULL DEFAULT '';`)
+	_, _ = d.DB.Exec(`ALTER TABLE flows ADD COLUMN variant TEXT NOT NULL DEFAULT '';`)
+	_, _ = d.DB.Exec(`ALTER TABLE stress_profiles ADD COLUMN variant TEXT NOT NULL DEFAULT '';`)
 	return nil
 }

@@ -554,3 +554,320 @@ func TestCloudSyncConflictDetectionAndResolution(t *testing.T) {
 		t.Fatalf("expected Android API downloaded into Device A after remote resolution: %v", err)
 	}
 }
+
+// TestPostPostmanParityHeadersAndBOM verifies POST strips BOM/Postman placeholders, computes exact Content-Length, and auto-injects Content-Type: application/json.
+// Owner: Liliana Roksanne Diaz Maldonado
+// Modified: 2026-12-01
+func TestPostPostmanParityHeadersAndBOM(t *testing.T) {
+	dir := t.TempDir()
+	db, err := repositories.OpenDatabase(filepath.Join(dir, "lpost.db"))
+	if err != nil {
+		t.Fatalf("OpenDatabase: %v", err)
+	}
+	defer func() { _ = db.Close() }()
+
+	logger := services.NewLoggerService(dir)
+	projRepo := repositories.NewProjectRepository(db.DB)
+	apiRepo := repositories.NewAPIRepository(db.DB)
+	projSvc := services.NewProjectService(projRepo, logger)
+	projSvc.AttachAPIRepository(apiRepo)
+	apiSvc := services.NewAPIService(apiRepo, projRepo, projSvc, services.NewAuthService(), logger)
+
+	var gotMethod, gotCT, gotBody string
+	var gotLen int64
+	apiSvc.SetHTTPClient(&http.Client{
+		Transport: handlerRoundTripper{
+			handler: http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) {
+				gotMethod = r.Method
+				gotCT = r.Header.Get("Content-Type")
+				gotLen = r.ContentLength
+				b, _ := io.ReadAll(r.Body)
+				gotBody = string(b)
+				w.Header().Set("Content-Type", "application/json")
+				w.WriteHeader(http.StatusOK)
+				_, _ = io.WriteString(w, `{"ok":true}`)
+			}),
+		},
+	})
+
+	if _, err := projSvc.CreateProject("Post Parity", "", "https://switch.local"); err != nil {
+		t.Fatalf("CreateProject: %v", err)
+	}
+	apiDef, err := apiSvc.CreateAPI("post-parity", "Send Tx", "", "POST", "/transactions/send")
+	if err != nil {
+		t.Fatalf("CreateAPI: %v", err)
+	}
+	apiDef.RawBody = "\uFEFF{\"amount\":\"000000035000\",\"rrn\":\"777777777777\"}"
+	apiDef.Headers = []models.KeyValueItem{
+		{Key: "Content-Length", Value: "<calculated when request is sent>", Enabled: true},
+		{Key: "Host", Value: "<calculated when request is sent>", Enabled: true},
+		{Key: "Accept-Encoding", Value: "gzip, deflate, br", Enabled: true},
+		{Key: "Content-Type", Value: "", Enabled: true},
+	}
+	if _, err := apiSvc.SaveAPI(*apiDef); err != nil {
+		t.Fatalf("SaveAPI: %v", err)
+	}
+
+	rec, err := apiSvc.ExecuteAPI("post-parity", apiDef.ID, "", "")
+	if err != nil {
+		t.Fatalf("ExecuteAPI: %v", err)
+	}
+	expectedBody := `{"amount":"000000035000","rrn":"777777777777"}`
+	if rec.StatusCode != 200 || gotMethod != "POST" || gotCT != "application/json" || gotBody != expectedBody || gotLen != int64(len(expectedBody)) {
+		t.Fatalf("POST parity mismatch: status=%d method=%q ct=%q len=%d body=%q", rec.StatusCode, gotMethod, gotCT, gotLen, gotBody)
+	}
+
+	// Verify HTTPWireLog callback captures diagnostics on 417/4xx server responses.
+	var capturedLog models.HTTPWireLog
+	apiSvc.SetHTTPWireLogCallback(func(entry models.HTTPWireLog) {
+		capturedLog = entry
+	})
+	apiSvc.SetHTTPClient(&http.Client{
+		Transport: handlerRoundTripper{
+			handler: http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) {
+				w.Header().Set("Content-Type", "text/plain")
+				w.WriteHeader(http.StatusExpectationFailed)
+				_, _ = io.WriteString(w, "ERROR PARSING 01")
+			}),
+		},
+	})
+	errRec, err := apiSvc.ExecuteAPI("post-parity", apiDef.ID, "", "")
+	if err != nil {
+		t.Fatalf("ExecuteAPI 417: %v", err)
+	}
+	if errRec.StatusCode != 417 || capturedLog.StatusCode != 417 || len(capturedLog.Warnings) == 0 {
+		t.Fatalf("expected HTTPWireLog with diagnostics for 417, got rec=%+v log=%+v", errRec, capturedLog)
+	}
+}
+
+// TestProjectVariantsCloneNotesAndExport verifies Variant creation, cloning APIs & notes from existing variants, copying/moving APIs, lpost.project export/import, and safe deletion.
+// Owner: Liliana Roksanne Diaz Maldonado
+// Modified: 2026-12-01
+func TestProjectVariantsCloneNotesAndExport(t *testing.T) {
+	dir := t.TempDir()
+	db, err := repositories.OpenDatabase(filepath.Join(dir, "lpost.db"))
+	if err != nil {
+		t.Fatalf("OpenDatabase: %v", err)
+	}
+	defer func() { _ = db.Close() }()
+
+	logger := services.NewLoggerService(dir)
+	projRepo := repositories.NewProjectRepository(db.DB)
+	apiRepo := repositories.NewAPIRepository(db.DB)
+	flowRepo := repositories.NewFlowRepository(db.DB)
+	stressRepo := repositories.NewStressRepository(db.DB)
+	projSvc := services.NewProjectService(projRepo, logger)
+	projSvc.AttachAPIRepository(apiRepo)
+	projSvc.AttachFlowRepository(flowRepo)
+	projSvc.AttachStressRepository(stressRepo)
+	apiSvc := services.NewAPIService(apiRepo, projRepo, projSvc, services.NewAuthService(), logger)
+	flowSvc := services.NewFlowService(flowRepo, apiRepo, projRepo, apiSvc, logger)
+	stressSvc := services.NewStressService(stressRepo, apiRepo, flowRepo, projRepo, apiSvc, flowSvc, logger)
+
+	_, err = projSvc.CreateProject("Switch Pagos", "Multi-host", "https://switch.local")
+	if err != nil {
+		t.Fatalf("CreateProject: %v", err)
+	}
+
+	// Create variant Prosa with notes, 2 APIs, 1 QA Flow, and 1 Stress Profile.
+	proj, err := projSvc.SaveVariant("switch-pagos", models.ProjectVariant{
+		Name:  "Prosa",
+		Notes: "Host Prosa DUKPT - Afiliacion 0000001",
+		Color: "#A90B6A",
+	}, "", false)
+	if err != nil || len(proj.Variants) != 1 || proj.Variants[0].ID != "prosa" {
+		t.Fatalf("SaveVariant Prosa failed: proj=%+v err=%v", proj, err)
+	}
+
+	sendApi, err := apiSvc.CreateAPIWithVariant("switch-pagos", "Send Transaction", "Transactions", "prosa", "POST", "/transactions/send")
+	if err != nil {
+		t.Fatalf("CreateAPIWithVariant 1: %v", err)
+	}
+	if _, err := apiSvc.CreateAPIWithVariant("switch-pagos", "Key Load", "Keys", "prosa", "POST", "/keys/load"); err != nil {
+		t.Fatalf("CreateAPIWithVariant 2: %v", err)
+	}
+	prosaFlow, err := flowSvc.CreateFlowWithVariant("switch-pagos", "Pago Completo", "QA Prosa", "prosa")
+	if err != nil {
+		t.Fatalf("CreateFlowWithVariant: %v", err)
+	}
+	prosaFlow.Blocks = []models.FlowBlock{
+		{ID: "blk-1", Type: "api", Label: "Send", Enabled: true, APIID: sendApi.ID},
+	}
+	if _, err := flowSvc.SaveFlow(*prosaFlow); err != nil {
+		t.Fatalf("SaveFlow: %v", err)
+	}
+	if _, err := stressSvc.CreateProfileWithVariant("switch-pagos", "Pico Prosa", "flow", prosaFlow.ID, "prosa"); err != nil {
+		t.Fatalf("CreateProfileWithVariant: %v", err)
+	}
+
+	// Create variant EVO by cloning Prosa's APIs, QA Flows (with remapped API IDs), Stress Profiles, and notes.
+	proj, err = projSvc.SaveVariant("switch-pagos", models.ProjectVariant{
+		Name:  "EVO",
+		Color: "#0E6F8C",
+	}, "prosa", true)
+	if err != nil || len(proj.Variants) != 2 {
+		t.Fatalf("SaveVariant EVO clone failed: proj=%+v err=%v", proj, err)
+	}
+	if proj.Variants[1].Notes != "Host Prosa DUKPT - Afiliacion 0000001" {
+		t.Fatalf("expected EVO to copy Prosa notes, got %q", proj.Variants[1].Notes)
+	}
+
+	apis, err := apiSvc.ListAPIs("switch-pagos")
+	if err != nil || len(apis) != 4 {
+		t.Fatalf("expected 4 total APIs (2 Prosa + 2 cloned EVO), got %d err=%v", len(apis), err)
+	}
+	evoCount := 0
+	var evoSendApiID string
+	for _, a := range apis {
+		if a.Variant == "evo" {
+			evoCount++
+			if a.Name == "Send Transaction" {
+				evoSendApiID = a.ID
+			}
+		}
+	}
+	if evoCount != 2 || evoSendApiID == "" {
+		t.Fatalf("expected 2 APIs in evo variant including Send Transaction, got %d (%q)", evoCount, evoSendApiID)
+	}
+
+	flows, err := flowSvc.ListFlows("switch-pagos")
+	if err != nil || len(flows) != 2 {
+		t.Fatalf("expected 2 flows (Prosa + cloned EVO), got %d err=%v", len(flows), err)
+	}
+	var evoFlowID string
+	for _, fl := range flows {
+		if fl.Variant == "evo" {
+			evoFlowID = fl.ID
+			full, _ := flowSvc.GetFlow("switch-pagos", fl.ID)
+			if len(full.Blocks) != 1 || full.Blocks[0].APIID != evoSendApiID {
+				t.Fatalf("expected cloned EVO flow block to remap APIID to %q, got %+v", evoSendApiID, full.Blocks)
+			}
+		}
+	}
+	if evoFlowID == "" {
+		t.Fatalf("expected cloned EVO flow")
+	}
+
+	stresses, err := stressSvc.ListProfiles("switch-pagos")
+	if err != nil || len(stresses) != 2 {
+		t.Fatalf("expected 2 stress profiles (Prosa + cloned EVO), got %d err=%v", len(stresses), err)
+	}
+	foundEvoStress := false
+	for _, sp := range stresses {
+		if sp.Variant == "evo" && sp.TargetID == evoFlowID {
+			foundEvoStress = true
+		}
+	}
+	if !foundEvoStress {
+		t.Fatalf("expected cloned EVO stress profile targeting %q, got %+v", evoFlowID, stresses)
+	}
+
+	// Verify export/import preserves variants, notes, and API variant links.
+	rawExport, err := projSvc.ExportProjectJSON("switch-pagos")
+	if err != nil {
+		t.Fatalf("ExportProjectJSON: %v", err)
+	}
+	imp, err := projSvc.ImportProjectJSON(rawExport, models.ImportModeCopy)
+	if err != nil || len(imp.Project.Variants) != 2 {
+		t.Fatalf("ImportProjectJSON copy failed: imp=%+v err=%v", imp, err)
+	}
+
+	// Delete EVO keeping APIs in General (deleteAPIs = false).
+	proj, err = projSvc.DeleteVariant("switch-pagos", "evo", false)
+	if err != nil || len(proj.Variants) != 1 {
+		t.Fatalf("DeleteVariant keep APIs failed: proj=%+v err=%v", proj, err)
+	}
+	apisAfter, _ := apiSvc.ListAPIs("switch-pagos")
+	if len(apisAfter) != 4 {
+		t.Fatalf("expected 4 APIs preserved when deleteAPIs=false, got %d", len(apisAfter))
+	}
+}
+
+// TestVariablePoolsPropagationAndScopedHistoryDeletion verifies global vs variant-local Variable Pools propagation/execution and variant-safe history clearing.
+// Owner: Liliana Roksanne Diaz Maldonado
+// Modified: 2026-12-01
+func TestVariablePoolsPropagationAndScopedHistoryDeletion(t *testing.T) {
+	dir := t.TempDir()
+	db, err := repositories.OpenDatabase(filepath.Join(dir, "lpost.db"))
+	if err != nil {
+		t.Fatalf("OpenDatabase: %v", err)
+	}
+	defer func() { _ = db.Close() }()
+
+	logger := services.NewLoggerService(dir)
+	projRepo := repositories.NewProjectRepository(db.DB)
+	apiRepo := repositories.NewAPIRepository(db.DB)
+	projSvc := services.NewProjectService(projRepo, logger)
+	projSvc.AttachAPIRepository(apiRepo)
+	apiSvc := services.NewAPIService(apiRepo, projRepo, projSvc, services.NewAuthService(), logger)
+
+	var lastReceivedBody string
+	apiSvc.SetHTTPClient(&http.Client{
+		Transport: handlerRoundTripper{
+			handler: http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) {
+				b, _ := io.ReadAll(r.Body)
+				lastReceivedBody = string(b)
+				w.Header().Set("Content-Type", "application/json")
+				w.WriteHeader(http.StatusOK)
+				_, _ = io.WriteString(w, `{"status":"APPROVED"}`)
+			}),
+		},
+	})
+
+	_, _ = projSvc.CreateProject("Pool Test", "Pools + History", "https://pool.local")
+	_, _ = projSvc.SaveVariant("pool-test", models.ProjectVariant{Name: "Prosa"}, "", false)
+	_, _ = projSvc.SaveVariant("pool-test", models.ProjectVariant{Name: "EVO"}, "", false)
+
+	// Create a global pool for terminalSerialNumber.
+	proj, err := projSvc.SaveVariablePool("pool-test", models.VariablePool{
+		Name:        "Terminal Serial",
+		Scope:       "global",
+		Values:      []string{"SN-001", "SN-002"},
+		ActiveValue: "SN-001",
+	})
+	if err != nil || len(proj.Pools) != 1 {
+		t.Fatalf("SaveVariablePool failed: proj=%+v err=%v", proj, err)
+	}
+	poolID := proj.Pools[0].ID
+
+	// Create two APIs across different variants bound to the global pool.
+	apiProsa, _ := apiSvc.CreateAPIWithVariant("pool-test", "Sale Prosa", "", "prosa", "POST", "/sale")
+	apiProsa.RawBody = `{"terminalSerialNumber":"MANUAL-OLD"}`
+	apiProsa.Schema = []models.SchemaFieldDef{
+		{Path: "terminalSerialNumber", Type: "string", Label: "Serial", Advanced: &models.SchemaFieldAdvanced{Mode: "pool", PoolID: poolID}},
+	}
+	_, _ = apiSvc.SaveAPI(*apiProsa)
+
+	apiEvo, _ := apiSvc.CreateAPIWithVariant("pool-test", "Sale EVO", "", "evo", "POST", "/sale")
+	apiEvo.RawBody = `{"terminalSerialNumber":"MANUAL-OLD"}`
+	apiEvo.Schema = []models.SchemaFieldDef{
+		{Path: "terminalSerialNumber", Type: "string", Label: "Serial", Advanced: &models.SchemaFieldAdvanced{Mode: "pool", PoolID: poolID}},
+	}
+	_, _ = apiSvc.SaveAPI(*apiEvo)
+
+	// Propagate SN-002 to all consuming APIs.
+	propRes, err := projSvc.PropagateVariablePool("pool-test", poolID, "SN-002")
+	if err != nil || propRes.UpdatedAPICount != 2 {
+		t.Fatalf("PropagateVariablePool expected 2 updated APIs, got %+v err=%v", propRes, err)
+	}
+
+	// Execute both APIs — even if rawBody was edited manually, pool activeValue ("SN-002") is enforced at send time.
+	if _, err := apiSvc.ExecuteAPI("pool-test", apiProsa.ID, "", ""); err != nil {
+		t.Fatalf("ExecuteAPI Prosa: %v", err)
+	}
+	if !strings.Contains(lastReceivedBody, "SN-002") {
+		t.Fatalf("expected pool activeValue SN-002 in outbound body, got %s", lastReceivedBody)
+	}
+	if _, err := apiSvc.ExecuteAPI("pool-test", apiEvo.ID, "", ""); err != nil {
+		t.Fatalf("ExecuteAPI EVO: %v", err)
+	}
+
+	// Deleting execution history strictly for Prosa API must NOT wipe EVO's execution history!
+	if err := apiSvc.DeleteHistoryByScope("pool-test", apiProsa.ID, ""); err != nil {
+		t.Fatalf("DeleteHistoryByScope: %v", err)
+	}
+	remaining, err := apiSvc.ListHistory("pool-test", "", 50)
+	if err != nil || len(remaining) != 1 || remaining[0].APIID != apiEvo.ID {
+		t.Fatalf("expected only EVO history to remain, got %+v err=%v", remaining, err)
+	}
+}

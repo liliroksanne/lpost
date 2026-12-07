@@ -4,7 +4,7 @@
   Modified: 2026-12-01
 -->
 <script setup lang="ts">
-import { computed, ref } from 'vue';
+import { computed, nextTick, onBeforeUnmount, onMounted, ref, watch } from 'vue';
 import type { APIOrderItem, APISummary } from '@/models/workspace';
 import { useWorkspaceStore } from '@/controllers/workspaceStore';
 import { useI18n } from '@/services/i18nService';
@@ -23,7 +23,31 @@ const newPath = ref('/v1/');
 
 const renamingId = ref<string | null>(null);
 const renameDraft = ref('');
+const renameInputRef = ref<HTMLInputElement[] | HTMLInputElement | null>(null);
+
+const renamingFolder = ref<string | null>(null);
+const folderRenameDraft = ref('');
+const folderRenameInputRef = ref<HTMLInputElement[] | HTMLInputElement | null>(null);
+
 const openToolsApiId = ref<string | null>(null);
+
+// Multi-selection state for Shift+Click / Ctrl+Click batch operations on APIs and named folders.
+const selectedApiIds = ref<string[]>([]);
+const lastSelectedApiId = ref<string | null>(null);
+const selectedFolders = ref<string[]>([]);
+const lastSelectedFolder = ref<string | null>(null);
+
+const selectedApiSet = computed(() => new Set(selectedApiIds.value));
+const selectedFolderSet = computed(() => new Set(selectedFolders.value));
+
+// Right-click floating context menu state for single or multi-selected APIs and named folders.
+const ctxMenu = ref<
+  | { open: false }
+  | { open: true; kind: 'api'; x: number; y: number; api: APISummary }
+  | { open: true; kind: 'api-multi'; x: number; y: number; count: number }
+  | { open: true; kind: 'folder'; x: number; y: number; folder: string; count: number }
+  | { open: true; kind: 'folder-multi'; x: number; y: number; count: number; apiCount: number }
+>({ open: false });
 
 // Drag-and-drop state supporting both folder reordering and API reordering / cross-folder moves.
 const draggingType = ref<'folder' | 'api' | null>(null);
@@ -32,9 +56,60 @@ const draggingApiId = ref<string | null>(null);
 const dropTargetFolderKey = ref<string | null>(null);
 const dropTargetApiId = ref<string | null>(null);
 
+// Modal state for copying or moving 1 or multiple APIs to another Variant.
+const variantAssignModal = ref<{
+  open: boolean;
+  mode: 'copy' | 'move';
+  apiIds: string[];
+  targetVariantId: string;
+}>({
+  open: false,
+  mode: 'copy',
+  apiIds: [],
+  targetVariantId: '',
+});
+
+// openAssignVariantModal opens the target Variant picker for copying or moving APIs.
+// Owner: Liliana Roksanne Diaz Maldonado
+// Modified: 2026-12-01
+function openAssignVariantModal(mode: 'copy' | 'move', apiIds: string[]): void {
+  closeContextMenu();
+  if (apiIds.length === 0) return;
+  const fallback =
+    store.projectVariants.find((v) => v.id !== store.activeVariantId)?.id ??
+    store.projectVariants[0]?.id ??
+    '__general__';
+  variantAssignModal.value = {
+    open: true,
+    mode,
+    apiIds: [...apiIds],
+    targetVariantId: fallback,
+  };
+}
+
+// submitAssignVariant executes batch copy or move to the chosen target Variant.
+// Owner: Liliana Roksanne Diaz Maldonado
+// Modified: 2026-12-01
+async function submitAssignVariant(): Promise<void> {
+  const { mode, apiIds, targetVariantId } = variantAssignModal.value;
+  variantAssignModal.value.open = false;
+  const targetName =
+    targetVariantId === '__general__' || !targetVariantId
+      ? t('sidebar.variantGeneral')
+      : store.getVariantById(targetVariantId)?.name ?? targetVariantId;
+  if (mode === 'copy') {
+    await store.copyApisToVariant(apiIds, targetVariantId);
+    store.showInfo(t('sidebar.title'), t('sidebar.copiedToVariantNotice', { count: apiIds.length, variant: targetName }));
+  } else {
+    await store.moveApisToVariant(apiIds, targetVariantId);
+    clearMultiSelection();
+    store.showInfo(t('sidebar.title'), t('sidebar.movedToVariantNotice', { count: apiIds.length, variant: targetName }));
+  }
+}
+
 const groupedApis = computed(() => {
   const q = search.value.trim().toLowerCase();
-  const filtered = store.apiSummaries.filter(
+  const filtered = store.filteredApiSummaries.filter(
     (a) =>
       !q ||
       a.name.toLowerCase().includes(q) ||
@@ -70,6 +145,59 @@ const groupedApis = computed(() => {
     return a[0].localeCompare(b[0]);
   });
 });
+
+// visibleApiOrder flattens currently visible (uncollapsed) APIs in display order for Shift+Click ranges.
+const visibleApiOrder = computed<APISummary[]>(() => {
+  const flat: APISummary[] = [];
+  for (const [folder, items] of groupedApis.value) {
+    if (!store.isFolderCollapsed(folder || '__root__')) {
+      flat.push(...items);
+    }
+  }
+  return flat;
+});
+
+// visibleNamedFolders lists non-root folder names in current display order for Shift+Click ranges.
+const visibleNamedFolders = computed<string[]>(() =>
+  groupedApis.value.map(([folder]) => folder).filter((f) => f.length > 0),
+);
+
+const selectedFoldersApiCount = computed<number>(() => {
+  if (selectedFolders.value.length === 0) return 0;
+  const folderSet = selectedFolderSet.value;
+  return store.apiSummaries.filter((a) => folderSet.has(a.folder.trim())).length;
+});
+
+// clearMultiSelection resets both API and folder multi-selection sets.
+// Owner: Liliana Roksanne Diaz Maldonado
+// Modified: 2026-12-01
+function clearMultiSelection(): void {
+  selectedApiIds.value = [];
+  selectedFolders.value = [];
+}
+
+watch(
+  () => [store.activeProject?.id, store.activeVariantId],
+  () => {
+    clearMultiSelection();
+    lastSelectedApiId.value = null;
+    lastSelectedFolder.value = null;
+  },
+);
+
+watch(
+  () => store.apiSummaries,
+  (list) => {
+    if (selectedApiIds.value.length > 0) {
+      const validIds = new Set(list.map((a) => a.id));
+      selectedApiIds.value = selectedApiIds.value.filter((id) => validIds.has(id));
+    }
+    if (selectedFolders.value.length > 0) {
+      const validFolders = new Set(list.map((a) => a.folder.trim()).filter(Boolean));
+      selectedFolders.value = selectedFolders.value.filter((f) => validFolders.has(f));
+    }
+  },
+);
 
 // methodClass maps HTTP verbs to subtle Light Cyberpunk semantic badge classes.
 // Owner: Liliana Roksanne Diaz Maldonado
@@ -170,24 +298,246 @@ async function confirmDeleteFolder(folderName: string, apiCount: number): Promis
   }
 }
 
-// startRename opens inline rename editing for an API item.
+// startRename opens inline rename editing for an API item and auto-focuses the input.
 // Owner: Liliana Roksanne Diaz Maldonado
 // Modified: 2026-12-01
-function startRename(api: APISummary): void {
+async function startRename(api: APISummary): Promise<void> {
+  closeContextMenu();
   renamingId.value = api.id;
   renameDraft.value = api.name;
+  await nextTick();
+  const el = Array.isArray(renameInputRef.value) ? renameInputRef.value[0] : renameInputRef.value;
+  el?.focus();
+  el?.select();
 }
 
 // commitRename persists canonical API name-ID rename safely.
 // Owner: Liliana Roksanne Diaz Maldonado
 // Modified: 2026-12-01
-async function commitRename(oldId: string): Promise<void> {
+async function commitRename(api: APISummary): Promise<void> {
+  if (renamingId.value !== api.id) return;
   const next = renameDraft.value.trim();
   renamingId.value = null;
-  if (!next) return;
-  await store.renameApi(oldId, next);
+  if (!next || next === api.name) return;
+  await store.renameApi(api.id, next);
   midiSound.play('save');
 }
+
+// startRenameFolder opens inline rename editing for a named folder and auto-focuses the input.
+// Owner: Liliana Roksanne Diaz Maldonado
+// Modified: 2026-12-01
+async function startRenameFolder(folderName: string): Promise<void> {
+  closeContextMenu();
+  if (!folderName) return;
+  renamingFolder.value = folderName;
+  folderRenameDraft.value = folderName;
+  await nextTick();
+  const el = Array.isArray(folderRenameInputRef.value) ? folderRenameInputRef.value[0] : folderRenameInputRef.value;
+  el?.focus();
+  el?.select();
+}
+
+// commitRenameFolder applies folder renaming across all member APIs in activeProject.
+// Owner: Liliana Roksanne Diaz Maldonado
+// Modified: 2026-12-01
+async function commitRenameFolder(oldFolderName: string): Promise<void> {
+  if (renamingFolder.value !== oldFolderName) return;
+  const next = folderRenameDraft.value.trim();
+  renamingFolder.value = null;
+  if (!next || next === oldFolderName) return;
+  await store.renameFolder(oldFolderName, next);
+  midiSound.play('save');
+}
+
+// clampMenuCoords keeps the right-click context menu fully inside the visible viewport.
+// Owner: Liliana Roksanne Diaz Maldonado
+// Modified: 2026-12-01
+function clampMenuCoords(clientX: number, clientY: number, menuW = 210, menuH = 165): { x: number; y: number } {
+  const maxX = Math.max(8, window.innerWidth - menuW - 8);
+  const maxY = Math.max(8, window.innerHeight - menuH - 8);
+  return {
+    x: Math.min(Math.max(8, clientX), maxX),
+    y: Math.min(Math.max(8, clientY), maxY),
+  };
+}
+
+// formatNamePreview builds a compact comma-separated preview of selected item names for dialogs.
+// Owner: Liliana Roksanne Diaz Maldonado
+// Modified: 2026-12-01
+function formatNamePreview(names: string[], maxItems = 6): string {
+  if (names.length <= maxItems) return names.join(', ');
+  const head = names.slice(0, maxItems).join(', ');
+  return `${head} (+${names.length - maxItems})`;
+}
+
+// confirmDeleteSelectedApis prompts for confirmation before batch-deleting all multi-selected APIs.
+// Owner: Liliana Roksanne Diaz Maldonado
+// Modified: 2026-12-01
+async function confirmDeleteSelectedApis(): Promise<void> {
+  const ids = [...selectedApiIds.value];
+  if (ids.length === 0) return;
+  const idSet = new Set(ids);
+  const names = store.apiSummaries.filter((a) => idSet.has(a.id)).map((a) => a.name);
+  const ok = await store.askConfirm(
+    t('dialog.confirmDeleteTitle'),
+    t('dialog.confirmDeleteApisMulti', { count: ids.length, names: formatNamePreview(names) }),
+    t('dialog.deleteConfirmBtn'),
+  );
+  if (ok) {
+    await store.deleteApis(ids);
+    clearMultiSelection();
+    midiSound.play('delete');
+  }
+}
+
+// confirmDeleteSelectedFolders prompts for confirmation before batch-deleting all multi-selected folders.
+// Owner: Liliana Roksanne Diaz Maldonado
+// Modified: 2026-12-01
+async function confirmDeleteSelectedFolders(): Promise<void> {
+  const folders = [...selectedFolders.value];
+  if (folders.length === 0) return;
+  const apiCount = selectedFoldersApiCount.value;
+  const ok = await store.askConfirm(
+    t('dialog.confirmDeleteTitle'),
+    t('dialog.confirmDeleteFoldersMulti', {
+      count: folders.length,
+      apiCount,
+      names: formatNamePreview(folders),
+    }),
+    t('dialog.deleteConfirmBtn'),
+  );
+  if (ok) {
+    await store.deleteFolders(folders);
+    clearMultiSelection();
+    midiSound.play('delete');
+  }
+}
+
+// openApiContextMenu opens the right-click action menu for a single API or multi-selected APIs.
+// Owner: Liliana Roksanne Diaz Maldonado
+// Modified: 2026-12-01
+function openApiContextMenu(api: APISummary, event: MouseEvent): void {
+  midiSound.play('click');
+  if (selectedApiIds.value.length > 1 && selectedApiSet.value.has(api.id)) {
+    const { x, y } = clampMenuCoords(event.clientX, event.clientY, 225, 115);
+    ctxMenu.value = { open: true, kind: 'api-multi', x, y, count: selectedApiIds.value.length };
+    return;
+  }
+  const { x, y } = clampMenuCoords(event.clientX, event.clientY, 220, 175);
+  ctxMenu.value = { open: true, kind: 'api', x, y, api };
+}
+
+// openFolderContextMenu opens the right-click action menu for a single folder or multi-selected folders.
+// Owner: Liliana Roksanne Diaz Maldonado
+// Modified: 2026-12-01
+function openFolderContextMenu(folder: string, count: number, event: MouseEvent): void {
+  if (!folder) return;
+  midiSound.play('click');
+  if (selectedFolders.value.length > 1 && selectedFolderSet.value.has(folder)) {
+    const { x, y } = clampMenuCoords(event.clientX, event.clientY, 235, 115);
+    ctxMenu.value = {
+      open: true,
+      kind: 'folder-multi',
+      x,
+      y,
+      count: selectedFolders.value.length,
+      apiCount: selectedFoldersApiCount.value,
+    };
+    return;
+  }
+  const { x, y } = clampMenuCoords(event.clientX, event.clientY, 210, 105);
+  ctxMenu.value = { open: true, kind: 'folder', x, y, folder, count };
+}
+
+// closeContextMenu dismisses any open right-click menu.
+// Owner: Liliana Roksanne Diaz Maldonado
+// Modified: 2026-12-01
+function closeContextMenu(): void {
+  if (ctxMenu.value.open) {
+    ctxMenu.value = { open: false };
+  }
+}
+
+// ctxDeleteApi closes the context menu and prompts for API deletion confirmation.
+// Owner: Liliana Roksanne Diaz Maldonado
+// Modified: 2026-12-01
+function ctxDeleteApi(api: APISummary): void {
+  closeContextMenu();
+  void confirmDeleteApi(api);
+}
+
+// ctxDeleteSelectedApis closes the context menu and prompts for multi-API deletion confirmation.
+// Owner: Liliana Roksanne Diaz Maldonado
+// Modified: 2026-12-01
+function ctxDeleteSelectedApis(): void {
+  closeContextMenu();
+  void confirmDeleteSelectedApis();
+}
+
+// ctxDeleteFolder closes the context menu and prompts for folder deletion confirmation.
+// Owner: Liliana Roksanne Diaz Maldonado
+// Modified: 2026-12-01
+function ctxDeleteFolder(folder: string, count: number): void {
+  closeContextMenu();
+  void confirmDeleteFolder(folder, count);
+}
+
+// ctxDeleteSelectedFolders closes the context menu and prompts for multi-folder deletion confirmation.
+// Owner: Liliana Roksanne Diaz Maldonado
+// Modified: 2026-12-01
+function ctxDeleteSelectedFolders(): void {
+  closeContextMenu();
+  void confirmDeleteSelectedFolders();
+}
+
+// onFolderDeleteBtnClick deletes either all multi-selected folders (if clicked folder is selected) or just this folder.
+// Owner: Liliana Roksanne Diaz Maldonado
+// Modified: 2026-12-01
+function onFolderDeleteBtnClick(folder: string, count: number): void {
+  if (selectedFolders.value.length > 1 && selectedFolderSet.value.has(folder)) {
+    void confirmDeleteSelectedFolders();
+    return;
+  }
+  void confirmDeleteFolder(folder, count);
+}
+
+function isEditableElement(target: EventTarget | null): boolean {
+  if (!(target instanceof HTMLElement)) return false;
+  const tag = target.tagName;
+  return tag === 'INPUT' || tag === 'TEXTAREA' || tag === 'SELECT' || target.isContentEditable;
+}
+
+function onGlobalKey(event: KeyboardEvent): void {
+  if (event.key === 'Escape') {
+    closeContextMenu();
+    if (!renamingId.value && !renamingFolder.value) {
+      clearMultiSelection();
+    }
+    return;
+  }
+  if (event.key === 'Delete') {
+    if (store.dialog.open || renamingId.value || renamingFolder.value || isEditableElement(event.target)) {
+      return;
+    }
+    if (selectedApiIds.value.length > 0) {
+      event.preventDefault();
+      void confirmDeleteSelectedApis();
+    } else if (selectedFolders.value.length > 0) {
+      event.preventDefault();
+      void confirmDeleteSelectedFolders();
+    }
+  }
+}
+
+onMounted(() => {
+  window.addEventListener('click', closeContextMenu);
+  window.addEventListener('keydown', onGlobalKey);
+});
+
+onBeforeUnmount(() => {
+  window.removeEventListener('click', closeContextMenu);
+  window.removeEventListener('keydown', onGlobalKey);
+});
 
 // toggleApiTools expands or collapses the per-API tools drawer without crowding the API title.
 // Owner: Liliana Roksanne Diaz Maldonado
@@ -197,10 +547,106 @@ function toggleApiTools(apiId: string): void {
   openToolsApiId.value = openToolsApiId.value === apiId ? null : apiId;
 }
 
-// onSelectApi plays a tactile MIDI click and loads apiID.
+// onFolderClick handles Shift+Click range selection, Ctrl/Cmd+Click toggle selection, or normal collapse toggle.
 // Owner: Liliana Roksanne Diaz Maldonado
 // Modified: 2026-12-01
-async function onSelectApi(apiId: string): Promise<void> {
+function onFolderClick(folder: string, event: MouseEvent): void {
+  if (folder && renamingFolder.value === folder) return;
+  if (folder && (event.shiftKey || event.ctrlKey || event.metaKey)) {
+    window.getSelection()?.removeAllRanges();
+    selectedApiIds.value = [];
+    midiSound.play('click');
+
+    if (event.shiftKey) {
+      const ordered = visibleNamedFolders.value;
+      const anchor =
+        lastSelectedFolder.value && ordered.includes(lastSelectedFolder.value)
+          ? lastSelectedFolder.value
+          : folder;
+      const aIdx = ordered.indexOf(anchor);
+      const bIdx = ordered.indexOf(folder);
+      if (aIdx !== -1 && bIdx !== -1) {
+        const range = ordered.slice(Math.min(aIdx, bIdx), Math.max(aIdx, bIdx) + 1);
+        if (event.ctrlKey || event.metaKey) {
+          selectedFolders.value = Array.from(new Set([...selectedFolders.value, ...range]));
+        } else {
+          selectedFolders.value = range;
+        }
+      }
+      if (!lastSelectedFolder.value) {
+        lastSelectedFolder.value = anchor;
+      }
+      return;
+    }
+
+    const next = new Set(selectedFolders.value);
+    if (next.has(folder)) {
+      next.delete(folder);
+    } else {
+      next.add(folder);
+    }
+    selectedFolders.value = Array.from(next);
+    lastSelectedFolder.value = folder;
+    return;
+  }
+
+  clearMultiSelection();
+  if (folder) {
+    lastSelectedFolder.value = folder;
+  }
+  void store.toggleFolderCollapsed(folder || '__root__');
+}
+
+// onSelectApi handles Shift+Click range selection, Ctrl/Cmd+Click toggle selection, or normal API activation.
+// Owner: Liliana Roksanne Diaz Maldonado
+// Modified: 2026-12-01
+async function onSelectApi(apiId: string, event?: MouseEvent): Promise<void> {
+  if (renamingId.value === apiId) return;
+
+  if (event && (event.shiftKey || event.ctrlKey || event.metaKey)) {
+    window.getSelection()?.removeAllRanges();
+    selectedFolders.value = [];
+    midiSound.play('click');
+
+    const orderedIds = visibleApiOrder.value.map((a) => a.id);
+    if (event.shiftKey) {
+      const candidateAnchor = lastSelectedApiId.value ?? store.activeApi?.id ?? apiId;
+      const anchor = orderedIds.includes(candidateAnchor) ? candidateAnchor : apiId;
+      const aIdx = orderedIds.indexOf(anchor);
+      const bIdx = orderedIds.indexOf(apiId);
+      if (aIdx !== -1 && bIdx !== -1) {
+        const range = orderedIds.slice(Math.min(aIdx, bIdx), Math.max(aIdx, bIdx) + 1);
+        if (event.ctrlKey || event.metaKey) {
+          selectedApiIds.value = Array.from(new Set([...selectedApiIds.value, ...range]));
+        } else {
+          selectedApiIds.value = range;
+        }
+      }
+      if (!lastSelectedApiId.value) {
+        lastSelectedApiId.value = anchor;
+      }
+      return;
+    }
+
+    const next = new Set(selectedApiIds.value);
+    if (next.size === 0) {
+      const seed = lastSelectedApiId.value ?? store.activeApi?.id ?? null;
+      if (seed && seed !== apiId && orderedIds.includes(seed)) {
+        next.add(seed);
+      }
+    }
+    if (next.has(apiId)) {
+      next.delete(apiId);
+    } else {
+      next.add(apiId);
+    }
+    selectedApiIds.value = Array.from(next);
+    lastSelectedApiId.value = apiId;
+    return;
+  }
+
+  clearMultiSelection();
+  lastSelectedApiId.value = apiId;
   midiSound.play('click');
   if (openToolsApiId.value && openToolsApiId.value !== apiId) {
     openToolsApiId.value = null;
@@ -373,7 +819,36 @@ async function applyApiMove(sourceApiId: string, targetFolder: string, beforeApi
       :placeholder="t('sidebar.searchPlaceholder')"
     />
 
-    <div class="drag-tip lp-mono">{{ t('sidebar.dragHint') }}</div>
+    <div class="drag-tip lp-mono">{{ t('sidebar.multiSelectHint') }}</div>
+
+    <!-- Bulk Selection Action Bar (APIs or Folders) -->
+    <div v-if="selectedApiIds.length > 0 || selectedFolders.length > 0" class="bulk-bar lp-mono">
+      <span class="bulk-count">
+        <template v-if="selectedApiIds.length > 0">
+          ✓ {{ t('sidebar.selectedApisCount', { count: selectedApiIds.length }) }}
+        </template>
+        <template v-else>
+          ✓ {{ t('sidebar.selectedFoldersCount', { count: selectedFolders.length, apiCount: selectedFoldersApiCount }) }}
+        </template>
+      </span>
+      <div class="bulk-actions">
+        <button
+          type="button"
+          class="bulk-del-btn lp-mono"
+          @click="selectedApiIds.length > 0 ? confirmDeleteSelectedApis() : confirmDeleteSelectedFolders()"
+        >
+          × {{ t('sidebar.deleteSelected') }}
+        </button>
+        <button
+          type="button"
+          class="bulk-clear-btn lp-mono"
+          :title="t('sidebar.clearSelection')"
+          @click="clearMultiSelection"
+        >
+          ✕
+        </button>
+      </div>
+    </div>
 
     <div v-if="creating" class="create-box lp-card-muted">
       <div>
@@ -439,19 +914,38 @@ async function applyApiMove(sourceApiId: string, targetFolder: string, beforeApi
           :class="{
             'drop-folder': dropTargetFolderKey === (folder || '__root__'),
             'is-dragging': draggingType === 'folder' && draggingFolderKey === (folder || '__root__'),
+            'multi-selected': !!folder && selectedFolderSet.has(folder),
           }"
           draggable="true"
           @dragstart="onFolderDragStart(folder, $event)"
           @dragover="onFolderDragOver(folder, $event)"
           @drop="onDropOnFolder(folder, $event)"
           @dragend="onDragEnd"
-          @click="store.toggleFolderCollapsed(folder || '__root__')"
+          @click="onFolderClick(folder, $event)"
+          @contextmenu.prevent.stop="openFolderContextMenu(folder, items.length, $event)"
           @keyup.enter="store.toggleFolderCollapsed(folder || '__root__')"
         >
           <span class="folder-left">
+            <span v-if="folder && selectedFolderSet.has(folder)" class="sel-check" aria-hidden="true">✓</span>
             <span class="drag-grip" aria-hidden="true">⋮⋮</span>
             <span class="chevron">{{ store.isFolderCollapsed(folder || '__root__') ? '▸' : '▾' }}</span>
-            <span class="folder-label">{{ folder || t('sidebar.ungrouped') }}</span>
+            <input
+              v-if="folder && renamingFolder === folder"
+              ref="folderRenameInputRef"
+              v-model="folderRenameDraft"
+              class="lp-input rename-input"
+              @click.stop
+              @keyup.enter="commitRenameFolder(folder)"
+              @keyup.esc="renamingFolder = null"
+              @blur="commitRenameFolder(folder)"
+            />
+            <span
+              v-else
+              class="folder-label"
+              @dblclick.stop="folder && startRenameFolder(folder)"
+            >
+              {{ folder || t('sidebar.ungrouped') }}
+            </span>
           </span>
           <span class="folder-right">
             <span class="folder-count">{{ items.length }}</span>
@@ -461,7 +955,7 @@ async function applyApiMove(sourceApiId: string, targetFolder: string, beforeApi
               class="folder-del-btn"
               :title="t('sidebar.deleteFolder')"
               :aria-label="t('sidebar.deleteFolder')"
-              @click.stop="confirmDeleteFolder(folder, items.length)"
+              @click.stop="onFolderDeleteBtnClick(folder, items.length)"
               @mousedown.stop
             >
               ×
@@ -479,6 +973,7 @@ async function applyApiMove(sourceApiId: string, targetFolder: string, beforeApi
               class="api-row"
               :class="{
                 active: store.activeApi?.id === api.id,
+                'multi-selected': selectedApiSet.has(api.id),
                 'drop-before': dropTargetApiId === api.id,
                 'is-dragging': draggingType === 'api' && draggingApiId === api.id,
               }"
@@ -487,8 +982,10 @@ async function applyApiMove(sourceApiId: string, targetFolder: string, beforeApi
               @dragover="onApiDragOver(api, $event)"
               @drop="onDropOnApi(api, $event)"
               @dragend="onDragEnd"
-              @click="onSelectApi(api.id)"
+              @click="onSelectApi(api.id, $event)"
+              @contextmenu.prevent.stop="openApiContextMenu(api, $event)"
             >
+              <span v-if="selectedApiSet.has(api.id)" class="sel-check" aria-hidden="true">✓</span>
               <span class="drag-grip" aria-hidden="true">⋮⋮</span>
               <span class="method-tag lp-mono" :class="methodClass(api.method)">
                 {{ api.method }}
@@ -497,15 +994,33 @@ async function applyApiMove(sourceApiId: string, targetFolder: string, beforeApi
               <div class="api-meta">
                 <input
                   v-if="renamingId === api.id"
+                  ref="renameInputRef"
                   v-model="renameDraft"
                   class="lp-input rename-input"
                   @click.stop
-                  @keyup.enter="commitRename(api.id)"
+                  @keyup.enter="commitRename(api)"
                   @keyup.esc="renamingId = null"
-                  @blur="commitRename(api.id)"
+                  @blur="commitRename(api)"
                 />
                 <template v-else>
-                  <div class="api-name lp-mono" :title="api.name">{{ api.name }}</div>
+                  <div
+                    class="api-name lp-mono"
+                    :title="`${api.name} (${t('sidebar.rightClickHint')})`"
+                    @dblclick.stop="startRename(api)"
+                  >
+                    <span v-if="store.isApiDirty(api.id)" class="dirty-dot" title="Ctrl+S">●</span>
+                    <span>{{ api.name }}</span>
+                    <span
+                      v-if="!store.activeVariantId && api.variant && store.getVariantById(api.variant)"
+                      class="api-variant-tag"
+                      :style="{
+                        borderColor: store.getVariantById(api.variant)?.color || 'var(--lp-accent)',
+                        color: store.getVariantById(api.variant)?.color || 'var(--lp-accent-muted)',
+                      }"
+                    >
+                      {{ store.getVariantById(api.variant)?.name }}
+                    </span>
+                  </div>
                   <div class="api-path lp-mono" :title="api.path">{{ api.path }}</div>
                 </template>
               </div>
@@ -555,6 +1070,157 @@ async function applyApiMove(sourceApiId: string, targetFolder: string, beforeApi
         </template>
       </div>
     </div>
+
+    <!-- Floating Right-Click Context Menu (APIs & Folders) -->
+    <Teleport to="body">
+      <div
+        v-if="ctxMenu.open"
+        class="ctx-menu lp-card lp-mono"
+        :style="{ left: ctxMenu.x + 'px', top: ctxMenu.y + 'px' }"
+        @click.stop
+        @contextmenu.prevent
+      >
+        <template v-if="ctxMenu.kind === 'api'">
+          <div class="ctx-head">{{ ctxMenu.api.name }}</div>
+          <button type="button" class="ctx-item" @click="startRename(ctxMenu.api)">
+            ✎ {{ t('sidebar.rename') }}
+          </button>
+          <button
+            type="button"
+            class="ctx-item"
+            @click="handleCopyApi(ctxMenu.api); closeContextMenu()"
+          >
+            📋 {{ t('sidebar.copyApi') }}
+          </button>
+          <button
+            type="button"
+            class="ctx-item"
+            @click="store.duplicateApi(ctxMenu.api.id); closeContextMenu()"
+          >
+            ⧉ {{ t('sidebar.duplicate') }}
+          </button>
+          <template v-if="store.projectVariants.length > 0">
+            <div class="ctx-sep" />
+            <button
+              type="button"
+              class="ctx-item"
+              @click="openAssignVariantModal('copy', [ctxMenu.api.id])"
+            >
+              ⇄ {{ t('sidebar.copyToVariant') }}
+            </button>
+            <button
+              type="button"
+              class="ctx-item"
+              @click="openAssignVariantModal('move', [ctxMenu.api.id])"
+            >
+              → {{ t('sidebar.moveToVariant') }}
+            </button>
+          </template>
+          <div class="ctx-sep" />
+          <button
+            type="button"
+            class="ctx-item ctx-del"
+            @click="ctxDeleteApi(ctxMenu.api)"
+          >
+            × {{ t('sidebar.delete') }}
+          </button>
+        </template>
+
+        <template v-else-if="ctxMenu.kind === 'api-multi'">
+          <div class="ctx-head">✓ {{ t('sidebar.selectedApisCount', { count: ctxMenu.count }) }}</div>
+          <template v-if="store.projectVariants.length > 0">
+            <button
+              type="button"
+              class="ctx-item"
+              @click="openAssignVariantModal('copy', selectedApiIds)"
+            >
+              ⇄ {{ t('sidebar.copyToVariant') }}
+            </button>
+            <button
+              type="button"
+              class="ctx-item"
+              @click="openAssignVariantModal('move', selectedApiIds)"
+            >
+              → {{ t('sidebar.moveToVariant') }}
+            </button>
+            <div class="ctx-sep" />
+          </template>
+          <button type="button" class="ctx-item ctx-del" @click="ctxDeleteSelectedApis()">
+            × {{ t('sidebar.deleteSelectedApis', { count: ctxMenu.count }) }}
+          </button>
+          <div class="ctx-sep" />
+          <button type="button" class="ctx-item" @click="clearMultiSelection(); closeContextMenu()">
+            ✕ {{ t('sidebar.clearSelection') }}
+          </button>
+        </template>
+
+        <template v-else-if="ctxMenu.kind === 'folder'">
+          <div class="ctx-head">📁 {{ ctxMenu.folder }}</div>
+          <button type="button" class="ctx-item" @click="startRenameFolder(ctxMenu.folder)">
+            ✎ {{ t('sidebar.renameFolder') }}
+          </button>
+          <div class="ctx-sep" />
+          <button
+            type="button"
+            class="ctx-item ctx-del"
+            @click="ctxDeleteFolder(ctxMenu.folder, ctxMenu.count)"
+          >
+            × {{ t('sidebar.deleteFolder') }}
+          </button>
+        </template>
+
+        <template v-else-if="ctxMenu.kind === 'folder-multi'">
+          <div class="ctx-head">
+            📁 {{ t('sidebar.selectedFoldersCount', { count: ctxMenu.count, apiCount: ctxMenu.apiCount }) }}
+          </div>
+          <button type="button" class="ctx-item ctx-del" @click="ctxDeleteSelectedFolders()">
+            × {{ t('sidebar.deleteSelectedFolders', { count: ctxMenu.count, apiCount: ctxMenu.apiCount }) }}
+          </button>
+          <div class="ctx-sep" />
+          <button type="button" class="ctx-item" @click="clearMultiSelection(); closeContextMenu()">
+            ✕ {{ t('sidebar.clearSelection') }}
+          </button>
+        </template>
+      </div>
+    </Teleport>
+
+    <!-- Copy / Move APIs to Variant Modal -->
+    <Teleport to="body">
+      <div
+        v-if="variantAssignModal.open"
+        class="lp-modal-backdrop"
+        @click.self="variantAssignModal.open = false"
+      >
+        <div class="lp-modal assign-var-modal">
+          <div class="assign-var-head">
+            <span class="lp-section-header">{{ t('sidebar.assignVariantTitle') }}</span>
+            <button type="button" class="lp-btn mini-btn" @click="variantAssignModal.open = false">✕</button>
+          </div>
+          <div class="assign-var-body">
+            <label class="lp-label">{{ t('sidebar.assignVariantTargetLabel') }}</label>
+            <select v-model="variantAssignModal.targetVariantId" class="lp-select">
+              <option value="__general__">{{ t('sidebar.variantGeneral') }}</option>
+              <option v-for="v in store.projectVariants" :key="v.id" :value="v.id">
+                {{ v.name }}
+              </option>
+            </select>
+          </div>
+          <div class="assign-var-actions">
+            <button type="button" class="lp-btn mini-btn" @click="variantAssignModal.open = false">
+              {{ t('tabs.cancel') }}
+            </button>
+            <button type="button" class="lp-btn lp-btn-primary mini-btn" @click="submitAssignVariant">
+              {{
+                variantAssignModal.mode === 'copy'
+                  ? t('sidebar.assignVariantActionCopy')
+                  : t('sidebar.assignVariantActionMove')
+              }}
+              ({{ variantAssignModal.apiIds.length }})
+            </button>
+          </div>
+        </div>
+      </div>
+    </Teleport>
   </aside>
 </template>
 
@@ -594,6 +1260,85 @@ async function applyApiMove(sourceApiId: string, targetFolder: string, beforeApi
   font-size: 9.5px;
   color: var(--lp-text-muted);
   opacity: 0.85;
+  line-height: 1.3;
+}
+
+.bulk-bar {
+  display: flex;
+  align-items: center;
+  justify-content: space-between;
+  gap: 6px;
+  padding: 5px 7px;
+  border-radius: var(--lp-radius-sm);
+  border: 1px solid var(--lp-accent);
+  background: var(--lp-accent-soft);
+  font-size: 10.5px;
+  font-weight: 700;
+  color: var(--lp-text);
+}
+
+.bulk-count {
+  overflow: hidden;
+  text-overflow: ellipsis;
+  white-space: nowrap;
+  color: var(--lp-accent-muted);
+}
+
+.bulk-actions {
+  display: inline-flex;
+  align-items: center;
+  gap: 4px;
+  flex-shrink: 0;
+}
+
+.bulk-del-btn {
+  border: 1px solid var(--lp-error);
+  background: rgba(214, 54, 92, 0.14);
+  color: var(--lp-error);
+  border-radius: 3px;
+  padding: 2px 7px;
+  font-size: 10px;
+  font-weight: 800;
+  cursor: pointer;
+}
+
+.bulk-del-btn:hover {
+  background: var(--lp-error);
+  color: #fff;
+}
+
+.bulk-clear-btn {
+  border: 1px solid var(--lp-border);
+  background: var(--lp-surface-elevated);
+  color: var(--lp-text-muted);
+  border-radius: 3px;
+  width: 20px;
+  height: 20px;
+  padding: 0;
+  display: inline-flex;
+  align-items: center;
+  justify-content: center;
+  font-size: 10px;
+  cursor: pointer;
+}
+
+.bulk-clear-btn:hover {
+  border-color: var(--lp-accent);
+  color: var(--lp-text);
+}
+
+.sel-check {
+  display: inline-flex;
+  align-items: center;
+  justify-content: center;
+  width: 14px;
+  height: 14px;
+  border-radius: 3px;
+  background: var(--lp-accent);
+  color: #fff;
+  font-size: 9.5px;
+  font-weight: 900;
+  flex-shrink: 0;
 }
 
 .create-box {
@@ -660,10 +1405,18 @@ async function applyApiMove(sourceApiId: string, targetFolder: string, beforeApi
   padding: 4px 4px;
   cursor: grab;
   border-radius: 3px;
+  user-select: none;
 }
 
 .folder-header:hover {
   color: var(--lp-accent-muted);
+}
+
+.folder-header.multi-selected {
+  background: var(--lp-accent-soft);
+  border-color: var(--lp-accent);
+  border-bottom-style: solid;
+  color: var(--lp-text);
 }
 
 .folder-header.drop-folder {
@@ -742,6 +1495,7 @@ async function applyApiMove(sourceApiId: string, targetFolder: string, beforeApi
   border: 1px solid transparent;
   background: var(--lp-canvas);
   cursor: pointer;
+  user-select: none;
 }
 
 .api-row:hover {
@@ -753,9 +1507,15 @@ async function applyApiMove(sourceApiId: string, targetFolder: string, beforeApi
   border-color: var(--lp-accent);
 }
 
+.api-row.multi-selected {
+  background: var(--lp-accent-soft);
+  border-color: var(--lp-accent);
+  box-shadow: inset 2px 0 0 var(--lp-accent);
+}
+
 .api-row.drop-before {
   border-top: 2px solid var(--lp-accent);
-  background: rgba(235, 94, 155, 0.08);
+  background: var(--lp-accent-soft);
 }
 
 .is-dragging {
@@ -766,35 +1526,41 @@ async function applyApiMove(sourceApiId: string, targetFolder: string, beforeApi
   font-size: 10px;
   font-weight: 800;
   padding: 2px 5px;
-  border-radius: 3px;
+  border-radius: 4px;
+  border: 1px solid transparent;
   flex-shrink: 0;
   min-width: 42px;
   text-align: center;
 }
 
 .m-get {
-  background: rgba(31, 138, 91, 0.14);
+  background: var(--lp-success-soft);
+  border-color: var(--lp-success-border);
   color: var(--lp-success);
 }
 
 .m-post {
-  background: rgba(235, 94, 155, 0.2);
+  background: var(--lp-accent-soft);
+  border-color: rgba(169, 11, 106, 0.34);
   color: var(--lp-accent-muted);
 }
 
 .m-put {
-  background: rgba(200, 125, 24, 0.18);
+  background: var(--lp-warning-soft);
+  border-color: var(--lp-warning-border);
   color: var(--lp-warning);
 }
 
 .m-del {
-  background: rgba(214, 54, 92, 0.18);
+  background: var(--lp-error-soft);
+  border-color: var(--lp-error-border);
   color: var(--lp-error);
 }
 
 .m-other {
-  background: var(--lp-surface);
-  color: var(--lp-text-muted);
+  background: var(--lp-info-soft);
+  border-color: var(--lp-info-border);
+  color: var(--lp-info);
 }
 
 .api-meta {
@@ -808,6 +1574,52 @@ async function applyApiMove(sourceApiId: string, targetFolder: string, beforeApi
   white-space: nowrap;
   overflow: hidden;
   text-overflow: ellipsis;
+  display: flex;
+  align-items: center;
+  gap: 4px;
+}
+
+.api-variant-tag {
+  font-size: 9px;
+  font-weight: 800;
+  padding: 0 4px;
+  border-radius: 3px;
+  border: 1px solid var(--lp-accent);
+  background: var(--lp-surface-elevated);
+  flex-shrink: 0;
+  margin-left: auto;
+}
+
+.assign-var-modal {
+  max-width: 400px;
+  display: flex;
+  flex-direction: column;
+  gap: 12px;
+}
+
+.assign-var-head {
+  display: flex;
+  align-items: center;
+  justify-content: space-between;
+  gap: 8px;
+}
+
+.assign-var-body {
+  display: flex;
+  flex-direction: column;
+  gap: 6px;
+}
+
+.assign-var-actions {
+  display: flex;
+  justify-content: flex-end;
+  gap: 8px;
+}
+
+.dirty-dot {
+  color: var(--lp-accent);
+  margin-right: 3px;
+  font-size: 10px;
 }
 
 .api-path {
@@ -821,6 +1633,7 @@ async function applyApiMove(sourceApiId: string, targetFolder: string, beforeApi
 .rename-input {
   padding: 3px 6px;
   font-size: 12px;
+  user-select: text;
 }
 
 .api-actions {
@@ -912,5 +1725,67 @@ async function applyApiMove(sourceApiId: string, targetFolder: string, beforeApi
   .sidebar {
     max-height: 260px;
   }
+}
+</style>
+
+<style>
+.ctx-menu {
+  position: fixed;
+  z-index: 320;
+  min-width: 205px;
+  padding: 6px;
+  display: flex;
+  flex-direction: column;
+  gap: 3px;
+  border: 1px solid var(--lp-accent-muted);
+  box-shadow: 0 12px 28px var(--lp-shadow);
+}
+
+.ctx-head {
+  font-size: 10px;
+  font-weight: 800;
+  color: var(--lp-accent-muted);
+  padding: 3px 6px 5px 6px;
+  border-bottom: 1px solid var(--lp-border);
+  white-space: nowrap;
+  overflow: hidden;
+  text-overflow: ellipsis;
+  max-width: 220px;
+}
+
+.ctx-item {
+  width: 100%;
+  text-align: left;
+  padding: 6px 8px;
+  border: 1px solid transparent;
+  border-radius: 4px;
+  background: transparent;
+  color: var(--lp-text);
+  font-family: var(--lp-font-mono);
+  font-size: 11px;
+  font-weight: 700;
+  cursor: pointer;
+}
+
+.ctx-item:hover {
+  background: var(--lp-accent-soft);
+  border-color: var(--lp-accent);
+  color: var(--lp-text);
+}
+
+.ctx-sep {
+  height: 1px;
+  background: var(--lp-border);
+  margin: 2px 0;
+}
+
+.ctx-del {
+  color: var(--lp-error);
+}
+
+.ctx-del:hover {
+  background: rgba(214, 54, 92, 0.14);
+  border-color: var(--lp-error);
+  color: var(--lp-error);
 }
 </style>

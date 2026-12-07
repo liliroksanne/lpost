@@ -29,9 +29,11 @@ import type {
   ImportMode,
   ImportResult,
   LocaleInfo,
+  PoolPropagationResult,
   PostmanImportResult,
   Project,
   ProjectTabSummary,
+  ProjectVariant,
   SchemaFieldDef,
   StressImportResult,
   StressMetricsTick,
@@ -39,6 +41,7 @@ import type {
   StressProfileSummary,
   StressRunResult,
   SyncRunResult,
+  VariablePool,
 } from '@/models/workspace';
 
 interface WailsAppControllerBinding {
@@ -124,6 +127,36 @@ interface WailsAppControllerBinding {
   ReorderAPIs(projectID: string, items: APIOrderItem[]): Promise<APISummary[]>;
   GetProjectAnalytics(projectID: string, apiID: string): Promise<DashboardAnalytics>;
   SaveProjectGlobalAuth(projectID: string, auth: AuthConfig): Promise<Project>;
+  SaveProjectVariant(
+    projectID: string,
+    variant: ProjectVariant,
+    copyFromVariantID: string,
+    copyNotes: boolean,
+  ): Promise<Project>;
+  DeleteProjectVariant(projectID: string, variantID: string, deleteAPIs: boolean): Promise<Project>;
+  CopyAPIsToVariant(projectID: string, apiIDs: string[], targetVariantID: string): Promise<APISummary[]>;
+  MoveAPIsToVariant(projectID: string, apiIDs: string[], targetVariantID: string): Promise<APISummary[]>;
+  ReorderProjectVariants(projectID: string, orderedIDs: string[]): Promise<Project>;
+  SaveVariablePool(projectID: string, pool: VariablePool): Promise<Project>;
+  DeleteVariablePool(projectID: string, poolID: string): Promise<Project>;
+  PropagateVariablePool(projectID: string, poolID: string, activeValue: string): Promise<PoolPropagationResult>;
+  DeleteExecutionHistoryByScope(projectID: string, apiID: string, variantID: string): Promise<void>;
+  CreateAPIInVariant(
+    projectID: string,
+    name: string,
+    folder: string,
+    variant: string,
+    method: string,
+    path: string,
+  ): Promise<APIDefinition>;
+  CreateFlowInVariant(projectID: string, name: string, description: string, variant: string): Promise<FlowDefinition>;
+  CreateStressProfileInVariant(
+    projectID: string,
+    name: string,
+    targetType: string,
+    targetID: string,
+    variant: string,
+  ): Promise<StressProfile>;
   OpenExternalURL(targetURL: string): Promise<void>;
   DetectDesktopCloudFolders(): Promise<DetectedCloudFolder[]>;
   BrowseLocalBackupFolder(defaultDir: string): Promise<string>;
@@ -324,6 +357,50 @@ export const wailsBridge = {
     requireBinding().GetProjectAnalytics(projectID, apiID),
   saveProjectGlobalAuth: (projectID: string, auth: AuthConfig): Promise<Project> =>
     requireBinding().SaveProjectGlobalAuth(projectID, auth),
+  saveProjectVariant: (
+    projectID: string,
+    variant: ProjectVariant,
+    copyFromVariantID = '',
+    copyNotes = true,
+  ): Promise<Project> => requireBinding().SaveProjectVariant(projectID, variant, copyFromVariantID, copyNotes),
+  deleteProjectVariant: (projectID: string, variantID: string, deleteAPIs = false): Promise<Project> =>
+    requireBinding().DeleteProjectVariant(projectID, variantID, deleteAPIs),
+  copyAPIsToVariant: (projectID: string, apiIDs: string[], targetVariantID: string): Promise<APISummary[]> =>
+    requireBinding().CopyAPIsToVariant(projectID, apiIDs, targetVariantID),
+  moveAPIsToVariant: (projectID: string, apiIDs: string[], targetVariantID: string): Promise<APISummary[]> =>
+    requireBinding().MoveAPIsToVariant(projectID, apiIDs, targetVariantID),
+  reorderProjectVariants: (projectID: string, orderedIDs: string[]): Promise<Project> =>
+    requireBinding().ReorderProjectVariants(projectID, orderedIDs),
+  saveVariablePool: (projectID: string, pool: VariablePool): Promise<Project> =>
+    requireBinding().SaveVariablePool(projectID, pool),
+  deleteVariablePool: (projectID: string, poolID: string): Promise<Project> =>
+    requireBinding().DeleteVariablePool(projectID, poolID),
+  propagateVariablePool: (projectID: string, poolID: string, activeValue: string): Promise<PoolPropagationResult> =>
+    requireBinding().PropagateVariablePool(projectID, poolID, activeValue),
+  deleteExecutionHistoryByScope: (projectID: string, apiID: string, variantID: string): Promise<void> =>
+    requireBinding().DeleteExecutionHistoryByScope(projectID, apiID, variantID),
+  createAPIInVariant: (
+    projectID: string,
+    name: string,
+    folder: string,
+    variant: string,
+    method: string,
+    path: string,
+  ): Promise<APIDefinition> => requireBinding().CreateAPIInVariant(projectID, name, folder, variant, method, path),
+  createFlowInVariant: (
+    projectID: string,
+    name: string,
+    description: string,
+    variant: string,
+  ): Promise<FlowDefinition> => requireBinding().CreateFlowInVariant(projectID, name, description, variant),
+  createStressProfileInVariant: (
+    projectID: string,
+    name: string,
+    targetType: string,
+    targetID: string,
+    variant: string,
+  ): Promise<StressProfile> =>
+    requireBinding().CreateStressProfileInVariant(projectID, name, targetType, targetID, variant),
   openExternalURL: (targetURL: string): Promise<void> =>
     requireBinding().OpenExternalURL(targetURL),
   detectDesktopCloudFolders: (): Promise<DetectedCloudFolder[]> =>

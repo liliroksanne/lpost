@@ -24,23 +24,23 @@ withDefaults(
     class="lpost-logo"
     aria-label="LPost"
   >
-    <!-- Linux terminal frame in deep plum-charcoal with hot-pink console border -->
-    <rect x="3" y="3" width="58" height="58" rx="10" fill="#1E161B" stroke="#EB5E9B" stroke-width="3" />
+    <!-- Linux terminal frame in deep plum-charcoal with berry-magenta console border -->
+    <rect x="3" y="3" width="58" height="58" rx="10" fill="#23141D" stroke="#A90B6A" stroke-width="3" />
     <!-- Subtle Linux terminal top header strip -->
-    <path d="M5 14H59" stroke="#9E3B6B" stroke-width="2" stroke-opacity="0.7" />
-    <circle cx="12" cy="8.8" r="2" fill="#EB5E9B" />
-    <circle cx="19" cy="8.8" r="2" fill="#9E3B6B" />
-    <circle cx="26" cy="8.8" r="2" fill="#6E5D68" />
-    <!-- Bold monospace pink "L" -->
+    <path d="M5 14H59" stroke="#7C1555" stroke-width="2" stroke-opacity="0.8" />
+    <circle cx="12" cy="8.8" r="2" fill="#D4268D" />
+    <circle cx="19" cy="8.8" r="2" fill="#92CFE3" />
+    <circle cx="26" cy="8.8" r="2" fill="#97D8B4" />
+    <!-- Bold monospace berry-magenta "L" -->
     <path
       d="M19 22V48H39"
-      stroke="#EB5E9B"
+      stroke="#DF389B"
       stroke-width="6.5"
       stroke-linecap="square"
       stroke-linejoin="miter"
     />
     <!-- Linux console block cursor beside the L -->
-    <rect x="43" y="42" width="8" height="8" rx="1" fill="#F8A8CA" class="cursor-blink" />
+    <rect x="43" y="42" width="8" height="8" rx="1" fill="#F08AC5" class="cursor-blink" />
   </svg>
 </template>
 

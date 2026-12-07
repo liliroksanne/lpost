@@ -11,6 +11,7 @@ import { wailsBridge } from '@/services/wailsBridge';
 import LPostLogo from '@/components/LPostLogo.vue';
 import ProjectTabBar from '@/components/ProjectTabBar.vue';
 import BaseUrlCombobox from '@/components/BaseUrlCombobox.vue';
+import VariantStripBar from '@/components/VariantStripBar.vue';
 import ApiSidebar from '@/components/ApiSidebar.vue';
 import RequestEditor from '@/components/RequestEditor.vue';
 import ResponseViewer from '@/components/ResponseViewer.vue';
@@ -26,6 +27,9 @@ import AboutCreditsModal from '@/components/AboutCreditsModal.vue';
 import AlertConfirmModal from '@/components/AlertConfirmModal.vue';
 import BootSplashOverlay from '@/components/BootSplashOverlay.vue';
 import HttpLogDock from '@/components/HttpLogDock.vue';
+import GlobalEditContextMenu from '@/components/GlobalEditContextMenu.vue';
+import ChangeHistoryModal from '@/components/ChangeHistoryModal.vue';
+import VariablePoolsModal from '@/components/VariablePoolsModal.vue';
 
 const store = useWorkspaceStore();
 const { t } = useI18n();
@@ -141,8 +145,44 @@ function onBeforeUnload(): void {
   void store.flushStateBeforeClose();
 }
 
+function isTypingTarget(target: EventTarget | null): boolean {
+  if (!(target instanceof HTMLElement)) return false;
+  const tag = target.tagName;
+  return tag === 'INPUT' || tag === 'TEXTAREA' || tag === 'SELECT' || target.isContentEditable;
+}
+
+// onGlobalKeyDown intercepts Ctrl+S / Cmd+S (save with multi-API prompt) and Ctrl+Z / Cmd+Z (per-section Undo).
+// Owner: Liliana Roksanne Diaz Maldonado
+// Modified: 2026-12-01
+function onGlobalKeyDown(event: KeyboardEvent): void {
+  const mod = event.ctrlKey || event.metaKey;
+  if (!mod) return;
+  const key = event.key.toLowerCase();
+  if (key === 's') {
+    event.preventDefault();
+    void store.handleSaveShortcut(
+      t('save.multiTitle'),
+      (count, names) => t('save.multiMessage', { count, names }),
+      t('save.saveAllBtn'),
+      t('save.savedSingleNotice'),
+      (count) => t('save.savedAllNotice', { count }),
+    );
+    return;
+  }
+  if (key === 'z' && !event.shiftKey) {
+    // Let native browser text undo handle Ctrl+Z while typing inside a field unless Alt is also held.
+    if (isTypingTarget(event.target) && !event.altKey) return;
+    if (store.dialog.open) return;
+    if (store.undoableChangeCount > 0) {
+      event.preventDefault();
+      void store.undoLastChangeForSection(store.uiState.activeSection);
+    }
+  }
+}
+
 onMounted(async () => {
   window.addEventListener('beforeunload', onBeforeUnload);
+  window.addEventListener('keydown', onGlobalKeyDown);
   bootStep.value = 1;
   const step2Timer = setTimeout(() => {
     bootStep.value = Math.max(bootStep.value, 2);
@@ -184,6 +224,7 @@ onMounted(async () => {
 
 onBeforeUnmount(() => {
   window.removeEventListener('beforeunload', onBeforeUnload);
+  window.removeEventListener('keydown', onGlobalKeyDown);
   window.removeEventListener('mousemove', onResizeMove);
   window.removeEventListener('mouseup', stopResize);
 });
@@ -194,9 +235,13 @@ onBeforeUnmount(() => {
     <!-- Custom frameless Windows titlebar with pink Linux-console L logo and native-style controls -->
     <div class="win-titlebar" @dblclick="handleToggleMaximize">
       <div class="win-titlebar-left">
-        <LPostLogo :size="24" />
+        <LPostLogo :size="20" />
         <span class="lp-section-header brand-title">{{ t('app.header') }}</span>
         <span class="lp-badge">{{ t('app.phaseBadge') }}</span>
+        <span v-if="store.lastSaveFlash" class="lp-badge lp-badge-success">{{ store.lastSaveFlash }}</span>
+        <span v-else-if="store.dirtyApiCount > 0" class="lp-badge lp-badge-warning">
+          {{ t('save.pendingBadge', { count: store.dirtyApiCount }) }}
+        </span>
       </div>
 
       <div class="win-controls" @dblclick.stop>
@@ -296,9 +341,40 @@ onBeforeUnmount(() => {
             <span class="tab-ico">🗄️</span>
             <span>{{ t('app.navDbPrompt') }}</span>
           </button>
+
+          <div class="nav-right-tools">
+            <button
+              type="button"
+              class="lp-btn nav-tool-btn lp-mono"
+              :disabled="store.undoableChangeCount === 0"
+              :title="t('history.undoShortcutTitle')"
+              @click="store.undoLastChangeForSection(store.uiState.activeSection)"
+            >
+              ↶ {{ t('history.undoBtn') }}
+            </button>
+            <button
+              type="button"
+              class="lp-btn nav-tool-btn lp-mono"
+              :title="t('history.openBtnTitle')"
+              @click="store.showChangeHistoryModal = true"
+            >
+              ↺ {{ t('history.openBtn') }}
+              <span v-if="store.undoableChangeCount > 0" class="hist-pill-cnt">
+                {{ store.undoableChangeCount }}
+              </span>
+            </button>
+          </div>
         </nav>
 
         <BaseUrlCombobox />
+
+        <VariantStripBar
+          v-if="
+            store.uiState.activeSection === 'apis' ||
+            store.uiState.activeSection === 'flows' ||
+            store.uiState.activeSection === 'stress'
+          "
+        />
 
         <div
           v-if="store.uiState.activeSection === 'apis'"
@@ -360,6 +436,9 @@ onBeforeUnmount(() => {
     <ImportExportModal v-if="store.showImportExportModal" />
     <DriveBackupModal v-if="store.showDriveBackupModal" />
     <SyncConflictModal />
+    <ChangeHistoryModal />
+    <VariablePoolsModal />
+    <GlobalEditContextMenu />
     <AboutCreditsModal v-if="store.showAboutModal" />
     <AlertConfirmModal />
     <BootSplashOverlay
@@ -390,9 +469,9 @@ onBeforeUnmount(() => {
   align-items: center;
   justify-content: space-between;
   gap: 8px;
-  height: 38px;
-  min-height: 38px;
-  padding-left: 12px;
+  height: 32px;
+  min-height: 32px;
+  padding-left: 10px;
   background: var(--lp-surface-elevated);
   border-bottom: 1px solid var(--lp-border);
   user-select: none;
@@ -450,10 +529,10 @@ onBeforeUnmount(() => {
 .workspace-main {
   flex: 1;
   min-height: 0;
-  padding: 8px 12px 10px 12px;
+  padding: 5px 10px 6px 10px;
   display: flex;
   flex-direction: column;
-  gap: 8px;
+  gap: 5px;
   overflow: hidden;
 }
 
@@ -462,27 +541,29 @@ onBeforeUnmount(() => {
   display: flex;
   align-items: center;
   justify-content: flex-start;
-  gap: 6px;
+  gap: 5px;
   padding: 0 2px;
   border-bottom: 2px solid var(--lp-border);
   flex-shrink: 0;
-  flex-wrap: wrap;
+  flex-wrap: nowrap;
+  overflow-x: auto;
 }
 
 .section-tab {
   display: inline-flex;
   align-items: center;
   justify-content: center;
-  gap: 7px;
-  min-height: 36px;
-  padding: 8px 16px;
+  gap: 6px;
+  min-height: 29px;
+  padding: 5px 12px;
   margin-bottom: -2px;
   border: 1px solid transparent;
   border-bottom: 2px solid transparent;
-  border-radius: 6px 6px 0 0;
-  font-size: 12px;
+  border-radius: 5px 5px 0 0;
+  font-size: 11px;
   font-weight: 800;
-  letter-spacing: 0.05em;
+  letter-spacing: 0.04em;
+  white-space: nowrap;
   cursor: pointer;
   transition: background-color 0.15s ease, color 0.15s ease, border-color 0.15s ease;
 }
@@ -490,6 +571,28 @@ onBeforeUnmount(() => {
 .tab-ico {
   font-size: 13px;
   line-height: 1;
+}
+
+.nav-right-tools {
+  margin-left: auto;
+  display: flex;
+  align-items: center;
+  gap: 5px;
+  flex-shrink: 0;
+}
+
+.nav-tool-btn {
+  padding: 4px 9px;
+  font-size: 10.5px;
+}
+
+.hist-pill-cnt {
+  padding: 0 5px;
+  border-radius: 99px;
+  background: var(--lp-accent);
+  color: #ffffff;
+  font-size: 9.5px;
+  font-weight: 800;
 }
 
 .section-tab.tab-pink {

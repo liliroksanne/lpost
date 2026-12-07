@@ -74,8 +74,16 @@ func (s *FlowService) GetFlow(projectID, flowID string) (*models.FlowDefinition,
 // Owner: Liliana Roksanne Diaz Maldonado
 // Modified: 2026-12-01
 func (s *FlowService) CreateFlow(projectID, name, description string) (*models.FlowDefinition, error) {
+	return s.CreateFlowWithVariant(projectID, name, description, "")
+}
+
+// CreateFlowWithVariant creates a new visual workflow scoped to an optional variant, auto-suffixing canonical ID on cross-variant name reuse.
+// Owner: Liliana Roksanne Diaz Maldonado
+// Modified: 2026-12-01
+func (s *FlowService) CreateFlowWithVariant(projectID, name, description, variant string) (*models.FlowDefinition, error) {
 	projID := models.SlugifyName(projectID)
 	cleanName := strings.TrimSpace(name)
+	cleanVariant := models.SlugifyName(variant)
 	flowID := models.SlugifyName(cleanName)
 	if projID == "" || flowID == "" {
 		return nil, errors.New("project id and valid workflow name are required")
@@ -85,12 +93,31 @@ func (s *FlowService) CreateFlow(projectID, name, description string) (*models.F
 		return nil, err
 	}
 	if exists {
-		return nil, fmt.Errorf("workflow %q (%s) already exists in project %q", cleanName, flowID, projID)
+		if cleanVariant != "" {
+			base := flowID + "-" + cleanVariant
+			for i := 1; ; i++ {
+				cand := base
+				if i > 1 {
+					cand = fmt.Sprintf("%s-%d", base, i)
+				}
+				taken, cErr := s.flowRepo.FlowExists(projID, cand)
+				if cErr != nil {
+					return nil, cErr
+				}
+				if !taken {
+					flowID = cand
+					break
+				}
+			}
+		} else {
+			return nil, fmt.Errorf("workflow %q (%s) already exists in project %q", cleanName, flowID, projID)
+		}
 	}
 
 	flow := &models.FlowDefinition{
 		ID:             flowID,
 		ProjectID:      projID,
+		Variant:        cleanVariant,
 		Name:           cleanName,
 		Description:    strings.TrimSpace(description),
 		InputParams:    []models.FlowInputParam{},

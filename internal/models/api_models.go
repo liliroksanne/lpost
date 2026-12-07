@@ -8,7 +8,31 @@ const (
 	KindAPI = "lpost.api"
 	// KindSchema identifies standalone JSON Form Schema artifacts.
 	KindSchema = "lpost.schema"
+	// KindResponseView identifies a portable Ticket/Voucher response label layout definition.
+	KindResponseView = "lpost.response.view"
 )
+
+// ResponseFieldDef defines one read-only ticket/voucher label rendered from a JSON response path.
+// Owner: Liliana Roksanne Diaz Maldonado
+// Modified: 2026-12-01
+type ResponseFieldDef struct {
+	Path        string `json:"path"`
+	Label       string `json:"label"`
+	Section     string `json:"section,omitempty"`
+	LabelColor  string `json:"labelColor,omitempty"`
+	Format      string `json:"format,omitempty"` // text | currency | badge | mono | date | masked
+	Highlight   bool   `json:"highlight,omitempty"`
+	Collapsible bool   `json:"collapsible,omitempty"`
+}
+
+// ResponseViewDef defines the complete Ticket/Voucher read-only layout for an API response.
+// Owner: Liliana Roksanne Diaz Maldonado
+// Modified: 2026-12-01
+type ResponseViewDef struct {
+	Title    string             `json:"title,omitempty"`
+	Subtitle string             `json:"subtitle,omitempty"`
+	Fields   []ResponseFieldDef `json:"fields"`
+}
 
 // KeyValueItem represents an ordered, toggleable query parameter or HTTP header pair.
 // Owner: Liliana Roksanne Diaz Maldonado
@@ -23,7 +47,8 @@ type KeyValueItem struct {
 // Owner: Liliana Roksanne Diaz Maldonado
 // Modified: 2026-12-01
 type SchemaFieldAdvanced struct {
-	Mode           string   `json:"mode,omitempty"`           // none | random_numeric | random_alphanumeric | timestamp_rrn | sequential | enum | device_model | device_serial
+	Mode           string   `json:"mode,omitempty"`           // none | random_numeric | random_alphanumeric | timestamp_rrn | sequential | enum | device_model | device_serial | pool
+	PoolID         string   `json:"poolId,omitempty"`         // linked VariablePool.ID when mode == "pool"
 	Length         int      `json:"length,omitempty"`
 	MaxDigits      int      `json:"maxDigits,omitempty"`
 	Prefix         string   `json:"prefix,omitempty"`
@@ -120,6 +145,7 @@ type APISummary struct {
 	ID        string `json:"id"`
 	ProjectID string `json:"projectId"`
 	Folder    string `json:"folder"`
+	Variant   string `json:"variant,omitempty"`
 	Name      string `json:"name"`
 	Method    string `json:"method"`
 	Path      string `json:"path"`
@@ -134,15 +160,17 @@ type APIDefinition struct {
 	ID          string           `json:"id"`
 	ProjectID   string           `json:"projectId"`
 	Folder      string           `json:"folder"`
+	Variant     string           `json:"variant,omitempty"`
 	Name        string           `json:"name"`
 	Description string           `json:"description"`
 	Method      string           `json:"method"`
 	Path        string           `json:"path"`
 	QueryParams []KeyValueItem   `json:"queryParams"`
 	Headers     []KeyValueItem   `json:"headers"`
-	RawBody     string           `json:"rawBody"`
-	Schema      []SchemaFieldDef `json:"schema"`
-	Auth        AuthConfig       `json:"auth"`
+	RawBody      string           `json:"rawBody"`
+	Schema       []SchemaFieldDef `json:"schema"`
+	ResponseView *ResponseViewDef `json:"responseView,omitempty"`
+	Auth         AuthConfig       `json:"auth"`
 	Assertions  []AssertionRule  `json:"assertions"`
 	SortOrder   int              `json:"sortOrder"`
 	CreatedAt   string           `json:"createdAt"`

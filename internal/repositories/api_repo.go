@@ -8,6 +8,7 @@ import (
 	"encoding/json"
 	"errors"
 	"fmt"
+	"strings"
 
 	"lpost/internal/models"
 )
@@ -31,7 +32,7 @@ func NewAPIRepository(db *sql.DB) *APIRepository {
 // Modified: 2026-12-01
 func (r *APIRepository) ListAPISummaries(projectID string) ([]models.APISummary, error) {
 	rows, err := r.db.Query(`
-		SELECT id, project_id, folder, name, method, path, sort_order, updated_at
+		SELECT id, project_id, folder, variant, name, method, path, sort_order, updated_at
 		FROM apis
 		WHERE project_id = ? AND deleted_at IS NULL
 		ORDER BY folder ASC, sort_order ASC, name ASC
@@ -44,7 +45,7 @@ func (r *APIRepository) ListAPISummaries(projectID string) ([]models.APISummary,
 	list := make([]models.APISummary, 0)
 	for rows.Next() {
 		var s models.APISummary
-		if err := rows.Scan(&s.ID, &s.ProjectID, &s.Folder, &s.Name, &s.Method, &s.Path, &s.SortOrder, &s.UpdatedAt); err != nil {
+		if err := rows.Scan(&s.ID, &s.ProjectID, &s.Folder, &s.Variant, &s.Name, &s.Method, &s.Path, &s.SortOrder, &s.UpdatedAt); err != nil {
 			return nil, fmt.Errorf("scan api summary: %w", err)
 		}
 		list = append(list, s)
@@ -79,21 +80,21 @@ func (r *APIRepository) ListAllAPIs(projectID string) ([]models.APIDefinition, e
 // Modified: 2026-12-01
 func (r *APIRepository) GetAPI(projectID, apiID string) (*models.APIDefinition, error) {
 	row := r.db.QueryRow(`
-		SELECT id, project_id, folder, name, description, method, path,
-		       query_params_json, headers_json, raw_body, schema_json, auth_json, assertions_json,
+		SELECT id, project_id, folder, variant, name, description, method, path,
+		       query_params_json, headers_json, raw_body, schema_json, response_view_json, auth_json, assertions_json,
 		       sort_order, created_at, updated_at, deleted_at, pending_sync
 		FROM apis
 		WHERE project_id = ? AND id = ? AND deleted_at IS NULL
 	`, projectID, apiID)
 
 	var a models.APIDefinition
-	var qpJSON, hdrJSON, schemaJSON, authJSON, assertJSON string
+	var qpJSON, hdrJSON, schemaJSON, respViewJSON, authJSON, assertJSON string
 	var deletedAt sql.NullString
 	var pendingSync int
 
 	err := row.Scan(
-		&a.ID, &a.ProjectID, &a.Folder, &a.Name, &a.Description, &a.Method, &a.Path,
-		&qpJSON, &hdrJSON, &a.RawBody, &schemaJSON, &authJSON, &assertJSON,
+		&a.ID, &a.ProjectID, &a.Folder, &a.Variant, &a.Name, &a.Description, &a.Method, &a.Path,
+		&qpJSON, &hdrJSON, &a.RawBody, &schemaJSON, &respViewJSON, &authJSON, &assertJSON,
 		&a.SortOrder, &a.CreatedAt, &a.UpdatedAt, &deletedAt, &pendingSync,
 	)
 	if errors.Is(err, sql.ErrNoRows) {
@@ -111,6 +112,15 @@ func (r *APIRepository) GetAPI(projectID, apiID string) (*models.APIDefinition, 
 	_ = json.Unmarshal([]byte(qpJSON), &a.QueryParams)
 	_ = json.Unmarshal([]byte(hdrJSON), &a.Headers)
 	_ = json.Unmarshal([]byte(schemaJSON), &a.Schema)
+	var rv models.ResponseViewDef
+	if strings.TrimSpace(respViewJSON) != "" && strings.TrimSpace(respViewJSON) != "{}" {
+		if json.Unmarshal([]byte(respViewJSON), &rv) == nil && (rv.Title != "" || rv.Subtitle != "" || len(rv.Fields) > 0) {
+			if rv.Fields == nil {
+				rv.Fields = []models.ResponseFieldDef{}
+			}
+			a.ResponseView = &rv
+		}
+	}
 	_ = json.Unmarshal([]byte(authJSON), &a.Auth)
 	_ = json.Unmarshal([]byte(assertJSON), &a.Assertions)
 
@@ -182,17 +192,22 @@ func (r *APIRepository) UpsertAPI(a *models.APIDefinition) error {
 	qpJSON := mustMarshalJSON(a.QueryParams, "[]")
 	hdrJSON := mustMarshalJSON(a.Headers, "[]")
 	schemaJSON := mustMarshalJSON(a.Schema, "[]")
+	respViewJSON := "{}"
+	if a.ResponseView != nil {
+		respViewJSON = mustMarshalJSON(a.ResponseView, "{}")
+	}
 	authJSON := mustMarshalJSON(a.Auth, `{"type":"none"}`)
 	assertJSON := mustMarshalJSON(a.Assertions, "[]")
 
 	_, err := r.db.Exec(`
 		INSERT INTO apis (
-			project_id, id, folder, name, description, method, path,
-			query_params_json, headers_json, raw_body, schema_json, auth_json, assertions_json,
+			project_id, id, folder, variant, name, description, method, path,
+			query_params_json, headers_json, raw_body, schema_json, response_view_json, auth_json, assertions_json,
 			sort_order, created_at, updated_at, deleted_at, pending_sync
-		) VALUES (?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, NULL, 1)
+		) VALUES (?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, NULL, 1)
 		ON CONFLICT(project_id, id) DO UPDATE SET
 			folder = excluded.folder,
+			variant = excluded.variant,
 			name = excluded.name,
 			description = excluded.description,
 			method = excluded.method,
@@ -201,14 +216,15 @@ func (r *APIRepository) UpsertAPI(a *models.APIDefinition) error {
 			headers_json = excluded.headers_json,
 			raw_body = excluded.raw_body,
 			schema_json = excluded.schema_json,
+			response_view_json = excluded.response_view_json,
 			auth_json = excluded.auth_json,
 			assertions_json = excluded.assertions_json,
 			sort_order = excluded.sort_order,
 			updated_at = excluded.updated_at,
 			deleted_at = NULL,
 			pending_sync = 1
-	`, a.ProjectID, a.ID, a.Folder, a.Name, a.Description, a.Method, a.Path,
-		qpJSON, hdrJSON, a.RawBody, schemaJSON, authJSON, assertJSON,
+	`, a.ProjectID, a.ID, a.Folder, strings.TrimSpace(a.Variant), a.Name, a.Description, a.Method, a.Path,
+		qpJSON, hdrJSON, a.RawBody, schemaJSON, respViewJSON, authJSON, assertJSON,
 		a.SortOrder, a.CreatedAt, a.UpdatedAt)
 	if err != nil {
 		return fmt.Errorf("upsert api %q/%q: %w", a.ProjectID, a.ID, err)
@@ -321,6 +337,64 @@ func (r *APIRepository) ReorderAPIs(projectID string, items []models.APIOrderIte
 		}
 	}
 	return tx.Commit()
+}
+
+// UpdateAPIVariants reassigns the variant tag on multiple APIs atomically inside projectID.
+// Owner: Liliana Roksanne Diaz Maldonado
+// Modified: 2026-12-01
+func (r *APIRepository) UpdateAPIVariants(projectID string, apiIDs []string, targetVariantID string) error {
+	if len(apiIDs) == 0 {
+		return nil
+	}
+	tx, err := r.db.Begin()
+	if err != nil {
+		return fmt.Errorf("begin update api variants: %w", err)
+	}
+	defer func() { _ = tx.Rollback() }()
+
+	now := nowUTC()
+	stmt, err := tx.Prepare(`
+		UPDATE apis
+		SET variant = ?, updated_at = ?, pending_sync = 1
+		WHERE project_id = ? AND id = ? AND deleted_at IS NULL
+	`)
+	if err != nil {
+		return fmt.Errorf("prepare update api variants: %w", err)
+	}
+	defer stmt.Close()
+
+	cleanVariant := strings.TrimSpace(targetVariantID)
+	for _, apiID := range apiIDs {
+		if _, err := stmt.Exec(cleanVariant, now, projectID, apiID); err != nil {
+			return fmt.Errorf("update variant for api %q: %w", apiID, err)
+		}
+	}
+	return tx.Commit()
+}
+
+// ClearVariantFromAPIs moves all APIs assigned to variantID back to unassigned (general) inside projectID.
+// Owner: Liliana Roksanne Diaz Maldonado
+// Modified: 2026-12-01
+func (r *APIRepository) ClearVariantFromAPIs(projectID, variantID string) error {
+	_, err := r.db.Exec(`
+		UPDATE apis
+		SET variant = '', updated_at = ?, pending_sync = 1
+		WHERE project_id = ? AND variant = ? AND deleted_at IS NULL
+	`, nowUTC(), projectID, strings.TrimSpace(variantID))
+	return err
+}
+
+// SoftDeleteAPIsByVariant soft-deletes all active APIs belonging to variantID inside projectID.
+// Owner: Liliana Roksanne Diaz Maldonado
+// Modified: 2026-12-01
+func (r *APIRepository) SoftDeleteAPIsByVariant(projectID, variantID string) error {
+	now := nowUTC()
+	_, err := r.db.Exec(`
+		UPDATE apis
+		SET deleted_at = ?, updated_at = ?, pending_sync = 1
+		WHERE project_id = ? AND variant = ? AND deleted_at IS NULL
+	`, now, now, projectID, strings.TrimSpace(variantID))
+	return err
 }
 
 // ListAnalyticsRows fetches lightweight execution_history rows for Dashboard statistical aggregation.
@@ -473,6 +547,36 @@ func (r *APIRepository) GetExecutionRecord(id string) (*models.ExecutionRecord, 
 func (r *APIRepository) DeleteExecutionHistory(projectID, recordID string) error {
 	if recordID != "" {
 		_, err := r.db.Exec(`DELETE FROM execution_history WHERE project_id = ? AND id = ?`, projectID, recordID)
+		return err
+	}
+	_, err := r.db.Exec(`DELETE FROM execution_history WHERE project_id = ?`, projectID)
+	return err
+}
+
+// DeleteExecutionHistoryByScope clears execution history scoped strictly to a single API or a single Variant so other variants are never wiped.
+// Owner: Liliana Roksanne Diaz Maldonado
+// Modified: 2026-12-01
+func (r *APIRepository) DeleteExecutionHistoryByScope(projectID, apiID, variantID string) error {
+	cleanAPI := strings.TrimSpace(apiID)
+	if cleanAPI != "" {
+		_, err := r.db.Exec(`DELETE FROM execution_history WHERE project_id = ? AND api_id = ?`, projectID, cleanAPI)
+		return err
+	}
+	cleanVar := strings.TrimSpace(variantID)
+	if cleanVar != "" {
+		if cleanVar == "__general__" {
+			_, err := r.db.Exec(`
+				DELETE FROM execution_history
+				WHERE project_id = ?
+				  AND api_id IN (SELECT id FROM apis WHERE project_id = ? AND variant = '')
+			`, projectID, projectID)
+			return err
+		}
+		_, err := r.db.Exec(`
+			DELETE FROM execution_history
+			WHERE project_id = ?
+			  AND api_id IN (SELECT id FROM apis WHERE project_id = ? AND variant = ?)
+		`, projectID, projectID, cleanVar)
 		return err
 	}
 	_, err := r.db.Exec(`DELETE FROM execution_history WHERE project_id = ?`, projectID)

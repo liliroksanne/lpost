@@ -114,12 +114,32 @@ function addInputParam(): void {
   store.activeFlow?.inputParams.push({ name: '', defaultValue: '' });
 }
 
-// addApiBlock appends a visual API template block linked to the first available project API.
+// effectiveFlowVariant resolves the active variant context for API block selection (flow's variant or top strip variant).
+const effectiveFlowVariant = computed<string>(() => {
+  const fv = (store.activeFlow?.variant ?? '').trim();
+  if (fv) return fv;
+  if (store.activeVariantId && store.activeVariantId !== '__general__') return store.activeVariantId;
+  return '';
+});
+
+const variantScopedApis = computed(() => {
+  const v = effectiveFlowVariant.value;
+  if (!v) return store.apiSummaries;
+  return store.apiSummaries.filter((a) => (a.variant ?? '').trim() === v);
+});
+
+const otherVariantApis = computed(() => {
+  const v = effectiveFlowVariant.value;
+  if (!v) return [];
+  return store.apiSummaries.filter((a) => (a.variant ?? '').trim() !== v);
+});
+
+// addApiBlock appends a visual API template block linked to the first available API in the active variant.
 // Owner: Liliana Roksanne Diaz Maldonado
 // Modified: 2026-12-01
 function addApiBlock(): void {
   if (!store.activeFlow) return;
-  const defaultApi = store.apiSummaries[0];
+  const defaultApi = variantScopedApis.value[0] ?? store.apiSummaries[0];
   store.activeFlow.blocks.push({
     id: `blk-${Date.now()}`,
     type: 'api',
@@ -329,11 +349,11 @@ async function copyTraceJSON(): Promise<void> {
       </div>
 
       <div class="flow-list">
-        <div v-if="store.flowSummaries.length === 0" class="empty-hint lp-mono">
+        <div v-if="store.filteredFlowSummaries.length === 0" class="empty-hint lp-mono">
           {{ t('flows.empty') }}
         </div>
         <div
-          v-for="fl in store.flowSummaries"
+          v-for="fl in store.filteredFlowSummaries"
           :key="fl.id"
           class="flow-item"
           :class="{ active: store.activeFlow?.id === fl.id }"
@@ -350,7 +370,19 @@ async function copyTraceJSON(): Promise<void> {
               @blur="commitRename(fl.id)"
             />
             <template v-else>
-              <div class="flow-name lp-mono">{{ fl.name }}</div>
+              <div class="flow-name lp-mono">
+                <span>{{ fl.name }}</span>
+                <span
+                  v-if="!store.activeVariantId && fl.variant && store.getVariantById(fl.variant)"
+                  class="item-var-tag"
+                  :style="{
+                    borderColor: store.getVariantById(fl.variant)?.color || 'var(--lp-accent)',
+                    color: store.getVariantById(fl.variant)?.color || 'var(--lp-accent-muted)',
+                  }"
+                >
+                  {{ store.getVariantById(fl.variant)?.name }}
+                </span>
+              </div>
               <div class="flow-sub lp-mono">{{ fl.id }} · {{ fl.blockCount }} blk</div>
             </template>
           </div>
@@ -371,6 +403,17 @@ async function copyTraceJSON(): Promise<void> {
           <div class="title-row">
             <span class="lp-section-header">{{ t('flows.canvasTitle') }}</span>
             <span class="lp-badge">{{ store.activeFlow.id }}</span>
+            <select
+              v-if="store.projectVariants.length > 0"
+              v-model="store.activeFlow.variant"
+              class="lp-select flow-variant-select"
+              :title="t('variants.reqVariantLabel')"
+            >
+              <option value="">{{ t('variants.general') }}</option>
+              <option v-for="v in store.projectVariants" :key="v.id" :value="v.id">
+                {{ v.name }}
+              </option>
+            </select>
           </div>
           <div class="btn-row">
             <button class="lp-btn tiny-btn" @click="addApiBlock">{{ t('flows.addApiBlock') }}</button>
@@ -470,9 +513,29 @@ async function copyTraceJSON(): Promise<void> {
                     </div>
                     <select v-model="blk.apiId" class="lp-select">
                       <option value="">--</option>
-                      <option v-for="a in store.apiSummaries" :key="a.id" :value="a.id">
-                        [{{ a.method }}] {{ a.name }} ({{ a.path }})
-                      </option>
+                      <template v-if="effectiveFlowVariant && otherVariantApis.length > 0">
+                        <optgroup
+                          :label="
+                            t('variants.activeVariantGroup', {
+                              name: store.getVariantById(effectiveFlowVariant)?.name || effectiveFlowVariant,
+                            })
+                          "
+                        >
+                          <option v-for="a in variantScopedApis" :key="a.id" :value="a.id">
+                            [{{ a.method }}] {{ a.name }} ({{ a.path }})
+                          </option>
+                        </optgroup>
+                        <optgroup :label="t('variants.otherVariantsGroup')">
+                          <option v-for="a in otherVariantApis" :key="a.id" :value="a.id">
+                            [{{ a.method }}] {{ a.name }}{{ a.variant ? ` · ${store.getVariantById(a.variant)?.name || a.variant}` : '' }} ({{ a.path }})
+                          </option>
+                        </optgroup>
+                      </template>
+                      <template v-else>
+                        <option v-for="a in variantScopedApis" :key="a.id" :value="a.id">
+                          [{{ a.method }}] {{ a.name }} ({{ a.path }})
+                        </option>
+                      </template>
                     </select>
                   </div>
 
@@ -1106,5 +1169,29 @@ async function copyTraceJSON(): Promise<void> {
 .center-empty {
   padding: 36px 12px;
   text-align: center;
+}
+
+.flow-name {
+  display: flex;
+  align-items: center;
+  gap: 5px;
+}
+
+.item-var-tag {
+  font-size: 9px;
+  font-weight: 800;
+  padding: 0 4px;
+  border-radius: 3px;
+  border: 1px solid var(--lp-accent);
+  background: var(--lp-surface-elevated);
+  flex-shrink: 0;
+  margin-left: auto;
+}
+
+.flow-variant-select {
+  width: 120px;
+  padding: 3px 7px;
+  font-size: 11px;
+  font-weight: 700;
 }
 </style>
