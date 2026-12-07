@@ -44,6 +44,7 @@ type FlowBlock struct {
 	Type            string              `json:"type"` // api | condition
 	Label           string              `json:"label"`
 	Enabled         bool                `json:"enabled"`
+	OncePerRun      bool                `json:"oncePerRun,omitempty"`
 	APIID           string              `json:"apiId,omitempty"`
 	BodyOverrides   map[string]string   `json:"bodyOverrides,omitempty"`
 	HeaderOverrides map[string]string   `json:"headerOverrides,omitempty"`
@@ -100,6 +101,7 @@ type FlowStepTrace struct {
 	Label              string            `json:"label"`
 	APIID              string            `json:"apiId,omitempty"`
 	Status             string            `json:"status"` // passed | failed | skipped
+	SkipReason         string            `json:"skipReason,omitempty"`
 	ExecutionID        string            `json:"executionId,omitempty"`
 	HTTPStatus         int               `json:"httpStatus,omitempty"`
 	LatencyMs          int64             `json:"latencyMs,omitempty"`

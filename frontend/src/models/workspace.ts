@@ -246,6 +246,7 @@ export interface ExtractorDiagnostic {
 export type WorkspaceLog = HTTPWireLog | ExtractorDiagnostic;
 
 export interface HTTPWireLog {
+  fromFlow?: boolean;
   id: string;
   timestamp: string;
   projectId: string;
@@ -349,6 +350,7 @@ export interface FlowBlock {
   label: string;
   enabled: boolean;
   apiId?: string;
+  oncePerRun?: boolean;
   bodyOverrides?: Record<string, string>;
   headerOverrides?: Record<string, string>;
   queryOverrides?: Record<string, string>;
@@ -393,6 +395,7 @@ export interface FlowStepTrace {
   apiId?: string;
   status: 'passed' | 'failed' | 'skipped' | string;
   executionId?: string;
+  skipReason?: 'once' | 'disabled';
   httpStatus?: number;
   latencyMs?: number;
   resolvedUrl?: string;
@@ -496,7 +499,38 @@ export interface StressProfile {
   pendingSync: boolean;
 }
 
+export interface StressLocalMetrics {
+  cpuPercent?: number;
+  ramUsedBytes?: number;
+  ramTotalBytes?: number;
+  networkReceivedBytes?: number;
+  networkSentBytes?: number;
+}
+
+export interface StressRunSummary {
+  runId: string;
+  profileId: string;
+  profileName: string;
+  completed: number;
+  errors: number;
+  executedAt: string;
+}
+
+export interface StressExchange {
+  iteration: number;
+  step: number;
+  executionId: string;
+  method: string;
+  url: string;
+  status: number;
+  latencyMs: number;
+  requestPreview: string;
+  responsePreview: string;
+}
+
 export interface StressMetricsTick {
+  inFlight?: number;
+  local?: StressLocalMetrics;
   runId: string;
   running: boolean;
   elapsedMs: number;
@@ -512,6 +546,8 @@ export interface StressMetricsTick {
 }
 
 export interface StressRunResult {
+  peakInFlight?: number;
+  remoteHttpFailures?: number;
   runId: string;
   projectId: string;
   profileId?: string;

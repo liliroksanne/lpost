@@ -5,9 +5,12 @@
 -->
 <script setup lang="ts">
 import { FlowDependencyError, planFlowDependencies, precedingApiBlocks } from '@/services/flowDependencies';
+import DeviceFixtureControls from '@/components/DeviceFixtureControls.vue';
+import { qaResponseFields, type QAResponseField } from '@/services/qaResponseFields';
+import { validDeviceVariable, type syntheticDevice } from '@/services/syntheticDevices';
 import ApiCombobox from '@/components/ApiCombobox.vue';
-import { computed, nextTick, reactive, ref, watch } from 'vue';
-import type { FlowBlock, FlowStepTrace, FlowSummary } from '@/models/workspace';
+import { computed, nextTick, onBeforeUnmount, reactive, ref, watch } from 'vue';
+import type { ExecutionRecord, FlowBlock, FlowStepTrace, FlowSummary } from '@/models/workspace';
 import { useWorkspaceStore } from '@/controllers/workspaceStore';
 import { useI18n } from '@/services/i18nService';
 import { wailsBridge } from '@/services/wailsBridge';
@@ -28,8 +31,41 @@ const renameDraft = ref('');
 const savedFlash = ref(false);
 const copiedTrace = ref(false);
 const editorOpen = ref(false);
+const editBlockId = ref<string | null>(null);
+const editorBlock = computed(() => store.activeFlow?.blocks.find((block) => block.id === editBlockId.value));
+const graphLayout = ref<HTMLElement | null>(null);
+const activeNodeId = ref('');
+const addMenu = ref<{ x: number; y: number; after: string | null } | null>(null);
+const addMenuRef = ref<HTMLElement | null>(null);
+const dragBlockId = ref('');
+const dropPosition = ref<{ id: string; after: boolean } | null>(null);
+type BranchKey = 'onTrue' | 'onFalse';
+const linkDraft = ref<{ id: string; key: BranchKey } | null>(null);
+const jumpLines = ref<{ id: string; key: BranchKey; path: string }[]>([]);
+let resizeObserver: ResizeObserver | undefined;
 const editorRef = ref<HTMLElement | null>(null);
 const inspector = ref<FlowStepTrace | null>(null);
+const blockTesting = ref(false);
+const sampledTraces = ref<Record<string, FlowStepTrace>>({});
+const sample = ref<{
+  blockId: string;
+  fields: QAResponseField[];
+  trace: FlowStepTrace;
+} | null>(null);
+const sampleSearch = ref('');
+const samplePath = ref('');
+const sampleVariable = ref('');
+const sampleExpected = ref('');
+const sampleMode = ref<'extract' | 'saved'>('extract');
+const sampleOperator = ref<'eq' | 'neq' | 'not_empty'>('eq');
+const skipSampleSource = ref(false);
+const fixtureNotice = ref('');
+const filteredSampleFields = computed(() => {
+  const query = sampleSearch.value.trim().toLowerCase();
+  return sample.value?.fields.filter((field) => !query || field.path === samplePath.value ||
+    (field.path + ' ' + field.value).toLowerCase().includes(query)) ?? [];
+});
+const currentSampleField = computed(() => sample.value?.fields.find((field) => field.path === samplePath.value));
 const selectedScenario = ref(-1);
 const graphRef = ref<HTMLElement | null>(null);
 const dependenciesBusy = ref(false);
@@ -55,13 +91,27 @@ const visibleRun = computed(() => batch.value
   ? batch.value.results[selectedScenario.value] ??
     batch.value.results.find((item) => !item.success) ?? batch.value.results[0]
   : belongsToFlow(store.lastFlowRun) ? store.lastFlowRun : null);
-const stepTraceByBlockId = computed(() => live.value?.steps ??
-  Object.fromEntries((visibleRun.value?.steps ?? []).map((step) => [step.blockId, step])));
+const stepTraceByBlockId = computed<Record<string, FlowStepTrace>>(() => {
+  if (live.value) return live.value.steps;
+  const steps: Record<string, FlowStepTrace> = {};
+  for (const step of visibleRun.value?.steps ?? []) {
+    if (step.skipReason !== 'once' || !steps[step.blockId]) steps[step.blockId] = step;
+  }
+  return steps;
+});
 
 watch(() => [store.activeFlow?.id, store.activeFlow?.projectId], () => {
   editorOpen.value = false;
   inspector.value = null;
+  sample.value = null;
+  sampledTraces.value = {};
   selectedScenario.value = -1;
+  editBlockId.value = null;
+  activeNodeId.value = '';
+  addMenu.value = null;
+  linkDraft.value = null;
+  dragBlockId.value = '';
+  dropPosition.value = null;
 });
 watch(batch, () => { selectedScenario.value = -1; });
 watch(() => Object.values(live.value?.steps ?? {}).find((step) => step.status === 'running')?.blockId, async (id) => {
@@ -76,6 +126,11 @@ function graphNode(id: string): HTMLElement | undefined {
 }
 
 async function editFlow(id?: string): Promise<void> {
+  if (store.executingFlow) return;
+  editBlockId.value = id ?? null;
+  if (sample.value?.blockId !== id) sample.value = null;
+  fixtureNotice.value = '';
+  if (id) activeNodeId.value = id;
   editorOpen.value = true;
   await nextTick();
   if (!id) {
@@ -98,13 +153,285 @@ function branchLabel(action: string): string {
   return t('flows.actionContinue');
 }
 
-function branchActions(block: FlowBlock): { label: string; action: string }[] {
+function branchActions(block: FlowBlock): { key: BranchKey; label: string; action: string }[] {
   if (!block.condition || !block.enabled) return [];
   return [
-    { label: t('flows.trueBranch'), action: block.condition.onTrue || 'continue' },
-    { label: t('flows.falseBranch'), action: block.condition.onFalse || 'continue' },
+    { key: 'onTrue', label: t('flows.trueBranch'), action: block.condition.onTrue || 'continue' },
+    { key: 'onFalse', label: t('flows.falseBranch'), action: block.condition.onFalse || 'continue' },
   ];
 }
+
+function openAddMenu(event: MouseEvent, after: string | null = null): void {
+  if (!store.activeFlow || store.executingFlow || dependenciesBusy.value) return;
+  const anchor = event.currentTarget instanceof Element ? event.currentTarget.getBoundingClientRect() : null;
+  addMenu.value = {
+    x: Math.max(8, Math.min(event.clientX || (anchor ? anchor.left : 8), window.innerWidth - 230)),
+    y: Math.max(8, Math.min(event.clientY || (anchor ? anchor.bottom : 8), window.innerHeight - (after ? 203 : 132))),
+    after,
+  };
+  void nextTick(() => addMenuRef.value?.querySelector('button')?.focus());
+}
+
+function addGraphBlock(type: 'api' | 'condition', useError = false): void {
+  const blocks = store.activeFlow?.blocks;
+  if (!blocks || store.executingFlow || dependenciesBusy.value) return;
+  const after = addMenu.value?.after;
+  addMenu.value = null;
+  const block = type === 'api' ? apiBlock('', 'API Step') : {
+    id: 'cond-' + crypto.randomUUID(),
+    type: 'condition',
+    label: useError ? t('flows.errorCondition') : 'If / Else',
+    enabled: true,
+    condition: {
+      leftOperand: useError ? 'lastError' : 'status',
+      operator: useError ? 'not_empty' : 'eq',
+      rightValue: useError ? '' : '200',
+      onTrue: 'continue',
+      onFalse: useError ? 'continue' : 'stop_fail',
+    },
+  };
+  const afterIndex = blocks.findIndex((item) => item.id === after);
+  blocks.splice(afterIndex < 0 ? blocks.length : afterIndex + 1, 0, block);
+  void editFlow(block.id);
+}
+
+function chooseGraphNode(id: string): void {
+  if (linkDraft.value) connectBranch(id);
+  else activeNodeId.value = id;
+}
+
+function startBlockDrag(event: DragEvent, id: string): void {
+  if (store.executingFlow || dependenciesBusy.value) { event.preventDefault(); return; }
+  dragBlockId.value = id;
+  linkDraft.value = null;
+  activeNodeId.value = id;
+  if (event.dataTransfer) {
+    event.dataTransfer.effectAllowed = 'move';
+    event.dataTransfer.setData('text/plain', id);
+  }
+}
+
+function startBranchDrag(event: DragEvent, id: string, key: BranchKey): void {
+  if (store.executingFlow || dependenciesBusy.value) { event.preventDefault(); return; }
+  dragBlockId.value = '';
+  linkDraft.value = { id, key };
+  if (event.dataTransfer) {
+    event.dataTransfer.effectAllowed = 'link';
+    event.dataTransfer.setData('text/plain', id + ':' + key);
+  }
+}
+
+function dragOverNode(event: DragEvent, id: string): void {
+  if ((!dragBlockId.value && !linkDraft.value) || store.executingFlow || id === dragBlockId.value || id === linkDraft.value?.id) return;
+  event.preventDefault();
+  if (event.dataTransfer) event.dataTransfer.dropEffect = linkDraft.value ? 'link' : 'move';
+  if (!(event.currentTarget instanceof HTMLElement) || linkDraft.value) return;
+  const bounds = event.currentTarget.getBoundingClientRect();
+  dropPosition.value = { id, after: event.clientY >= bounds.top + bounds.height / 2 };
+}
+
+function connectBranch(target: string): void {
+  const draft = linkDraft.value;
+  const blocks = store.activeFlow?.blocks;
+  if (!draft || !blocks || store.executingFlow || dependenciesBusy.value || draft.id === target) return;
+  const source = blocks.find((block) => block.id === draft.id);
+  if (source?.condition && blocks.some((block) => block.id === target)) {
+    source.condition[draft.key] = 'jump:' + target;
+  }
+  linkDraft.value = null;
+}
+
+function finishGraphDrag(): void {
+  dragBlockId.value = '';
+  dropPosition.value = null;
+  linkDraft.value = null;
+}
+
+function dropOnNode(event: DragEvent, id: string): void {
+  if (linkDraft.value) {
+    event.preventDefault();
+    connectBranch(id);
+  } else if (dragBlockId.value && dropPosition.value?.id === id && !store.executingFlow && !dependenciesBusy.value) {
+    event.preventDefault();
+    const blocks = store.activeFlow?.blocks;
+    const from = blocks?.findIndex((block) => block.id === dragBlockId.value) ?? -1;
+    if (blocks && from >= 0) {
+      const [block] = blocks.splice(from, 1);
+      const target = blocks.findIndex((item) => item.id === id);
+      blocks.splice(target + (dropPosition.value.after ? 1 : 0), 0, block);
+    }
+  }
+  finishGraphDrag();
+}
+
+async function removeGraphBlock(id: string): Promise<void> {
+  addMenu.value = null;
+  const selected = store.activeFlow;
+  const toDelete = selected?.blocks.find((item) => item.id === id);
+  if (!selected || !toDelete || store.executingFlow || dependenciesBusy.value || blockTesting.value) return;
+  const confirmed = await store.askConfirm(t('flows.deleteBlock'), t('flows.deleteBlockConfirm', { name: toDelete.label }), t('sidebar.delete'));
+  if (!confirmed || store.activeFlow !== selected) return;
+  const blocks = store.activeFlow?.blocks;
+  const index = blocks?.findIndex((block) => block.id === id) ?? -1;
+  if (!blocks || index < 0 || store.executingFlow || dependenciesBusy.value) return;
+  blocks.splice(index, 1);
+  for (const block of blocks) {
+    if (!block.condition) continue;
+    if (block.condition.onTrue === 'jump:' + id) block.condition.onTrue = 'continue';
+    if (block.condition.onFalse === 'jump:' + id) block.condition.onFalse = 'continue';
+  }
+  activeNodeId.value = '';
+  editorOpen.value = false;
+}
+
+function chooseSampleField(path: string): void {
+  samplePath.value = path;
+  const field = currentSampleField.value;
+  if (!field) return;
+  sampleExpected.value = field.value;
+  const key = field.key.replace(/[^A-Za-z0-9_]/g, '_');
+  sampleVariable.value = validDeviceVariable(key) ? key : validDeviceVariable('qa_' + key) ? 'qa_' + key : 'qa_valor';
+}
+
+async function showBlockSample(block: FlowBlock, runNow: boolean): Promise<void> {
+  const flow = store.activeFlow;
+  if (!flow || !block.apiId || blockTesting.value || store.executingFlow || dependenciesBusy.value) return;
+  blockTesting.value = true;
+  sample.value = null;
+  sampleSearch.value = '';
+  samplePath.value = '';
+  sampleMode.value = 'extract';
+  sampleOperator.value = 'eq';
+  skipSampleSource.value = false;
+  try {
+    let trace = sampledTraces.value[block.id] ?? stepTraceByBlockId.value[block.id];
+    if (runNow) {
+      const overrides = Object.fromEntries(Object.entries(runtimeOverrides).filter(([, value]) => value?.trim()));
+      const result = await wailsBridge.testFlowBlock(flow, block.id, overrideEnvId.value, overrideBaseUrl.value.trim(), overrides);
+      trace = result.steps[0];
+      if (trace?.executionId && store.activeFlow === flow) sampledTraces.value[block.id] = trace;
+    }
+    let execution: ExecutionRecord | undefined;
+    if (!trace?.executionId && !runNow && store.activeProject?.id === flow.projectId) {
+      const project = store.activeProject;
+      const env = project.environments.find((item) => item.id === (overrideEnvId.value || project.activeEnvId)) ??
+        project.environments[0];
+      const base = overrideBaseUrl.value.trim() || (!overrideEnvId.value ? project.customBaseUrl?.trim() : '') || env?.baseUrl || '';
+      const history = await wailsBridge.listExecutionHistory(flow.projectId, block.apiId, 200);
+      execution = (history ?? []).find((record) => record.envId === (env?.id ?? project.activeEnvId) && record.baseUrl === base);
+      if (execution) {
+        trace = {
+          blockId: block.id, blockType: 'api', label: block.label, apiId: block.apiId,
+          executionId: execution.id, httpStatus: execution.statusCode,
+          status: execution.error || !execution.assertionsPass ? 'failed' : 'passed',
+          error: execution.error,
+        };
+      }
+    }
+    if (!trace?.executionId) {
+      store.showError(t('flows.testBlock'), trace?.error || t('flows.noBlockSample'));
+      return;
+    }
+    const payload = execution ?? (JSON.parse(await wailsBridge.exportRunJSON(trace.executionId)) as { run: ExecutionRecord }).run;
+    if (store.activeFlow !== flow || editorBlock.value?.id !== block.id) return;
+    const fields = qaResponseFields(payload.responseBody);
+    sample.value = { blockId: block.id, fields, trace };
+    if (fields.length) chooseSampleField(fields[0].path);
+  } catch (error) {
+    store.showError(t('flows.testBlock'), error instanceof Error ? error.message : String(error));
+  } finally {
+    blockTesting.value = false;
+  }
+}
+
+function saveInputValue(name: string, value: string): void {
+  const inputs = store.activeFlow?.inputParams;
+  if (!inputs) return;
+  const current = inputs.find((item) => item.name === name);
+  if (current) current.defaultValue = value;
+  else inputs.push({ name, defaultValue: value });
+  delete runtimeOverrides[name];
+}
+
+async function addConditionFromSample(block: FlowBlock): Promise<void> {
+  const flow = store.activeFlow;
+  const field = currentSampleField.value;
+  const name = sampleVariable.value.trim();
+  if (!flow || !field || sample.value?.blockId !== block.id) return;
+  if (!validDeviceVariable(name)) {
+    store.showError(t('dialog.validationTitle'), t('fixtures.invalidMapping'));
+    return;
+  }
+  if (sampleMode.value === 'saved') {
+    saveInputValue(name, field.value);
+    if (skipSampleSource.value) block.enabled = false;
+  } else {
+    const extractors = block.extractors ?? (block.extractors = []);
+    const existing = extractors.find((item) => item.variableName === name);
+    if (existing) existing.jsonPath = field.path;
+    else extractors.push({ variableName: name, jsonPath: field.path });
+  }
+
+  const condition: FlowBlock = {
+    id: 'cond-' + crypto.randomUUID(),
+    type: 'condition',
+    label: 'IF ' + name,
+    enabled: true,
+    condition: { leftOperand: '{{' + name + '}}', operator: sampleOperator.value, rightValue: sampleExpected.value,
+      onTrue: 'continue', onFalse: 'continue' },
+  };
+  flow.blocks.splice(flow.blocks.findIndex((item) => item.id === block.id) + 1, 0, condition);
+  await editFlow(condition.id);
+}
+
+function useSyntheticSerial(block: FlowBlock, variable: string, path: string, rows: ReturnType<typeof syntheticDevice>[]): void {
+  const device = rows[0];
+  if (!device) return;
+  saveInputValue(variable, device.serial);
+  if (path) (block.bodyOverrides ??= {})[path] = '{{' + variable + '}}';
+  fixtureNotice.value = variable + ' = ' + device.serial + (path ? ' → ' + path : '');
+}
+
+function conditionCaption(block: FlowBlock): string {
+  const condition = block.condition;
+  if (!condition) return '';
+  return [condition.leftOperand, condition.operator, condition.rightValue].filter(Boolean).join(' ');
+}
+
+function measureJumpLines(): void {
+  const surface = graphLayout.value;
+  if (!surface) return;
+  const bounds = surface.getBoundingClientRect();
+  const next: typeof jumpLines.value = [];
+  for (const block of store.activeFlow?.blocks ?? []) {
+    for (const branch of branchActions(block)) {
+      if (!branch.action.startsWith('jump:')) continue;
+      const origin = graphNode(block.id)?.querySelector<HTMLElement>(`[data-branch-port="${branch.key}"]`);
+      const target = graphNode(branch.action.slice(5))?.querySelector<HTMLElement>('.flow-node');
+      if (!origin || !target) continue;
+      const from = origin.getBoundingClientRect();
+      const to = target.getBoundingClientRect();
+      const sx = from.right - bounds.left;
+      const sy = (from.top + from.bottom) / 2 - bounds.top;
+      const tx = to.right - bounds.left;
+      const ty = (to.top + to.bottom) / 2 - bounds.top;
+      const lane = bounds.width - 9 - (next.length % 4) * 8;
+      next.push({ id: block.id, key: branch.key, path: `M ${sx} ${sy} H ${lane} V ${ty} H ${tx + 2}` });
+    }
+  }
+  jumpLines.value = next;
+}
+
+watch(graphLayout, (surface) => {
+  resizeObserver?.disconnect();
+  if (!surface) { jumpLines.value = []; return; }
+  resizeObserver = new ResizeObserver(measureJumpLines);
+  resizeObserver.observe(surface);
+  measureJumpLines();
+}, { flush: 'post' });
+watch(() => (store.activeFlow?.blocks ?? []).map((block) =>
+  [block.id, block.label, block.enabled, block.condition?.onTrue, block.condition?.onFalse]), measureJumpLines, { flush: 'post' });
+onBeforeUnmount(() => resizeObserver?.disconnect());
 
 function stepStatus(block: FlowBlock): string {
   return stepTraceByBlockId.value[block.id]?.status ?? (!block.enabled ? 'skipped' : visibleRun.value ? 'notRun' : 'pending');
@@ -247,43 +574,6 @@ async function prepareDependencies(block: FlowBlock, chosen = block.apiId, revie
   }
 }
 
-function addApiBlock(): void {
-  if (!store.activeFlow || dependenciesBusy.value) return;
-  store.activeFlow.blocks.push(apiBlock('', 'API Step'));
-}
-
-// addConditionBlock appends a visual If / Else conditional branching block.
-// Owner: Liliana Roksanne Diaz Maldonado
-// Modified: 2026-12-01
-function addConditionBlock(): void {
-  if (!store.activeFlow) return;
-  store.activeFlow.blocks.push({
-    id: `cond-${Date.now()}`,
-    type: 'condition',
-    label: 'If / Else Check',
-    enabled: true,
-    condition: {
-      leftOperand: 'status',
-      operator: 'eq',
-      rightValue: '200',
-      onTrue: 'continue',
-      onFalse: 'stop_fail',
-    },
-  });
-}
-
-// moveBlock reorders a visual block up or down in the flow sequence.
-// Owner: Liliana Roksanne Diaz Maldonado
-// Modified: 2026-12-01
-function moveBlock(index: number, delta: number): void {
-  const blocks = store.activeFlow?.blocks;
-  if (!blocks || dependenciesBusy.value) return;
-  const target = index + delta;
-  if (target < 0 || target >= blocks.length) return;
-  const [item] = blocks.splice(index, 1);
-  blocks.splice(target, 0, item);
-}
-
 // addBodyOverride attaches a key=value JSON field override to an API block.
 // Owner: Liliana Roksanne Diaz Maldonado
 // Modified: 2026-12-01
@@ -366,7 +656,7 @@ async function handleSave(): Promise<void> {
 // Owner: Liliana Roksanne Diaz Maldonado
 // Modified: 2026-12-01
 async function handleRunFlow(): Promise<void> {
-  if (dependenciesBusy.value) return;
+  if (dependenciesBusy.value || blockTesting.value) return;
   if (!store.activeFlow) return;
   if (store.activeFlow.blocks.length === 0) {
     store.showError(t('dialog.validationTitle'), t('dialog.flowEmptyBlocks'));
@@ -386,7 +676,7 @@ async function handleRunFlow(): Promise<void> {
 // Owner: Liliana Roksanne Diaz Maldonado
 // Modified: 2026-12-01
 async function handleRunBatch(): Promise<void> {
-  if (dependenciesBusy.value) return;
+  if (dependenciesBusy.value || blockTesting.value) return;
   if (!store.activeFlow) return;
   if (store.activeFlow.blocks.length === 0) {
     store.showError(t('dialog.validationTitle'), t('dialog.flowEmptyBlocks'));
@@ -506,21 +796,23 @@ async function copyTraceJSON(): Promise<void> {
       </div>
     </aside>
 
-    <section class="flow-canvas lp-card">
+    <section class="flow-canvas lp-card" @contextmenu.prevent="openAddMenu($event)">
       <template v-if="store.activeFlow">
-        <header class="bar-top">
+        <header class="bar-top" @contextmenu.stop>
           <div class="title-row">
             <span class="lp-section-header">{{ t('flows.graphTitle') }}</span>
             <strong class="lp-mono">{{ store.activeFlow.name }}</strong>
           </div>
           <div class="btn-row">
             <button type="button" class="lp-btn tiny-btn" :disabled="store.executingFlow" @click="editFlow()">
-              {{ t('flows.editBlocks') }}
+              {{ t('flows.graphSettings') }}
             </button>
+            <button type="button" class="lp-btn tiny-btn" :disabled="store.executingFlow || dependenciesBusy"
+              @click="openAddMenu($event)">{{ t('flows.addGraphBlock') }}</button>
             <button v-if="visibleRun" type="button" class="lp-btn tiny-btn" @click="copyTraceJSON">
               {{ copiedTrace ? t('portability.copied') : t('flows.copyTrace') }}
             </button>
-            <button type="button" class="lp-btn lp-btn-primary tiny-btn" :disabled="store.executingFlow || dependenciesBusy" @click="handleRunFlow">
+            <button type="button" class="lp-btn lp-btn-primary tiny-btn" :disabled="store.executingFlow || dependenciesBusy || blockTesting" @click="handleRunFlow">
               {{ store.executingFlow ? t('flows.running') : t('flows.run') }}
             </button>
           </div>
@@ -544,19 +836,43 @@ async function copyTraceJSON(): Promise<void> {
 
         <div v-if="store.activeFlow.blocks.length === 0" class="empty-hint lp-mono center-empty">
           <p>{{ t('flows.emptyGraph') }}</p>
-          <button class="lp-btn tiny-btn" @click="editFlow()">{{ t('flows.editBlocks') }}</button>
+          <button class="lp-btn tiny-btn" @click="openAddMenu($event)">{{ t('flows.addGraphBlock') }}</button>
         </div>
-        <ol v-else ref="graphRef" class="connected-flow">
+        <div v-else class="graph-scroll">
+          <p v-if="linkDraft" class="graph-hint lp-mono" role="status">
+            {{ t('flows.chooseLinkTarget') }}
+            <button type="button" class="lp-btn tiny-btn" @click="finishGraphDrag">{{ t('tabs.cancel') }}</button>
+          </p>
+          <div ref="graphLayout" class="graph-layout">
+            <svg class="jump-lines" aria-hidden="true">
+              <defs><marker id="flow-jump-arrow" markerWidth="7" markerHeight="7" refX="6" refY="3.5" orient="auto">
+                <path d="M0 0L7 3.5L0 7Z" />
+              </marker></defs>
+              <path v-for="line in jumpLines" :key="line.id + line.key" :d="line.path" marker-end="url(#flow-jump-arrow)"
+                :class="{ taken: stepTraceByBlockId[line.id]?.conditionResult === (line.key === 'onTrue') }" />
+            </svg>
+            <ol ref="graphRef" class="connected-flow">
           <li v-for="(block, index) in store.activeFlow.blocks" :key="block.id" class="connected-step"
             :data-flow-node="block.id"
-            :class="['node-' + stepStatus(block), { 'has-next': index < store.activeFlow.blocks.length - 1 &&
+            @contextmenu.prevent.stop="openAddMenu($event, block.id)"
+            @dragover="dragOverNode($event, block.id)" @drop="dropOnNode($event, block.id)"
+            :class="['node-' + stepStatus(block), { 'node-selected': activeNodeId === block.id,
+              'drop-before-node': dropPosition?.id === block.id && !dropPosition.after,
+              'drop-after-node': dropPosition?.id === block.id && dropPosition.after,
+              'has-next': index < store.activeFlow.blocks.length - 1 &&
               (!block.condition || !block.enabled || branchActions(block).some((branch) => branch.action === 'continue')) }]">
-            <article class="flow-node lp-card-muted">
+            <article class="flow-node lp-card-muted" :class="{ 'condition-node': block.type === 'condition' }"
+              tabindex="0" @click="chooseGraphNode(block.id)" @dblclick="!linkDraft && editFlow(block.id)"
+              @keydown.enter.self.prevent="linkDraft ? connectBranch(block.id) : editFlow(block.id)">
               <div class="node-top">
-                <span class="node-index lp-mono">{{ index + 1 }}</span>
+                <span class="drag-handle" :draggable="!store.executingFlow && !dependenciesBusy"
+                  :title="t('flows.dragNode')" @dragstart="startBlockDrag($event, block.id)" @dragend="finishGraphDrag">⠿</span>
+                <span class="node-index lp-mono" :class="{ 'diamond-node': block.type === 'condition' }">
+                  <span>{{ block.type === 'condition' ? '?' : index + 1 }}</span>
+                </span>
                 <div class="node-name">
                   <strong class="lp-mono">{{ block.label }}</strong>
-                  <span class="node-id lp-mono">{{ block.apiId || (block.type === 'condition' ? 'IF / ELSE' : block.type) }}</span>
+                  <span class="node-id lp-mono">{{ block.type === 'condition' ? conditionCaption(block) : block.apiId || block.type }}</span>
                 </div>
                 <span class="lp-badge" :class="{
                   'lp-badge-success': stepStatus(block) === 'passed',
@@ -568,46 +884,56 @@ async function copyTraceJSON(): Promise<void> {
                   </template>
                 </span>
                 <button v-if="stepTraceByBlockId[block.id] && stepStatus(block) !== 'running'" type="button"
-                  class="lp-btn tiny-btn" @click="inspector = stepTraceByBlockId[block.id]">
+                  class="lp-btn tiny-btn" @click.stop="inspector = stepTraceByBlockId[block.id]">
                   {{ t('flows.stepConsole') }}
                 </button>
-                <button type="button" class="lp-btn tiny-btn" :disabled="store.executingFlow" @click="editFlow(block.id)">
+                <button type="button" class="lp-btn tiny-btn" :disabled="store.executingFlow" @click.stop="editFlow(block.id)">
                   {{ t('variants.editBtn') }}
                 </button>
               </div>
               <div v-if="block.condition && block.enabled" class="branch-links">
-                <template v-for="branch in branchActions(block)" :key="branch.label">
-                  <button v-if="branch.action.startsWith('jump:')" type="button" class="lp-btn tiny-btn"
-                    :class="{ 'lp-btn-selected': stepTraceByBlockId[block.id]?.branchAction === branch.action }"
-                    @click="graphNode(branch.action.slice(5))?.scrollIntoView({ block: 'nearest' })">
-                    {{ branch.label }} · {{ branchLabel(branch.action) }}
-                  </button>
-                  <span v-else class="lp-badge"
-                    :class="{ 'lp-badge-success': stepTraceByBlockId[block.id]?.branchAction === branch.action }">
-                    {{ branch.label }} · {{ branchLabel(branch.action) }}
-                  </span>
-                </template>
+                <button v-for="branch in branchActions(block)" :key="branch.key" type="button" class="lp-btn tiny-btn branch-port"
+                  :data-branch-port="branch.key" :draggable="!store.executingFlow && !dependenciesBusy"
+                  :disabled="store.executingFlow" :title="t('flows.connectBranch')"
+                  :class="{ 'lp-btn-selected': linkDraft?.id === block.id && linkDraft.key === branch.key,
+                    'branch-taken': stepTraceByBlockId[block.id]?.conditionResult === (branch.key === 'onTrue') }"
+                  @dragstart.stop="startBranchDrag($event, block.id, branch.key)" @dragend="finishGraphDrag"
+                  @click.stop="linkDraft = { id: block.id, key: branch.key }">
+                  {{ branch.label }} · {{ branchLabel(branch.action) }}
+                </button>
               </div>
               <p v-if="stepTraceByBlockId[block.id]?.error" class="err-line lp-mono">{{ stepTraceByBlockId[block.id].error }}</p>
             </article>
           </li>
-        </ol>
+            </ol>
+          </div>
+        </div>
       </template>
       <div v-else class="empty-hint lp-mono center-empty">{{ t('flows.selectPrompt') }}</div>
     </section>
 
     <Teleport to="body">
+      <div v-if="addMenu" class="graph-menu-cover" @mousedown.self="addMenu = null"
+        @contextmenu.self.prevent="addMenu = null" @keydown.esc.stop="addMenu = null">
+        <div ref="addMenuRef" class="graph-menu lp-card" :style="{ left: addMenu.x + 'px', top: addMenu.y + 'px' }">
+          <button type="button" class="lp-btn" @click="addGraphBlock('api')">{{ t('flows.addApiBlock') }}</button>
+          <button type="button" class="lp-btn" @click="addGraphBlock('condition')">{{ t('flows.addCondBlock') }}</button>
+          <button type="button" class="lp-btn" @click="addGraphBlock('condition', true)">{{ t('flows.errorCondition') }}</button>
+          <button v-if="addMenu.after" type="button" class="lp-btn lp-btn-danger" @click="removeGraphBlock(addMenu.after)">
+            {{ t('flows.deleteBlock') }}
+          </button>
+        </div>
+      </div>
       <div v-if="editorOpen && store.activeFlow" class="lp-modal-backdrop" @click.self="editorOpen = false"
         @keydown.esc.stop="editorOpen = false">
-        <section ref="editorRef" class="lp-modal flow-editor" role="dialog" aria-modal="true"
-          :aria-label="t('flows.editBlocks')">
+        <section ref="editorRef" class="lp-modal flow-editor" :class="{ 'single-block-editor': editorBlock }" role="dialog" aria-modal="true"
+          :aria-label="editorBlock?.label || t('flows.graphSettings')">
       <template v-if="store.activeFlow">
         <div class="bar-top">
           <div class="title-row">
-            <span class="lp-section-header">{{ t('flows.canvasTitle') }}</span>
-            <span class="lp-badge">{{ store.activeFlow.id }}</span>
+            <span class="lp-section-header">{{ editorBlock?.label || t('flows.graphSettings') }}</span>
             <select
-              v-if="store.projectVariants.length > 0"
+              v-if="!editorBlock && store.projectVariants.length > 0"
               v-model="store.activeFlow.variant"
               class="lp-select flow-variant-select"
               :title="t('variants.reqVariantLabel')"
@@ -620,12 +946,10 @@ async function copyTraceJSON(): Promise<void> {
           </div>
           <div class="btn-row">
             <button type="button" class="lp-btn tiny-btn" @click="editorOpen = false">{{ t('tabs.close') }}</button>
-            <button class="lp-btn tiny-btn" @click="addApiBlock">{{ t('flows.addApiBlock') }}</button>
-            <button class="lp-btn tiny-btn" @click="addConditionBlock">{{ t('flows.addCondBlock') }}</button>
             <button class="lp-btn tiny-btn" :disabled="store.savingFlow" @click="handleSaveAndClose">
               {{ savedFlash ? t('flows.saved') : t('flows.save') }}
             </button>
-            <button
+            <button v-if="!editorBlock"
               class="lp-btn lp-btn-primary tiny-btn"
               :disabled="store.executingFlow"
               @click="handleRunFlow"
@@ -637,7 +961,7 @@ async function copyTraceJSON(): Promise<void> {
 
         <div class="canvas-scroll">
           <!-- Input Parameters & Single-Run Overrides -->
-          <div class="sub-card lp-card-muted">
+          <div v-if="!editorBlock" class="sub-card lp-card-muted">
             <div class="bar-top">
               <div class="label-help">
                 <span class="lp-label">{{ t('flows.inputParamsTitle') }}</span>
@@ -688,8 +1012,8 @@ async function copyTraceJSON(): Promise<void> {
 
           <!-- Visual Block Sequence -->
           <p v-if="dependencyNotice" class="lp-badge lp-badge-success" role="status">{{ dependencyNotice }}</p>
-          <div class="blocks-stack">
-            <div v-for="(blk, idx) in store.activeFlow.blocks" :key="blk.id" class="block-wrapper" :data-edit-block="blk.id">
+          <div v-if="editorBlock" class="blocks-stack">
+            <div v-for="blk in [editorBlock]" :key="blk.id" class="block-wrapper" :data-edit-block="blk.id">
               <div
                 class="block-card lp-card"
                 :class="stepTraceByBlockId[blk.id] ? 'trace-' + stepTraceByBlockId[blk.id].status : ''"
@@ -698,17 +1022,17 @@ async function copyTraceJSON(): Promise<void> {
                   <div class="block-head-left">
                     <input v-model="blk.enabled" type="checkbox" :disabled="dependenciesBusy"
                       @change="blk.type === 'api' && blk.enabled && prepareDependencies(blk)" />
-                    <span class="lp-badge">{{ idx + 1 }} · {{ blk.type.toUpperCase() }}</span>
+                    <span class="lp-badge">{{ blk.type.toUpperCase() }}</span>
                     <input v-model="blk.label" class="lp-input block-label-in" />
                   </div>
                   <div class="btn-row">
-                    <button class="lp-btn tiny-btn" @click="moveBlock(idx, -1)">↑</button>
-                    <button class="lp-btn tiny-btn" @click="moveBlock(idx, 1)">↓</button>
-                    <button class="lp-btn tiny-btn" :disabled="dependenciesBusy" @click="store.activeFlow.blocks.splice(idx, 1)">
-                      ×
-                    </button>
+                    <button type="button" class="lp-btn lp-btn-danger tiny-btn" :disabled="dependenciesBusy"
+                      @click="removeGraphBlock(blk.id)">{{ t('sidebar.delete') }}</button>
                   </div>
                 </div>
+                <label class="once-option lp-mono">
+                  <input v-model="blk.oncePerRun" type="checkbox" /> {{ t('flows.oncePerRun') }}
+                </label>
 
                 <!-- API Template Block Body -->
                 <template v-if="blk.type === 'api'">
@@ -729,6 +1053,55 @@ async function copyTraceJSON(): Promise<void> {
                     <button type="button" class="lp-btn tiny-btn" :disabled="dependenciesBusy || !blk.apiId || !blk.enabled"
                       @click="prepareDependencies(blk, blk.apiId, true)">{{ t('flows.dependenciesTitle') }}</button>
                   </div>
+
+                  <section class="block-section sample-tools">
+                    <div class="btn-row">
+                      <button type="button" class="lp-btn lp-btn-primary tiny-btn" :disabled="!blk.apiId || blockTesting || dependenciesBusy"
+                        @click="showBlockSample(blk, true)">{{ t(blockTesting ? 'flows.running' : 'flows.testBlock') }}</button>
+                      <button v-if="blk.apiId" type="button" class="lp-btn tiny-btn"
+                        :disabled="blockTesting" @click="showBlockSample(blk, false)">{{ t('flows.usePreviousSample') }}</button>
+                    </div>
+                    <div v-if="sample?.blockId === blk.id" class="sample-config">
+                      <button type="button" class="lp-btn tiny-btn" @click="inspector = sample.trace">{{ t('flows.stepConsole') }}</button>
+                      <strong class="lp-label">{{ t('flows.conditionFromResponse') }}</strong>
+                      <template v-if="sample.fields.length">
+                        <input v-model="sampleSearch" class="lp-input" :placeholder="t('find.panel')" :aria-label="t('find.panel')" />
+                        <select class="lp-select" :value="samplePath" :aria-label="t('extract.field')"
+                          @change="chooseSampleField(($event.target as HTMLSelectElement).value)">
+                          <option v-for="field in filteredSampleFields" :key="field.path" :value="field.path">
+                            {{ field.path }} = {{ field.value.slice(0, 80) }}
+                          </option>
+                        </select>
+                        <label>
+                          <span class="lp-label">{{ t('flows.extractorVar') }}</span>
+                          <input v-model="sampleVariable" class="lp-input" />
+                        </label>
+                        <select v-model="sampleMode" class="lp-select" :aria-label="t('flows.sampleMode')">
+                          <option value="extract">{{ t('flows.sampleExtract') }}</option>
+                          <option value="saved">{{ t('flows.sampleSaved') }}</option>
+                        </select>
+                        <label v-if="sampleMode === 'saved'" class="once-option">
+                          <input v-model="skipSampleSource" type="checkbox" /> {{ t('flows.skipSampleSource') }}
+                        </label>
+                        <div class="sample-comparison">
+                          <select v-model="sampleOperator" class="lp-select" :aria-label="t('flows.sampleComparison')">
+                            <option value="eq">{{ t('flows.sampleEquals') }}</option>
+                            <option value="neq">{{ t('flows.sampleNotEquals') }}</option>
+                            <option value="not_empty">{{ t('flows.sampleNotEmpty') }}</option>
+                          </select>
+                          <input v-if="sampleOperator !== 'not_empty'" v-model="sampleExpected" class="lp-input"
+                            :aria-label="t('flows.sampleExpected')" />
+                        </div>
+                        <button type="button" class="lp-btn tiny-btn" @click="addConditionFromSample(blk)">{{ t('flows.addSampleIf') }}</button>
+                      </template>
+                      <p v-else class="lp-mono">{{ t('flows.noScalarSample') }}</p>
+                    </div>
+                  </section>
+                  <details class="block-section">
+                    <summary class="lp-label">{{ t('fixtures.serialTools') }}</summary>
+                    <DeviceFixtureControls allow-body-path @generate="(name, path, rows) => useSyntheticSerial(blk, name, path, rows)" />
+                    <small v-if="fixtureNotice" class="lp-mono" role="status">{{ fixtureNotice }}</small>
+                  </details>
 
                   <div class="block-section">
                     <div class="label-help">
@@ -851,12 +1224,11 @@ async function copyTraceJSON(): Promise<void> {
                   </div>
                 </template>
               </div>
-              <div v-if="idx < store.activeFlow.blocks.length - 1" class="connector lp-mono">↓</div>
             </div>
           </div>
 
           <!-- Batch Scenario Table -->
-          <div class="sub-card lp-card-muted">
+          <div v-if="!editorBlock" class="sub-card lp-card-muted">
             <div class="bar-top">
               <div class="label-help">
                 <span class="lp-label">{{ t('flows.batchTitle') }}</span>
@@ -911,6 +1283,100 @@ async function copyTraceJSON(): Promise<void> {
 </template>
 
 <style scoped>
+.sample-tools, .sample-config {
+  display: grid;
+  gap: 6px;
+}
+.sample-tools { border-bottom: 1px solid var(--lp-border); padding-bottom: 8px; }
+.sample-comparison { display: grid; grid-template-columns: minmax(110px, 1fr) 2fr; gap: 5px; }
+
+.graph-scroll {
+  flex: 1;
+  min-height: 0;
+  overflow: auto;
+}
+.graph-layout {
+  position: relative;
+  min-width: 0;
+}
+.graph-layout .connected-flow {
+  overflow: visible;
+  position: relative;
+  padding-right: 64px;
+}
+.graph-menu-cover {
+  position: fixed;
+  inset: 0;
+  z-index: 205;
+}
+.graph-menu {
+  position: absolute;
+  display: grid;
+  gap: 4px;
+  padding: 5px;
+  width: min(221px, calc(100vw - 16px));
+}
+.graph-menu .lp-btn {
+  text-align: left;
+}
+.graph-hint {
+  margin: 0 0 6px;
+  font-size: 11px;
+  color: var(--lp-accent-muted);
+}
+.jump-lines {
+  position: absolute;
+  inset: 0;
+  width: 100%;
+  height: 100%;
+  pointer-events: none;
+}
+.jump-lines > path {
+  fill: none;
+  stroke: var(--lp-accent-muted);
+  stroke-width: 1.7;
+  opacity: 0.65;
+}
+.jump-lines > path.taken {
+  stroke: var(--lp-accent);
+  stroke-width: 3;
+  opacity: 1;
+}
+.jump-lines marker path { fill: var(--lp-accent-muted); }
+.flow-node { position: relative; }
+.node-selected .flow-node {
+  border-color: var(--lp-accent);
+}
+.condition-node {
+  background: color-mix(in srgb, var(--lp-accent) 8%, var(--lp-surface));
+}
+.diamond-node {
+  min-width: 24px;
+  min-height: 24px;
+  margin: 4px;
+  background: var(--lp-accent);
+  color: var(--lp-surface-elevated);
+  transform: rotate(45deg);
+}
+.diamond-node span { transform: rotate(-45deg); }
+.drag-handle {
+  cursor: grab;
+  font-size: 14px;
+  color: var(--lp-text-muted);
+  user-select: none;
+}
+.drag-handle:active { cursor: grabbing; }
+.drop-before-node .flow-node { box-shadow: 0 -3px 0 var(--lp-accent); }
+.drop-after-node .flow-node { box-shadow: 0 3px 0 var(--lp-accent); }
+.branch-port { color: var(--lp-accent-muted); }
+.branch-taken { border-color: var(--lp-accent); background: var(--lp-accent-soft); }
+.once-option {
+  display: flex;
+  align-items: center;
+  gap: 6px;
+  font-size: 11px;
+  color: var(--lp-text-muted);
+}
 
 .connected-flow {
   margin: 0;
@@ -953,6 +1419,7 @@ async function copyTraceJSON(): Promise<void> {
   max-width: 880px; height: min(88vh, 920px); overflow: hidden;
 }
 .flow-editor .canvas-scroll { padding-right: 3px; }
+.flow-editor.single-block-editor { height: auto; max-height: 88vh; max-width: 670px; }
 
 .flows-grid {
   flex: 1;

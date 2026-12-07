@@ -1,4 +1,4 @@
-# LPost - commit y push desde subir-cambios.bat
+﻿# LPost - commit y push desde subir-cambios.bat
 param(
     [Parameter(ValueFromRemainingArguments = $true)]
     [string[]]$RawArgs
@@ -89,11 +89,49 @@ try {
         }
 
         if ($changes.Count -gt 0) {
-            if (-not $title.Trim()) {
-                $title = "chore(lpost): actualizacion automatica ($($changes.Count) archivos) [$(Get-Date -Format 'yyyy-MM-dd HH:mm')]"
+            $details = [System.Collections.Generic.List[string]]::new()
+            $areas = [System.Collections.Generic.List[string]]::new()
+            foreach ($change in $changes) {
+                if ($dryRun) {
+                    $statusCode = $change.Substring(0, 2).Trim()
+                    $file = $change.Substring(3)
+                } else {
+                    $fields = $change -split "`t"
+                    $statusCode = $fields[0]
+                    $file = $fields[1]
+                    if ($statusCode -match '^[RC]' -and $fields.Count -ge 3) {
+                        $file = "$($fields[1]) a $($fields[2])"
+                    }
+                }
+                $action = switch -Regex ($statusCode) {
+                    '^R' { 'Renombré'; break }
+                    '^C' { 'Copié'; break }
+                    'D' { 'Eliminé'; break }
+                    '(^A|^\?\?)' { 'Agregué'; break }
+                    default { 'Actualicé' }
+                }
+                $area = switch -Regex ($file) {
+                    '(?i)stress|estr[eé]s' { 'las pruebas de estrés'; break }
+                    '(?i)flow|flujo' { 'los flujos de QA'; break }
+                    '(?i)requesteditor|responseviewer|assertion|response_reference|extractor' { 'el editor de peticiones y respuestas'; break }
+                    '(?i)variables?pool|pool' { 'los pools de variables'; break }
+                    '(?i)auto_commit_push|subir-cambios' { 'el script de Git'; break }
+                    '(?i)\.md(?:".*)?$|^docs/' { 'la documentación'; break }
+                    default { '' }
+                }
+                if ($area -and -not $areas.Contains($area)) { $areas.Add($area) }
+                $details.Add("- $action $file")
             }
-            $notes = @($title, '', 'Resumen automatico de cambios:', "Rama: $branch", '',
-                'Archivos (A: nuevo, M: modificado, D: eliminado, R: renombrado):') + $changes
+            if (-not $title.Trim()) {
+                if ($areas.Count -gt 0) {
+                    $title = 'Actualizo ' + (($areas | Select-Object -First 2) -join ' y ')
+                } elseif ($changes.Count -eq 1) {
+                    $title = $details[0].Substring(2).Trim()
+                } else {
+                    $title = "Ajusto $($changes.Count) archivos de LPost"
+                }
+            }
+            $notes = @($title, '', 'Qué cambié') + $details
             $message = $notes -join [Environment]::NewLine
             Write-Host ''
             Write-Host $message

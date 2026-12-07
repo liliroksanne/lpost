@@ -41,6 +41,8 @@ import type {
   StressProfile,
   StressProfileSummary,
   StressRunResult,
+  StressRunSummary,
+  StressExchange,
   SyncRunResult,
   VariablePool,
 } from '@/models/workspace';
@@ -100,6 +102,8 @@ interface WailsAppControllerBinding {
     envOverride: string,
     baseURLOverride: string,
   ): Promise<FlowBatchRunResult>;
+  TestFlowBlock(flow: FlowDefinition, blockId: string, env: string, base: string,
+    vars: Record<string, string>): Promise<FlowRunResult>;
   ExecuteFlowLive(flow: FlowDefinition, envOverride: string, baseURLOverride: string,
     varOverrides: Record<string, string>, requestId: string): Promise<FlowRunResult>;
   ExecuteFlowBatchLive(flow: FlowDefinition, envOverride: string, baseURLOverride: string,
@@ -117,6 +121,9 @@ interface WailsAppControllerBinding {
   SaveStressProfile(profile: StressProfile): Promise<StressProfile>;
   DeleteStressProfile(projectID: string, profileID: string): Promise<void>;
   ExecuteStress(profile: StressProfile): Promise<StressRunResult>;
+  ListStressRuns(project: string, profile: string, offset: number): Promise<StressRunSummary[]>;
+  GetStressRun(project: string, run: string): Promise<StressRunResult>;
+  ListStressExchanges(project: string, run: string, offset: number): Promise<StressExchange[]>;
   StopStressRun(): Promise<boolean>;
   ParseDevicePool(rawText: string): Promise<Record<string, string>[]>;
   ExportStressJSON(projectID: string, profileID: string): Promise<string>;
@@ -277,6 +284,8 @@ export const wailsBridge = {
     envOverride = '',
     baseURLOverride = '',
   ): Promise<FlowBatchRunResult> => requireBinding().ExecuteFlowBatch(flow, envOverride, baseURLOverride),
+  testFlowBlock: (flow: FlowDefinition, blockId: string, env: string, base: string, vars: Record<string, string>) =>
+    requireBinding().TestFlowBlock(flow, blockId, env, base, vars),
   executeFlowLive: (flow: FlowDefinition, env: string, base: string, vars: Record<string, string>, requestId: string) =>
     requireBinding().ExecuteFlowLive(flow, env, base, vars, requestId),
   executeFlowBatchLive: (flow: FlowDefinition, env: string, base: string, requestId: string) =>
@@ -316,6 +325,9 @@ export const wailsBridge = {
     requireBinding().SaveStressProfile(profile),
   deleteStressProfile: (projectID: string, profileID: string): Promise<void> =>
     requireBinding().DeleteStressProfile(projectID, profileID),
+  listStressRuns: (project: string, profile: string, offset = 0) => requireBinding().ListStressRuns(project, profile, offset),
+  getStressRun: (project: string, run: string) => requireBinding().GetStressRun(project, run),
+  listStressExchanges: (project: string, run: string, offset = 0) => requireBinding().ListStressExchanges(project, run, offset),
   executeStress: (profile: StressProfile): Promise<StressRunResult> => requireBinding().ExecuteStress(profile),
   stopStressRun: (): Promise<boolean> => requireBinding().StopStressRun(),
   parseDevicePool: (rawText: string): Promise<Record<string, string>[]> =>

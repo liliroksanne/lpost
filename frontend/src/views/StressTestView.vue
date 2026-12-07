@@ -4,9 +4,13 @@
   Modified: 2026-12-01
 -->
 <script setup lang="ts">
+import StressTimeChart from '@/components/StressTimeChart.vue';
+import { rateStress } from '@/services/stressAnalysis';
+import StressRunInspector from '@/components/StressRunInspector.vue';
+import DeviceFixtureControls from '@/components/DeviceFixtureControls.vue';
 import ApiCombobox from '@/components/ApiCombobox.vue';
-import { computed, ref } from 'vue';
-import type { StressProfileSummary } from '@/models/workspace';
+import { computed, ref, watch } from 'vue';
+import type { StressProfileSummary, StressRunResult } from '@/models/workspace';
 import { useWorkspaceStore } from '@/controllers/workspaceStore';
 import { useI18n } from '@/services/i18nService';
 import { wailsBridge } from '@/services/wailsBridge';
@@ -18,8 +22,33 @@ const creating = ref(false);
 const newName = ref('');
 const poolDraft = ref('');
 const copiedReport = ref(false);
+const stressTabs = ['charts', 'history', 'results'] as const;
+type StressTab = typeof stressTabs[number];
+const stressTab = ref<StressTab>('charts');
+const goalMs = ref(500);
+function updateGoal(value: number): void {
+  goalMs.value = Number.isFinite(value) && value > 0 ? Math.min(600000, value) : 500;
+}
+function moveStressTab(event: KeyboardEvent, current: StressTab): void {
+  if (!['ArrowLeft', 'ArrowRight', 'Home', 'End'].includes(event.key)) return;
+  event.preventDefault();
+  const index = stressTabs.indexOf(current);
+  const next = event.key === 'Home' ? 0 : event.key === 'End' ? stressTabs.length - 1 :
+    (index + (event.key === 'ArrowRight' ? 1 : -1) + stressTabs.length) % stressTabs.length;
+  stressTab.value = stressTabs[next];
+  document.getElementById('stress-tab-' + stressTab.value)?.focus();
+}
 
-const activeMetrics = computed(() => store.liveStressTick ?? store.lastStressResult);
+const historyReport = ref<StressRunResult | null>(null);
+watch(() => [store.activeProject?.id, store.activeStress?.id, store.executingStress], () => {
+  historyReport.value = null;
+});
+const currentReport = computed(() => store.lastStressResult?.profileId === store.activeStress?.id &&
+  store.lastStressResult?.projectId === store.activeProject?.id ? store.lastStressResult : null);
+const displayedReport = computed(() => historyReport.value ?? currentReport.value);
+const activeMetrics = computed(() => store.executingStress ? store.liveStressTick : displayedReport.value);
+const timeline = computed(() => store.executingStress ? store.liveStressTimeline : displayedReport.value?.timeline ?? []);
+const rating = computed(() => displayedReport.value && !store.executingStress ? rateStress(displayedReport.value, goalMs.value) : null);
 
 // effectiveStressVariant resolves the active variant context for Target API / Flow selection.
 const effectiveStressVariant = computed<string>(() => {
@@ -45,39 +74,24 @@ const otherVariantFlows = computed(() => {
   return store.flowSummaries.filter((f) => (f.variant ?? '').trim() !== v);
 });
 
-// rpsPolyline computes normalized SVG coordinates for the live RPS trend curve.
-// Owner: Liliana Roksanne Diaz Maldonado
-// Modified: 2026-12-01
-const rpsPolyline = computed(() => {
-  const pts = store.liveStressTimeline;
-  if (pts.length === 0) return '';
-  const maxRps = Math.max(1, ...pts.map((p) => p.rps));
-  const stepX = pts.length > 1 ? 320 / (pts.length - 1) : 320;
-  return pts
-    .map((p, idx) => {
-      const x = Math.round(idx * stepX);
-      const y = Math.round(92 - (p.rps / maxRps) * 80);
-      return `${x},${y}`;
-    })
-    .join(' ');
+const chartDuration = computed(() => timeline.value.at(-1)?.elapsedMs ?? 0);
+const chartStart = computed(() => {
+  const first = timeline.value[0]?.elapsedMs ?? 0;
+  return store.executingStress && first > 2000 ? first : 0;
 });
-
-// p95Polyline computes normalized SVG coordinates for the live p95 latency trend curve.
-// Owner: Liliana Roksanne Diaz Maldonado
-// Modified: 2026-12-01
-const p95Polyline = computed(() => {
-  const pts = store.liveStressTimeline;
-  if (pts.length === 0) return '';
-  const maxLat = Math.max(1, ...pts.map((p) => p.p95LatencyMs));
-  const stepX = pts.length > 1 ? 320 / (pts.length - 1) : 320;
-  return pts
-    .map((p, idx) => {
-      const x = Math.round(idx * stepX);
-      const y = Math.round(92 - (p.p95LatencyMs / maxLat) * 80);
-      return `${x},${y}`;
-    })
-    .join(' ');
-});
+const cpuPoints = computed(() => timeline.value.flatMap((tick) =>
+  tick.local?.cpuPercent === undefined ? [] : [{ time: tick.elapsedMs, value: tick.local.cpuPercent }]));
+const ramPoints = computed(() => timeline.value.flatMap((tick) =>
+  tick.local?.ramUsedBytes === undefined ? [] : [{ time: tick.elapsedMs, value: tick.local.ramUsedBytes / 1024 ** 3 }]));
+const ramCapacity = computed(() => Math.max(1, ...timeline.value.map((tick) => (tick.local?.ramTotalBytes ?? 0) / 1024 ** 3)));
+const latencyPoints = computed(() => timeline.value.filter((tick) => tick.completed > 0)
+  .map((tick) => ({ time: tick.elapsedMs, value: tick.p95LatencyMs })));
+const rpsPoints = computed(() => timeline.value.flatMap((tick, index, ticks) => {
+  const prev = ticks[index - 1];
+  if (!prev && chartStart.value > 0) return [];
+  const elapsed = tick.elapsedMs - (prev?.elapsedMs ?? 0);
+  return elapsed > 0 ? [{ time: tick.elapsedMs, value: (tick.completed - (prev?.completed ?? 0)) * 1000 / elapsed }] : [];
+}));
 
 // submitCreate validates name and creates a new stress profile.
 // Owner: Liliana Roksanne Diaz Maldonado
@@ -125,29 +139,28 @@ async function loadDevicePool(): Promise<void> {
   }
 }
 
-// generateSampleDevices populates 10 realistic dynamic device records for quick testing.
-// Owner: Liliana Roksanne Diaz Maldonado
-// Modified: 2026-12-01
-function generateSampleDevices(): void {
-  if (!store.activeStress) return;
-  const models = [
-    'Android-GalaxyS24',
-    'iOS-iPhone16Pro',
-    'PC-Windows11-DellXPS',
-    'Android-Pixel9Pro',
-    'iOS-iPadProM4',
-  ];
-  const rows: Record<string, string>[] = [];
-  for (let i = 1; i <= 10; i++) {
-    const pad = String(i).padStart(3, '0');
-    rows.push({
-      deviceId: `DEV-${pad}`,
-      terminalId: `TERM${pad}`,
-      deviceModel: models[(i - 1) % models.length],
-      serial: `SN2026A${pad}9F8E`,
-    });
+const presets = {
+  quick: { concurrency: 1, mode: 'iterations', totalIterations: 5 },
+  parallel: { concurrency: 5, mode: 'iterations', totalIterations: 25 },
+  steady: { concurrency: 10, mode: 'duration', durationSeconds: 30 },
+};
+type Preset = keyof typeof presets;
+
+function applyPreset(event: Event): void {
+  const input = event.target as HTMLSelectElement;
+  const preset = presets[input.value as Preset];
+  if (preset && store.activeStress) Object.assign(store.activeStress, preset);
+  input.value = '';
+}
+
+function addSyntheticDevices(variable: string, path: string, rows: { serial: string; devicePlatform: string; deviceModel: string }[]): void {
+  const profile = store.activeStress;
+  if (!profile) return;
+  for (const device of rows) {
+    const row: Record<string, string> = { ...device, [variable]: device.serial };
+    if (profile.targetType === 'api' && path) row['body:' + path] = device.serial;
+    profile.devicePool.push(row);
   }
-  store.activeStress.devicePool = rows;
 }
 
 // handleRun validates target selection and launches the Go concurrent goroutine load engine.
@@ -166,7 +179,7 @@ async function handleRun(): Promise<void> {
 // Owner: Liliana Roksanne Diaz Maldonado
 // Modified: 2026-12-01
 async function copyReportJSON(): Promise<void> {
-  const payload = store.lastStressResult ?? store.liveStressTick;
+  const payload = displayedReport.value ?? store.liveStressTick;
   if (!payload) return;
   await navigator.clipboard.writeText(JSON.stringify(payload, null, 2));
   copiedReport.value = true;
@@ -349,6 +362,15 @@ async function copyReportJSON(): Promise<void> {
             </div>
           </div>
 
+          <label class="sub-card lp-card-muted">
+            <span class="lp-label">{{ t('stress.presets') }}</span>
+            <select class="lp-select" @change="applyPreset">
+              <option value="">{{ t('stress.pickPreset') }}</option>
+              <option value="quick">{{ t('stress.presetQuick') }}</option>
+              <option value="parallel">{{ t('stress.presetParallel') }}</option>
+              <option value="steady">{{ t('stress.presetSteady') }}</option>
+            </select>
+          </label>
           <div class="three-col lp-card-muted">
             <div>
               <label class="lp-label">{{ t('stress.concurrencyLabel') }}</label>
@@ -407,6 +429,8 @@ async function copyReportJSON(): Promise<void> {
               </select>
             </div>
 
+            <DeviceFixtureControls multiple :allow-body-path="store.activeStress.targetType === 'api'"
+              @generate="addSyntheticDevices" />
             <textarea
               v-model="poolDraft"
               class="lp-textarea"
@@ -418,10 +442,7 @@ async function copyReportJSON(): Promise<void> {
               <button class="lp-btn lp-btn-primary tiny-btn" @click="loadDevicePool">
                 {{ t('stress.parsePool') }}
               </button>
-              <button class="lp-btn tiny-btn" @click="generateSampleDevices">
-                ⚡ {{ t('stress.seedDevices') }}
-              </button>
-              <button
+                            <button
                 v-if="store.activeStress.devicePool.length > 0"
                 class="lp-btn tiny-btn"
                 @click="store.activeStress.devicePool = []"
@@ -453,14 +474,34 @@ async function copyReportJSON(): Promise<void> {
     <section class="stress-metrics lp-card">
       <div class="bar-top">
         <span class="lp-section-header">{{ t('stress.metricsTitle') }}</span>
+        <span v-if="rating" class="lp-badge" :class="rating.grade === 'excellent' || rating.grade === 'good'
+          ? 'lp-badge-success' : rating.grade === 'poor' ? 'lp-badge-warning' : 'lp-badge-error'">
+          {{ t('stress.ratingTitle') }} · {{ t('stress.rating.' + rating.grade) }} · {{ rating.score }}/100
+        </span>
         <button v-if="activeMetrics" class="lp-btn tiny-btn" @click="copyReportJSON">
           {{ copiedReport ? t('portability.copied') : t('stress.copyReport') }}
         </button>
       </div>
 
-      <div class="scroll-list">
-        <template v-if="activeMetrics">
-          <div class="kpi-grid">
+      <div class="stress-tabs" role="tablist" :aria-label="t('stress.metricsTitle')">
+        <button v-for="tab in stressTabs" :id="'stress-tab-' + tab" :key="tab" type="button" role="tab"
+          :aria-selected="stressTab === tab" aria-controls="stress-tab-content"
+          :tabindex="stressTab === tab ? 0 : -1" class="lp-btn tiny-btn"
+          :class="{ 'lp-btn-selected': stressTab === tab }" @click="stressTab = tab" @keydown="moveStressTab($event, tab)">
+          {{ t('stress.tab.' + tab) }}
+        </button>
+      </div>
+      <div v-if="displayedReport && !store.executingStress" class="selected-run lp-mono">
+        {{ t('stress.viewingRun', { time: new Date(displayedReport.executedAt).toLocaleString() }) }}
+      </div>
+      <div id="stress-tab-content" class="scroll-list" role="tabpanel" :aria-labelledby="'stress-tab-' + stressTab">
+        <StressRunInspector v-if="store.activeProject && store.activeStress && !store.executingStress"
+          :key="store.activeProject.id + ':' + store.activeStress.id"
+          :project-id="store.activeProject.id" :profile-id="store.activeStress.id" :latest="currentReport"
+          :view="stressTab" :goal-ms="goalMs"
+          @report="historyReport = $event" @show-charts="stressTab = 'charts'" @goal="updateGoal" />
+        <template v-if="stressTab !== 'history' && activeMetrics">
+          <div v-if="stressTab === 'results'" class="kpi-grid">
             <div class="kpi-card lp-card-muted">
               <span class="lp-label">{{ t('stress.rps') }}</span>
               <div class="kpi-val accent-pink lp-mono">{{ activeMetrics.rps }}</div>
@@ -490,35 +531,14 @@ async function copyReportJSON(): Promise<void> {
             </div>
           </div>
 
-          <!-- Live Cyberpunk SVG Sparkline Chart -->
-          <div v-if="store.liveStressTimeline.length > 0" class="chart-card lp-card-muted">
-            <div class="bar-top">
-              <span class="lp-label">{{ t('stress.chartTitle') }}</span>
-              <div class="legend lp-mono">
-                <span class="leg-rps">● RPS</span>
-                <span class="leg-p95">● P95 ms</span>
-              </div>
-            </div>
-            <svg viewBox="0 0 320 100" class="spark-svg" preserveAspectRatio="none">
-              <line x1="0" y1="92" x2="320" y2="92" stroke="var(--lp-border)" stroke-width="1" />
-              <line x1="0" y1="50" x2="320" y2="50" stroke="var(--lp-border)" stroke-dasharray="3 3" stroke-width="1" />
-              <polyline
-                fill="none"
-                stroke="var(--lp-accent)"
-                stroke-width="2.4"
-                :points="rpsPolyline"
-              />
-              <polyline
-                fill="none"
-                stroke="var(--lp-info)"
-                stroke-width="2"
-                stroke-dasharray="4 2"
-                :points="p95Polyline"
-              />
-            </svg>
+          <div v-if="stressTab === 'charts'" class="stress-chart-grid">
+            <StressTimeChart :title="t('stress.localCPU')" unit="%" :points="cpuPoints" :duration="chartDuration" :start="chartStart" :ceiling="100" />
+            <StressTimeChart :title="t('stress.localRAM')" unit="GiB" :points="ramPoints" :duration="chartDuration" :start="chartStart" :ceiling="ramCapacity" tone="secondary" />
+            <StressTimeChart :title="t('stress.p95Accumulated')" unit="ms" :points="latencyPoints" :duration="chartDuration" :start="chartStart" tone="secondary" />
+            <StressTimeChart :title="t('stress.intervalRPS')" :unit="t('stress.operationsUnit')" :points="rpsPoints" :duration="chartDuration" :start="chartStart" />
           </div>
 
-          <div class="sub-card lp-card-muted">
+          <div v-if="stressTab === 'results'" class="sub-card lp-card-muted">
             <span class="lp-label">{{ t('stress.statusBreakdown') }}</span>
             <div class="status-pills">
               <span
@@ -533,7 +553,7 @@ async function copyReportJSON(): Promise<void> {
           </div>
 
           <div
-            v-if="Object.keys(activeMetrics.errorBreakdown || {}).length > 0"
+            v-if="stressTab === 'results' && Object.keys(activeMetrics.errorBreakdown || {}).length > 0"
             class="sub-card lp-card-muted"
           >
             <span class="lp-label">{{ t('stress.errorBreakdown') }}</span>
@@ -548,7 +568,7 @@ async function copyReportJSON(): Promise<void> {
           </div>
         </template>
 
-        <div v-else class="empty-hint lp-mono center-empty">
+        <div v-else-if="stressTab === 'charts'" class="empty-hint lp-mono center-empty">
           {{ t('stress.metricsEmpty') }}
         </div>
       </div>
@@ -557,6 +577,10 @@ async function copyReportJSON(): Promise<void> {
 </template>
 
 <style scoped>
+.stress-tabs { display: flex; flex-wrap: wrap; gap: 5px; }
+.selected-run { font-size: 10.5px; color: var(--lp-text-muted); }
+.stress-chart-grid { display: grid; grid-template-columns: repeat(auto-fit, minmax(min(100%, 205px), 1fr)); gap: 7px; }
+
 .stress-grid {
   flex: 1;
   min-height: 0;

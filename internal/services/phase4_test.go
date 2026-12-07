@@ -41,6 +41,10 @@ func TestPhase4ConcurrentStressWithDevicePoolAndOAuth2(t *testing.T) {
 					var body map[string]any
 					_ = json.NewDecoder(r.Body).Decode(&body)
 					devID, _ := body["deviceId"].(string)
+					device, _ := body["device"].(map[string]any)
+					if device["serial"] != "SIM-"+devID || body["mapped"] != "SIM-"+devID {
+						t.Errorf("custom serial was not applied to template and explicit path: %+v", body)
+					}
 					seenMu.Lock()
 					seenDevices[devID]++
 					seenMu.Unlock()
@@ -88,7 +92,7 @@ func TestPhase4ConcurrentStressWithDevicePoolAndOAuth2(t *testing.T) {
 	if err != nil {
 		t.Fatalf("CreateAPI: %v", err)
 	}
-	api.RawBody = `{"deviceId":"{{deviceId}}","model":"{{deviceModel}}"}`
+	api.RawBody = `{"deviceId":"{{deviceId}}","model":"{{deviceModel}}","mapped":"{{customSerial}}","device":{"serial":"old"}}`
 	api.Auth = models.AuthConfig{
 		Type:               "oauth2",
 		OAuth2GrantType:    "client_credentials",
@@ -114,6 +118,10 @@ func TestPhase4ConcurrentStressWithDevicePoolAndOAuth2(t *testing.T) {
 	prof.Mode = "iterations"
 	prof.TotalIterations = 12
 	prof.AllocationStrategy = "round_robin"
+	for _, row := range pool {
+		row["customSerial"] = "SIM-" + row["deviceId"]
+		row["body:device.serial"] = row["customSerial"]
+	}
 	prof.DevicePool = pool
 	if _, err := stressSvc.SaveProfile(*prof); err != nil {
 		t.Fatalf("SaveProfile: %v", err)
@@ -136,6 +144,18 @@ func TestPhase4ConcurrentStressWithDevicePoolAndOAuth2(t *testing.T) {
 		t.Fatalf("expected balanced round-robin distribution (4 each); got %+v", seenDevices)
 	}
 
+	savedRun, err := stressSvc.GetStressRun(res.ProjectID, res.RunID)
+	if err != nil || savedRun.RunID != res.RunID || savedRun.PeakInFlight < 1 {
+		t.Fatalf("expected a persisted stress run: %+v, %v", savedRun, err)
+	}
+	rows, err := stressSvc.ListStressExchanges(res.ProjectID, res.RunID, 0)
+	if err != nil || len(rows) != 12 || rows[0].Iteration != 1 || rows[0].ResponsePreview == "" {
+		t.Fatalf("expected all 12 linked exchanges: %+v, %v", rows, err)
+	}
+	if _, err := apiRepo.GetExecutionRecord(rows[0].ExecutionID); err != nil {
+		t.Fatalf("exchange does not link to the complete request/response: %v", err)
+	}
+
 	// Verify unique allocation strategy caps executions to pool size (3 unique devices).
 	seenDevices = map[string]int{}
 	prof.AllocationStrategy = "unique"
@@ -146,6 +166,14 @@ func TestPhase4ConcurrentStressWithDevicePoolAndOAuth2(t *testing.T) {
 	}
 	if uniqueRes.Completed != 3 || seenDevices["DEV-01"] != 1 || seenDevices["DEV-02"] != 1 || seenDevices["DEV-03"] != 1 {
 		t.Fatalf("expected 3 unique device executions; got completed=%d seen=%+v", uniqueRes.Completed, seenDevices)
+	}
+
+	history, err := stressSvc.ListStressRuns(prof.ProjectID, prof.ID, 0)
+	if err != nil || len(history) != 2 || history[0].RunID != uniqueRes.RunID || history[1].RunID != res.RunID {
+		t.Fatalf("expected both saved runs ordered newest first: %+v, %v", history, err)
+	}
+	if _, err := stressSvc.GetStressRun("wrong-project", res.RunID); err == nil {
+		t.Fatal("read stress run from another project")
 	}
 
 	// Verify lpost.stress export and upsert/copy import.

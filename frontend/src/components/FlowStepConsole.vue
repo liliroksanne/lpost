@@ -1,4 +1,5 @@
 <script setup lang="ts">
+import { renderPayload } from '@/services/httpPayload';
 import { computed, onMounted, ref, watch } from 'vue';
 import type { ExecutionRecord, FlowStepTrace, HTTPWireLog } from '@/models/workspace';
 import { wailsBridge } from '@/services/wailsBridge';
@@ -69,13 +70,15 @@ function openHttpConsole(): void {
             <h3 class="lp-label">{{ t('httpLog.sentHeading') }}</h3>
             <p class="lp-mono console-url">{{ details.method }} {{ details.resolvedUrl }}</p>
             <pre v-if="formatHeaders(details.requestHeaders)" class="lp-mono console-pre">{{ formatHeaders(details.requestHeaders) }}</pre>
-            <pre class="lp-mono console-pre">{{ details.requestBody || t('httpLog.emptyBody') }}</pre>
+            <pre v-if="details.requestBody" class="lp-mono console-pre" v-html="renderPayload(details.requestBody)" />
+            <pre v-else class="lp-mono console-pre">{{ t('httpLog.emptyBody') }}</pre>
           </article>
           <article>
             <h3 class="lp-label">{{ t('httpLog.receivedHeading') }} · {{ details.statusCode || 'ERR' }}</h3>
             <p v-if="details.error" class="console-error">{{ details.error }}</p>
             <pre v-if="formatHeaders(details.responseHeaders)" class="lp-mono console-pre">{{ formatHeaders(details.responseHeaders) }}</pre>
-            <pre class="lp-mono console-pre">{{ details.responseBody || t('httpLog.emptyBody') }}</pre>
+            <pre v-if="details.responseBody" class="lp-mono console-pre" v-html="renderPayload(details.responseBody)" />
+            <pre v-else class="lp-mono console-pre">{{ t('httpLog.emptyBody') }}</pre>
           </article>
         </div>
         <p v-else class="lp-mono console-muted">

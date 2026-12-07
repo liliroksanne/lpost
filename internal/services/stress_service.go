@@ -305,9 +305,14 @@ func (s *StressService) ExecuteStress(
 		successCount   int64
 		errorCount     int64
 		iterCounter    int64
+		inFlight       int64
+		peakInFlight   int64
+		remoteFailures int64
+		exchangeLinks  []models.StressExchangeLink
 		timeline       = make([]models.StressMetricsTick, 0, 32)
 	)
 
+	meter := hostMeter{previous: readHostReading()}
 	started := time.Now()
 
 	snapshotTick := func(running bool) models.StressMetricsTick {
@@ -330,6 +335,7 @@ func (s *StressService) ExecuteStress(
 		return models.StressMetricsTick{
 			RunID:          runID,
 			Running:        running,
+			InFlight:       atomic.LoadInt64(&inFlight),
 			ElapsedMs:      elapsedMs,
 			Completed:      atomic.LoadInt64(&completed),
 			SuccessCount:   atomic.LoadInt64(&successCount),
@@ -345,8 +351,10 @@ func (s *StressService) ExecuteStress(
 
 	// Stream real-time metrics ticks while workers run.
 	tickerDone := make(chan struct{})
+	tickerExited := make(chan struct{})
 	go func() {
-		ticker := time.NewTicker(250 * time.Millisecond)
+		defer close(tickerExited)
+		ticker := time.NewTicker(time.Second)
 		defer ticker.Stop()
 		for {
 			select {
@@ -354,6 +362,7 @@ func (s *StressService) ExecuteStress(
 				return
 			case <-ticker.C:
 				tick := snapshotTick(true)
+				tick.Local = meter.snapshot()
 				mu.Lock()
 				timeline = append(timeline, tick)
 				mu.Unlock()
@@ -382,16 +391,30 @@ func (s *StressService) ExecuteStress(
 				}
 
 				deviceVars := selectDeviceRecord(profile.DevicePool, strategy, seqIdx)
+				current := atomic.AddInt64(&inFlight, 1)
+				for prior := atomic.LoadInt64(&peakInFlight); current > prior; prior = atomic.LoadInt64(&peakInFlight) {
+					if atomic.CompareAndSwapInt64(&peakInFlight, prior, current) {
+						break
+					}
+				}
 				var (
 					iterStart = time.Now()
 					ok        bool
 					codeKey   string
 					errMsg    string
+					links     []models.StressExchangeLink
+					remote    int64
 				)
 
 				if targetType == "api" {
 					execAPI := cloneAPIWithDeviceVars(apiTemplate, deviceVars)
 					rec, execErr := s.apiSvc.ExecuteDefinition(project, &execAPI, profile.EnvOverride, profile.BaseURLOverride)
+					if rec != nil {
+						if rec.StatusCode == 429 || rec.StatusCode >= 500 {
+							remote++
+						}
+						links = append(links, models.StressExchangeLink{Iteration: seqIdx + 1, Step: 1, ExecutionID: rec.ID})
+					}
 					if execErr != nil {
 						ok = false
 						codeKey = "ERR"
@@ -411,6 +434,16 @@ func (s *StressService) ExecuteStress(
 					flowRes, execErr := s.flowSvc.ExecuteFlowDefinition(
 						project, flowTemplate, profile.EnvOverride, profile.BaseURLOverride, deviceVars, fmt.Sprintf("VU-%d", seqIdx+1),
 					)
+					if flowRes != nil {
+						for index, trace := range flowRes.Steps {
+							if trace.HTTPStatus == 429 || trace.HTTPStatus >= 500 {
+								remote++
+							}
+							if trace.ExecutionID != "" {
+								links = append(links, models.StressExchangeLink{Iteration: seqIdx + 1, Step: index + 1, ExecutionID: trace.ExecutionID})
+							}
+						}
+					}
 					if execErr != nil {
 						ok = false
 						codeKey = "FLOW_ERR"
@@ -426,6 +459,7 @@ func (s *StressService) ExecuteStress(
 				}
 
 				latMs := time.Since(iterStart).Milliseconds()
+				atomic.AddInt64(&inFlight, -1)
 				atomic.AddInt64(&completed, 1)
 				if ok {
 					atomic.AddInt64(&successCount, 1)
@@ -435,6 +469,8 @@ func (s *StressService) ExecuteStress(
 
 				mu.Lock()
 				latencies = append(latencies, latMs)
+				exchangeLinks = append(exchangeLinks, links...)
+				remoteFailures += remote
 				statusCounts[codeKey]++
 				if errMsg != "" {
 					shortErr := errMsg
@@ -450,8 +486,10 @@ func (s *StressService) ExecuteStress(
 
 	wg.Wait()
 	close(tickerDone)
+	<-tickerExited
 
 	finalTick := snapshotTick(false)
+	finalTick.Local = meter.snapshot()
 	mu.Lock()
 	timeline = append(timeline, finalTick)
 	avg, minLat, maxLat, p95, p99 := computeLatencyStats(latencies)
@@ -473,6 +511,8 @@ func (s *StressService) ExecuteStress(
 		Concurrency:        concurrency,
 		AllocationStrategy: strategy,
 		Cancelled:          wasCancelled,
+		PeakInFlight:       atomic.LoadInt64(&peakInFlight),
+		RemoteHTTPFailures: remoteFailures,
 		ElapsedMs:          finalTick.ElapsedMs,
 		Completed:          finalTick.Completed,
 		SuccessCount:       finalTick.SuccessCount,
@@ -503,7 +543,22 @@ func (s *StressService) ExecuteStress(
 		})
 	}
 
+	if err := s.stressRepo.SaveRun(result, exchangeLinks); err != nil {
+		return nil, fmt.Errorf("save stress run: %w", err)
+	}
 	return result, nil
+}
+
+func (s *StressService) ListStressRuns(projectID, profileID string, offset int) ([]models.StressRunSummary, error) {
+	return s.stressRepo.ListRuns(models.SlugifyName(projectID), models.SlugifyName(profileID), offset)
+}
+
+func (s *StressService) GetStressRun(projectID, runID string) (*models.StressRunResult, error) {
+	return s.stressRepo.GetRun(models.SlugifyName(projectID), runID)
+}
+
+func (s *StressService) ListStressExchanges(projectID, runID string, offset int) ([]models.StressExchange, error) {
+	return s.stressRepo.ListRunExchanges(models.SlugifyName(projectID), runID, offset)
 }
 
 // ParseDevicePool parses a JSON array, CSV table, or newline-delimited list of device IDs into dataset rows.
@@ -755,6 +810,12 @@ func cloneAPIWithDeviceVars(src *models.APIDefinition, vars map[string]string) m
 		cloned.QueryParams[i].Value = InterpolateTemplate(cloned.QueryParams[i].Value, vars)
 	}
 	cloned.RawBody = InterpolateTemplate(cloned.RawBody, vars)
+	bodyMappings := make(map[string]string)
+	for key, value := range vars {
+		if field, ok := strings.CutPrefix(key, "body:"); ok && strings.TrimSpace(field) != "" {
+			bodyMappings[strings.TrimSpace(field)] = value
+		}
+	}
 
 	// Also inject matching JSON attributes directly when rawBody is a JSON object.
 	if strings.TrimSpace(cloned.RawBody) != "" {
@@ -771,6 +832,14 @@ func cloneAPIWithDeviceVars(src *models.APIDefinition, vars map[string]string) m
 				if raw, mErr := json.Marshal(obj); mErr == nil {
 					cloned.RawBody = string(raw)
 				}
+			}
+		}
+	}
+	if len(bodyMappings) > 0 {
+		cloned.RawBody = applyFlowBodyOverrides(cloned.RawBody, bodyMappings, nil)
+		for i := range cloned.Schema {
+			if _, mapped := bodyMappings[cloned.Schema[i].Path]; mapped {
+				cloned.Schema[i].Advanced = nil
 			}
 		}
 	}

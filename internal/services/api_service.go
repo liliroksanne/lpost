@@ -488,6 +488,10 @@ func (s *APIService) executeDefinition(
 	}
 
 	resolvedEnvID, resolvedBaseURL, mergedVars := s.resolveRuntimeEnv(project, envOverride, baseURLOverride)
+	emitWire := func(entry models.HTTPWireLog) {
+		entry.FromFlow = flowResponses != nil
+		s.emitHTTPWireLog(entry)
+	}
 
 	if responseReference.MatchString(api.Path) || responseReference.MatchString(api.RawBody) ||
 		responseReference.MatchString(api.Auth.Token) || responseReference.MatchString(api.Auth.APIKeyValue) ||
@@ -549,7 +553,7 @@ func (s *APIService) executeDefinition(
 	}
 	if err := s.authSvc.ApplyAuth(effectiveAuth, scopeKey, mergedVars, reqHeaders, q); err != nil {
 		rec, rErr := s.recordFailedRun(project.ID, api, resolvedEnvID, resolvedBaseURL, targetURL, reqHeaders, "", err)
-		s.emitHTTPWireLog(buildWireLog(rec, effectiveAuth.Type, reqHeaders, "", []string{"Error al resolver autenticación (" + effectiveAuth.Type + "): " + err.Error()}))
+		emitWire(buildWireLog(rec, effectiveAuth.Type, reqHeaders, "", []string{"Error al resolver autenticación (" + effectiveAuth.Type + "): " + err.Error()}))
 		return rec, rErr
 	}
 	parsedURL.RawQuery = q.Encode()
@@ -600,7 +604,7 @@ func (s *APIService) executeDefinition(
 	req, err := http.NewRequest(method, finalURL, bodyReader)
 	if err != nil {
 		rec, rErr := s.recordFailedRun(project.ID, api, resolvedEnvID, resolvedBaseURL, finalURL, reqHeaders, reqBody, err)
-		s.emitHTTPWireLog(buildWireLog(rec, effectiveAuth.Type, reqHeaders, reqBody, warnings))
+		emitWire(buildWireLog(rec, effectiveAuth.Type, reqHeaders, reqBody, warnings))
 		return rec, rErr
 	}
 	if customHost != "" {
@@ -621,7 +625,7 @@ func (s *APIService) executeDefinition(
 	latency := time.Since(started).Milliseconds()
 	if err != nil {
 		rec, rErr := s.recordFailedRun(project.ID, api, resolvedEnvID, resolvedBaseURL, finalURL, reqHeaders, reqBody, err)
-		s.emitHTTPWireLog(buildWireLog(rec, effectiveAuth.Type, reqHeaders, reqBody, warnings))
+		emitWire(buildWireLog(rec, effectiveAuth.Type, reqHeaders, reqBody, warnings))
 		return rec, rErr
 	}
 	defer resp.Body.Close()
@@ -629,7 +633,7 @@ func (s *APIService) executeDefinition(
 	respBytes, readErr := io.ReadAll(resp.Body)
 	if readErr != nil {
 		rec, rErr := s.recordFailedRun(project.ID, api, resolvedEnvID, resolvedBaseURL, finalURL, reqHeaders, reqBody, readErr)
-		s.emitHTTPWireLog(buildWireLog(rec, effectiveAuth.Type, reqHeaders, reqBody, warnings))
+		emitWire(buildWireLog(rec, effectiveAuth.Type, reqHeaders, reqBody, warnings))
 		return rec, rErr
 	}
 
@@ -667,7 +671,7 @@ func (s *APIService) executeDefinition(
 		return nil, err
 	}
 
-	s.emitHTTPWireLog(buildWireLog(rec, effectiveAuth.Type, reqHeaders, reqBody, warnings))
+	emitWire(buildWireLog(rec, effectiveAuth.Type, reqHeaders, reqBody, warnings))
 
 	if s.logger != nil {
 		s.logger.LogEvent("info", "api.execute", map[string]any{

@@ -47,8 +47,8 @@ type KeyValueItem struct {
 // Owner: Liliana Roksanne Diaz Maldonado
 // Modified: 2026-12-01
 type SchemaFieldAdvanced struct {
-	Mode           string   `json:"mode,omitempty"`           // none | random_numeric | random_alphanumeric | timestamp_rrn | sequential | enum | device_model | device_serial | pool
-	PoolID         string   `json:"poolId,omitempty"`         // linked VariablePool.ID when mode == "pool"
+	Mode           string   `json:"mode,omitempty"`   // none | random_numeric | random_alphanumeric | timestamp_rrn | sequential | enum | device_model | device_serial | pool
+	PoolID         string   `json:"poolId,omitempty"` // linked VariablePool.ID when mode == "pool"
 	Length         int      `json:"length,omitempty"`
 	MaxDigits      int      `json:"maxDigits,omitempty"`
 	Prefix         string   `json:"prefix,omitempty"`
@@ -86,13 +86,13 @@ type AuthConfig struct {
 	Token string `json:"token,omitempty"`
 
 	// JWT signing or login-refresh configuration
-	JWTMode         string `json:"jwtMode,omitempty"`         // static | hs256 | login
-	JWTSecret       string `json:"jwtSecret,omitempty"`
-	JWTClaimsJSON   string `json:"jwtClaimsJson,omitempty"`
-	JWTLoginURL     string `json:"jwtLoginUrl,omitempty"`
-	JWTLoginMethod  string `json:"jwtLoginMethod,omitempty"`
-	JWTLoginBody    string `json:"jwtLoginBody,omitempty"`
-	JWTTokenPath    string `json:"jwtTokenPath,omitempty"` // e.g. $.access_token
+	JWTMode        string `json:"jwtMode,omitempty"` // static | hs256 | login
+	JWTSecret      string `json:"jwtSecret,omitempty"`
+	JWTClaimsJSON  string `json:"jwtClaimsJson,omitempty"`
+	JWTLoginURL    string `json:"jwtLoginUrl,omitempty"`
+	JWTLoginMethod string `json:"jwtLoginMethod,omitempty"`
+	JWTLoginBody   string `json:"jwtLoginBody,omitempty"`
+	JWTTokenPath   string `json:"jwtTokenPath,omitempty"` // e.g. $.access_token
 
 	// OAuth2 configuration (token cache scoped per baseUrl)
 	OAuth2GrantType    string `json:"oauth2GrantType,omitempty"` // client_credentials | password | refresh_token
@@ -157,26 +157,26 @@ type APISummary struct {
 // Owner: Liliana Roksanne Diaz Maldonado
 // Modified: 2026-12-01
 type APIDefinition struct {
-	ID          string           `json:"id"`
-	ProjectID   string           `json:"projectId"`
-	Folder      string           `json:"folder"`
-	Variant     string           `json:"variant,omitempty"`
-	Name        string           `json:"name"`
-	Description string           `json:"description"`
-	Method      string           `json:"method"`
-	Path        string           `json:"path"`
-	QueryParams []KeyValueItem   `json:"queryParams"`
-	Headers     []KeyValueItem   `json:"headers"`
+	ID           string           `json:"id"`
+	ProjectID    string           `json:"projectId"`
+	Folder       string           `json:"folder"`
+	Variant      string           `json:"variant,omitempty"`
+	Name         string           `json:"name"`
+	Description  string           `json:"description"`
+	Method       string           `json:"method"`
+	Path         string           `json:"path"`
+	QueryParams  []KeyValueItem   `json:"queryParams"`
+	Headers      []KeyValueItem   `json:"headers"`
 	RawBody      string           `json:"rawBody"`
 	Schema       []SchemaFieldDef `json:"schema"`
 	ResponseView *ResponseViewDef `json:"responseView,omitempty"`
 	Auth         AuthConfig       `json:"auth"`
-	Assertions  []AssertionRule  `json:"assertions"`
-	SortOrder   int              `json:"sortOrder"`
-	CreatedAt   string           `json:"createdAt"`
-	UpdatedAt   string           `json:"updatedAt"`
-	DeletedAt   *string          `json:"deletedAt,omitempty"`
-	PendingSync bool             `json:"pendingSync"`
+	Assertions   []AssertionRule  `json:"assertions"`
+	SortOrder    int              `json:"sortOrder"`
+	CreatedAt    string           `json:"createdAt"`
+	UpdatedAt    string           `json:"updatedAt"`
+	DeletedAt    *string          `json:"deletedAt,omitempty"`
+	PendingSync  bool             `json:"pendingSync"`
 }
 
 // ExecutionRecord stores a complete request, resolved base URL, HTTP response, and assertion evaluation.
@@ -209,6 +209,7 @@ type ExecutionRecord struct {
 // Owner: Liliana Roksanne Diaz Maldonado
 // Modified: 2026-12-01
 type HTTPWireLog struct {
+	FromFlow        bool              `json:"fromFlow,omitempty"`
 	ID              string            `json:"id"`
 	Timestamp       string            `json:"timestamp"`
 	ProjectID       string            `json:"projectId"`

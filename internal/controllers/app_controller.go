@@ -5,6 +5,7 @@ package controllers
 
 import (
 	"context"
+	"fmt"
 	"os"
 	"path/filepath"
 
@@ -502,6 +503,26 @@ func (a *AppController) ExecuteFlowBatch(
 	return a.flowService.ExecuteBatch(saved.ProjectID, saved.ID, envOverride, baseURLOverride, saved.BatchScenarios)
 }
 
+// TestFlowBlock runs a single API block with the current draft variables and overrides.
+// It leaves the saved flow and its other blocks untouched.
+func (a *AppController) TestFlowBlock(flow models.FlowDefinition, blockID, envOverride, baseURLOverride string,
+	varOverrides map[string]string,
+) (*models.FlowRunResult, error) {
+	for _, block := range flow.Blocks {
+		if block.ID != blockID || block.Type != "api" {
+			continue
+		}
+		project, err := a.projectService.LoadProject(flow.ProjectID)
+		if err != nil {
+			return nil, err
+		}
+		block.Enabled = true
+		flow.Blocks = []models.FlowBlock{block}
+		return a.flowService.ExecuteFlowDefinition(project, &flow, envOverride, baseURLOverride, varOverrides, "")
+	}
+	return nil, fmt.Errorf("API block %q not found", blockID)
+}
+
 // ExecuteFlowLive runs a saved draft and emits the state of each step as it changes.
 func (a *AppController) ExecuteFlowLive(flow models.FlowDefinition, envOverride, baseURLOverride string,
 	varOverrides map[string]string, requestID string,
@@ -630,6 +651,18 @@ func (a *AppController) ExecuteStress(profile models.StressProfile) (*models.Str
 			wailsruntime.EventsEmit(a.ctx, "stress:metrics", tick)
 		}
 	})
+}
+
+func (a *AppController) ListStressRuns(projectID, profileID string, offset int) ([]models.StressRunSummary, error) {
+	return a.stressService.ListStressRuns(projectID, profileID, offset)
+}
+
+func (a *AppController) GetStressRun(projectID, runID string) (*models.StressRunResult, error) {
+	return a.stressService.GetStressRun(projectID, runID)
+}
+
+func (a *AppController) ListStressExchanges(projectID, runID string, offset int) ([]models.StressExchange, error) {
+	return a.stressService.ListStressExchanges(projectID, runID, offset)
 }
 
 // StopStressRun cancels an in-progress stress test cleanly.

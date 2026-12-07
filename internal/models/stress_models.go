@@ -47,22 +47,59 @@ type StressProfile struct {
 	PendingSync        bool                `json:"pendingSync"`
 }
 
+type StressLocalMetrics struct {
+	CPUPercent           *float64 `json:"cpuPercent,omitempty"`
+	RAMUsedBytes         uint64   `json:"ramUsedBytes,omitempty"`
+	RAMTotalBytes        uint64   `json:"ramTotalBytes,omitempty"`
+	NetworkReceivedBytes *uint64  `json:"networkReceivedBytes,omitempty"`
+	NetworkSentBytes     *uint64  `json:"networkSentBytes,omitempty"`
+}
+
+type StressExchangeLink struct {
+	Iteration   int64
+	Step        int
+	ExecutionID string
+}
+
+type StressExchange struct {
+	Iteration       int64  `json:"iteration"`
+	Step            int    `json:"step"`
+	ExecutionID     string `json:"executionId"`
+	Method          string `json:"method"`
+	URL             string `json:"url"`
+	Status          int    `json:"status"`
+	LatencyMs       int64  `json:"latencyMs"`
+	RequestPreview  string `json:"requestPreview"`
+	ResponsePreview string `json:"responsePreview"`
+}
+
+type StressRunSummary struct {
+	RunID       string `json:"runId"`
+	ProfileName string `json:"profileName"`
+	ProfileID   string `json:"profileId"`
+	Completed   int64  `json:"completed"`
+	Errors      int64  `json:"errors"`
+	ExecutedAt  string `json:"executedAt"`
+}
+
 // StressMetricsTick represents one real-time aggregated metrics point streamed to Vue during execution.
 // Owner: Liliana Roksanne Diaz Maldonado
 // Modified: 2026-12-01
 type StressMetricsTick struct {
-	RunID         string         `json:"runId"`
-	Running       bool           `json:"running"`
-	ElapsedMs     int64          `json:"elapsedMs"`
-	Completed     int64          `json:"completed"`
-	SuccessCount  int64          `json:"successCount"`
-	ErrorCount    int64          `json:"errorCount"`
-	RPS           float64        `json:"rps"`
-	AvgLatencyMs  float64        `json:"avgLatencyMs"`
-	P95LatencyMs  float64        `json:"p95LatencyMs"`
-	P99LatencyMs  float64        `json:"p99LatencyMs"`
-	StatusCounts  map[string]int `json:"statusCounts"`
-	ErrorBreakdown map[string]int `json:"errorBreakdown"`
+	RunID          string              `json:"runId"`
+	InFlight       int64               `json:"inFlight"`
+	Local          *StressLocalMetrics `json:"local,omitempty"`
+	Running        bool                `json:"running"`
+	ElapsedMs      int64               `json:"elapsedMs"`
+	Completed      int64               `json:"completed"`
+	SuccessCount   int64               `json:"successCount"`
+	ErrorCount     int64               `json:"errorCount"`
+	RPS            float64             `json:"rps"`
+	AvgLatencyMs   float64             `json:"avgLatencyMs"`
+	P95LatencyMs   float64             `json:"p95LatencyMs"`
+	P99LatencyMs   float64             `json:"p99LatencyMs"`
+	StatusCounts   map[string]int      `json:"statusCounts"`
+	ErrorBreakdown map[string]int      `json:"errorBreakdown"`
 }
 
 // StressRunResult captures the final aggregated report and timeline of a concurrent stress test execution.
@@ -78,6 +115,8 @@ type StressRunResult struct {
 	BaseURL            string              `json:"baseUrl"`
 	Concurrency        int                 `json:"concurrency"`
 	AllocationStrategy string              `json:"allocationStrategy"`
+	RemoteHTTPFailures int64               `json:"remoteHttpFailures"`
+	PeakInFlight       int64               `json:"peakInFlight"`
 	Cancelled          bool                `json:"cancelled"`
 	ElapsedMs          int64               `json:"elapsedMs"`
 	Completed          int64               `json:"completed"`

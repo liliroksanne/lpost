@@ -1409,8 +1409,8 @@ export const useWorkspaceStore = defineStore('workspace', () => {
       if (unsubHttpLog) unsubHttpLog();
       unsubHttpLog = wailsBridge.onHttpLog((entry) => {
         httpLogs.value = [entry, ...httpLogs.value].slice(0, 100);
-        selectedHttpLogId.value = entry.id;
-        if (entry.error || entry.statusCode === 0 || entry.statusCode >= 400) {
+        if (!entry.fromFlow || !selectedHttpLogId.value) selectedHttpLogId.value = entry.id;
+        if (!entry.fromFlow && !executingStress.value && (entry.error || entry.statusCode === 0 || entry.statusCode >= 400)) {
           httpLogOpen.value = true;
         }
       });
@@ -2255,7 +2255,9 @@ export const useWorkspaceStore = defineStore('workspace', () => {
     return wailsBridge.onFlowProgress(({ step, ...progress }) => {
       if (progress.requestId !== requestId) return;
       if (liveFlow.value?.runId !== progress.runId) liveFlow.value = { ...progress, steps: {} };
-      liveFlow.value.steps[step.blockId] = step;
+      if (step.skipReason !== 'once' || !liveFlow.value.steps[step.blockId]) {
+        liveFlow.value.steps[step.blockId] = step;
+      }
     });
   }
 

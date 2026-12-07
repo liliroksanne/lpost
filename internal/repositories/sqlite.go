@@ -210,6 +210,18 @@ func (d *Database) migrate() error {
 			FOREIGN KEY (project_id) REFERENCES projects(id) ON UPDATE CASCADE ON DELETE CASCADE
 		);`,
 		`CREATE INDEX IF NOT EXISTS idx_stress_project_name ON stress_profiles(project_id, deleted_at, name);`,
+		`CREATE TABLE IF NOT EXISTS stress_runs (
+			id TEXT PRIMARY KEY, project_id TEXT NOT NULL, profile_id TEXT NOT NULL,
+			profile_name TEXT NOT NULL, completed INTEGER NOT NULL, errors INTEGER NOT NULL,
+			executed_at TEXT NOT NULL, report_json TEXT NOT NULL,
+			FOREIGN KEY (project_id) REFERENCES projects(id) ON UPDATE CASCADE ON DELETE CASCADE
+		);`,
+		`CREATE INDEX IF NOT EXISTS idx_stress_runs_project_profile ON stress_runs(project_id, profile_id, executed_at DESC);`,
+		`CREATE TABLE IF NOT EXISTS stress_run_exchanges (
+			run_id TEXT NOT NULL, iteration INTEGER NOT NULL, step INTEGER NOT NULL, execution_id TEXT NOT NULL,
+			PRIMARY KEY (run_id, iteration, step),
+			FOREIGN KEY (run_id) REFERENCES stress_runs(id) ON DELETE CASCADE
+		);`,
 	}
 
 	for _, stmt := range statements {

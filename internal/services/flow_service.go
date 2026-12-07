@@ -260,6 +260,8 @@ func (s *FlowService) ExecuteFlowDefinition(
 	lastHTTPStatus := 0
 	lastRespBody := ""
 	flowResponses := make(map[string]string)
+	visited := make(map[string]bool)
+	vars["lastError"] = ""
 	flowSuccess := true
 	flowErr := ""
 
@@ -276,18 +278,24 @@ func (s *FlowService) ExecuteFlowDefinition(
 		executedCount++
 		blk := flow.Blocks[idx]
 
-		if !blk.Enabled {
+		if !blk.Enabled || (blk.OncePerRun && visited[blk.ID]) {
+			reason := "disabled"
+			if blk.Enabled {
+				reason = "once"
+			}
 			appendStep(models.FlowStepTrace{
-				BlockID:   blk.ID,
-				BlockType: blk.Type,
-				Label:     blk.Label,
-				APIID:     blk.APIID,
-				Status:    "skipped",
+				SkipReason: reason,
+				BlockID:    blk.ID,
+				BlockType:  blk.Type,
+				Label:      blk.Label,
+				APIID:      blk.APIID,
+				Status:     "skipped",
 			})
 			idx++
 			continue
 		}
 
+		visited[blk.ID] = true
 		publish(models.FlowStepTrace{BlockID: blk.ID, BlockType: blk.Type, Label: blk.Label, APIID: blk.APIID, Status: "running"})
 		switch strings.ToLower(strings.TrimSpace(blk.Type)) {
 		case "api":
@@ -303,6 +311,10 @@ func (s *FlowService) ExecuteFlowDefinition(
 			lastRespBody = rec.ResponseBody
 			flowResponses[rec.APIID] = rec.ResponseBody
 			vars["lastStatus"] = strconv.Itoa(lastHTTPStatus)
+			vars["lastError"] = step.Error
+			if step.Error == "" && lastHTTPStatus >= 400 {
+				vars["lastError"] = fmt.Sprintf("HTTP %d", lastHTTPStatus)
+			}
 			for k, v := range step.ExtractedVariables {
 				vars[k] = v
 			}
@@ -428,6 +440,13 @@ func (s *FlowService) executeAPIBlock(
 	interpolatedBody := InterpolateTemplate(execAPI.RawBody, vars)
 	if len(blk.BodyOverrides) > 0 {
 		interpolatedBody = applyFlowBodyOverrides(interpolatedBody, blk.BodyOverrides, vars)
+		// An explicit block override takes precedence over generators bound to the same field.
+		execAPI.Schema = append([]models.SchemaFieldDef(nil), apiDef.Schema...)
+		for i := range execAPI.Schema {
+			if _, overridden := blk.BodyOverrides[execAPI.Schema[i].Path]; overridden {
+				execAPI.Schema[i].Advanced = nil
+			}
+		}
 	}
 	execAPI.RawBody = interpolatedBody
 
@@ -819,6 +838,12 @@ func resolveConditionOperand(operand string, lastHTTPStatus int, lastRespBody st
 		}
 		return ""
 	}
+	if strings.HasPrefix(trimmed, "{{") && strings.HasSuffix(trimmed, "}}") && strings.Count(trimmed, "{{") == 1 {
+		name := trimmed[2 : len(trimmed)-2]
+		if !strings.ContainsAny(name, "{}") {
+			return vars[strings.TrimSpace(name)]
+		}
+	}
 	if strings.Contains(trimmed, "{{") {
 		return InterpolateTemplate(trimmed, vars)
 	}
@@ -895,7 +920,9 @@ func applyFlowBodyOverrides(rawBody string, overrides, vars map[string]string) s
 func applyJSONOverrides(rawJSON string, overrides map[string]string, vars map[string]string) string {
 	obj := map[string]any{}
 	if strings.TrimSpace(rawJSON) != "" {
-		_ = json.Unmarshal([]byte(rawJSON), &obj)
+		if err := json.Unmarshal([]byte(rawJSON), &obj); err != nil || obj == nil {
+			return rawJSON
+		}
 	}
 	for dotPath, rawVal := range overrides {
 		cleanPath := strings.TrimSpace(dotPath)
