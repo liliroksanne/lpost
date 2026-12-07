@@ -4,8 +4,8 @@
   Modified: 2026-12-01
 -->
 <script setup lang="ts">
-import { onMounted, ref, watch } from 'vue';
-import type { ImportMode } from '@/models/workspace';
+import { computed, onMounted, ref, watch } from 'vue';
+import type { ImportMode, ProjectMergeResult } from '@/models/workspace';
 import { useWorkspaceStore } from '@/controllers/workspaceStore';
 import { useI18n } from '@/services/i18nService';
 
@@ -23,14 +23,38 @@ type ModalTab =
 const activeTab = ref<ModalTab>('export-project');
 const exportedJson = ref('');
 const scrubSecrets = ref(true);
+const scrubSolutionSecrets = ref(false);
 const bundleFlowApis = ref(true);
 const copiedNotice = ref(false);
 
-const importMode = ref<ImportMode>('upsert');
+const importMode = ref<ImportMode>(store.activeProject ? 'merge' : 'upsert');
 const importDraft = ref('');
 const postmanDraft = ref('');
 const feedback = ref('');
 const errText = ref('');
+
+// solutionSummary extracts live entity counts from the generated single-JSON solution bundle.
+// Owner: Liliana Roksanne Diaz Maldonado
+// Modified: 2026-12-01
+const solutionSummary = computed(() => {
+  if (activeTab.value !== 'export-project' || !exportedJson.value) return null;
+  try {
+    const parsed = JSON.parse(exportedJson.value);
+    const p = parsed?.project;
+    if (!p) return null;
+    return {
+      apis: Array.isArray(p.apis) ? p.apis.length : 0,
+      flows: Array.isArray(p.flows) ? p.flows.length : 0,
+      stress: Array.isArray(p.stressProfiles) ? p.stressProfiles.length : 0,
+      envs: Array.isArray(p.environments) ? p.environments.length : 0,
+      variants: Array.isArray(p.variants) ? p.variants.length : 0,
+      pools: Array.isArray(p.pools) ? p.pools.length : 0,
+      vars: p.variables && typeof p.variables === 'object' ? Object.keys(p.variables).length : 0,
+    };
+  } catch {
+    return null;
+  }
+});
 
 // loadExport populates the preview textarea for the chosen export artifact kind.
 // Owner: Liliana Roksanne Diaz Maldonado
@@ -40,7 +64,7 @@ async function loadExport(): Promise<void> {
   errText.value = '';
   try {
     if (activeTab.value === 'export-project') {
-      exportedJson.value = await store.exportActiveProject();
+      exportedJson.value = await store.exportActiveProject(scrubSolutionSecrets.value);
     } else if (activeTab.value === 'export-api') {
       exportedJson.value = store.activeApi ? await store.exportActiveApi(scrubSecrets.value) : '';
     } else if (activeTab.value === 'export-schema') {
@@ -55,7 +79,7 @@ async function loadExport(): Promise<void> {
   }
 }
 
-watch([activeTab, scrubSecrets, bundleFlowApis], () => {
+watch([activeTab, scrubSecrets, scrubSolutionSecrets, bundleFlowApis], () => {
   if (activeTab.value.startsWith('export-')) {
     loadExport();
   }
@@ -114,7 +138,25 @@ async function onFileSelected(event: Event, target: 'lpost' | 'postman'): Promis
   }
 }
 
-// executeLPostImport dispatches lpost.project or lpost.api JSON import using upsert or copy mode.
+// formatMergeSummary formats granular add/update counters after injecting a solution bundle into the active project.
+// Owner: Liliana Roksanne Diaz Maldonado
+// Modified: 2026-12-01
+function formatMergeSummary(res: ProjectMergeResult): string {
+  const parts: string[] = [];
+  if (res.apisAdded + res.apisUpdated > 0) parts.push(`APIs: +${res.apisAdded}/↻${res.apisUpdated}`);
+  if (res.flowsAdded + res.flowsUpdated > 0) parts.push(`QA: +${res.flowsAdded}/↻${res.flowsUpdated}`);
+  if (res.stressAdded + res.stressUpdated > 0) parts.push(`Stress: +${res.stressAdded}/↻${res.stressUpdated}`);
+  if (res.poolsAdded + res.poolsUpdated > 0) parts.push(`Pools: +${res.poolsAdded}/↻${res.poolsUpdated}`);
+  if (res.variantsAdded + res.variantsUpdated > 0) parts.push(`Var: +${res.variantsAdded}/↻${res.variantsUpdated}`);
+  if (res.environmentsAdded + res.environmentsUpdated > 0) parts.push(`Env: +${res.environmentsAdded}/↻${res.environmentsUpdated}`);
+  if (res.variablesAdded + res.variablesUpdated > 0) parts.push(`Vars: +${res.variablesAdded}/↻${res.variablesUpdated}`);
+  return t('portability.mergeSuccess', {
+    project: res.projectName || res.projectId,
+    summary: parts.length > 0 ? parts.join(' · ') : t('portability.mergeNoChanges'),
+  });
+}
+
+// executeLPostImport dispatches lpost.project, lpost.api, lpost.flow, or lpost.stress JSON import using merge, upsert, or copy mode.
 // Owner: Liliana Roksanne Diaz Maldonado
 // Modified: 2026-12-01
 async function executeLPostImport(): Promise<void> {
@@ -123,17 +165,21 @@ async function executeLPostImport(): Promise<void> {
   if (!importDraft.value.trim()) return;
   try {
     const parsed = JSON.parse(importDraft.value);
+    const entityMode: ImportMode = importMode.value === 'merge' ? 'upsert' : importMode.value;
     if (parsed.kind === 'lpost.api') {
-      const res = await store.importApi(importDraft.value, importMode.value);
+      const res = await store.importApi(importDraft.value, entityMode);
       feedback.value = t('portability.importSuccess', { id: res.apiId, action: res.action });
     } else if (parsed.kind === 'lpost.flow') {
-      const res = await store.importFlow(importDraft.value, importMode.value);
+      const res = await store.importFlow(importDraft.value, entityMode);
       feedback.value = t('portability.importSuccess', { id: res.flowId, action: res.action });
     } else if (parsed.kind === 'lpost.stress') {
-      const res = await store.importStress(importDraft.value, importMode.value);
+      const res = await store.importStress(importDraft.value, entityMode);
       feedback.value = t('portability.importSuccess', { id: res.profileId, action: res.action });
+    } else if (importMode.value === 'merge' && store.activeProject) {
+      const res = await store.injectProjectIntoActive(importDraft.value);
+      feedback.value = formatMergeSummary(res);
     } else {
-      const res = await store.importProject(importDraft.value, importMode.value);
+      const res = await store.importProject(importDraft.value, entityMode);
       feedback.value = t('portability.importSuccess', { id: res.projectId, action: res.action });
     }
   } catch (err) {
@@ -225,6 +271,23 @@ onMounted(loadExport);
       </div>
 
       <div v-if="activeTab.startsWith('export-')" class="pane">
+        <div v-if="activeTab === 'export-project'" class="solution-banner lp-card-muted">
+          <p class="hint-text lp-mono">{{ t('portability.solutionBundleHint') }}</p>
+          <div v-if="solutionSummary" class="summary-pills lp-mono">
+            <span class="lp-badge">{{ solutionSummary.apis }} APIs</span>
+            <span class="lp-badge">{{ solutionSummary.flows }} QA</span>
+            <span class="lp-badge">{{ solutionSummary.stress }} Stress</span>
+            <span class="lp-badge">{{ solutionSummary.envs }} Env</span>
+            <span class="lp-badge">{{ solutionSummary.variants }} Var</span>
+            <span class="lp-badge">{{ solutionSummary.pools }} Pools</span>
+            <span class="lp-badge">{{ solutionSummary.vars }} Vars</span>
+          </div>
+          <label class="chk-row lp-mono">
+            <input v-model="scrubSolutionSecrets" type="checkbox" />
+            <span>{{ t('portability.scrubSecrets') }}</span>
+          </label>
+        </div>
+
         <label v-if="activeTab === 'export-api'" class="chk-row lp-mono">
           <input v-model="scrubSecrets" type="checkbox" />
           <span>{{ t('portability.scrubSecrets') }}</span>
@@ -265,6 +328,12 @@ onMounted(loadExport);
       <div v-else-if="activeTab === 'import-lpost'" class="pane">
         <label class="lp-label">{{ t('portability.importModeLabel') }}</label>
         <div class="mode-row">
+          <label v-if="store.activeProject" class="radio-option radio-highlight lp-mono">
+            <input v-model="importMode" type="radio" value="merge" />
+            <span>
+              {{ t('portability.modeMerge', { project: store.activeProject.name }) }}
+            </span>
+          </label>
           <label class="radio-option lp-mono">
             <input v-model="importMode" type="radio" value="upsert" />
             <span>{{ t('portability.modeUpsert') }}</span>
@@ -392,6 +461,27 @@ onMounted(loadExport);
   align-items: center;
   gap: 8px;
   font-size: 12px;
+}
+
+.radio-highlight {
+  padding: 6px 8px;
+  border-radius: var(--lp-radius-sm);
+  border: 1px solid var(--lp-accent);
+  background: var(--lp-accent-soft);
+  font-weight: 700;
+}
+
+.solution-banner {
+  display: flex;
+  flex-direction: column;
+  gap: 6px;
+  padding: 8px 10px;
+}
+
+.summary-pills {
+  display: flex;
+  flex-wrap: wrap;
+  gap: 5px;
 }
 
 .file-btn {

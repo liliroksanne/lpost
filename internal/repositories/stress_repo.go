@@ -78,7 +78,7 @@ func (r *StressRepository) ListAllStressProfiles(projectID string) ([]models.Str
 func (r *StressRepository) GetStressProfile(projectID, profileID string) (*models.StressProfile, error) {
 	row := r.db.QueryRow(`
 		SELECT id, project_id, variant, name, description, target_type, target_id, env_override, base_url_override,
-		       concurrency, mode, total_iterations, duration_seconds, allocation_strategy, device_pool_json,
+		       concurrency, mode, total_iterations, duration_seconds, allocation_strategy, device_pool_json, pool_updates_json,
 		       created_at, updated_at, deleted_at, pending_sync
 		FROM stress_profiles
 		WHERE project_id = ? AND id = ? AND deleted_at IS NULL
@@ -86,12 +86,13 @@ func (r *StressRepository) GetStressProfile(projectID, profileID string) (*model
 
 	var p models.StressProfile
 	var poolJSON string
+	var poolUpdatesJSON string
 	var deletedAt sql.NullString
 	var pendingSync int
 
 	err := row.Scan(
 		&p.ID, &p.ProjectID, &p.Variant, &p.Name, &p.Description, &p.TargetType, &p.TargetID, &p.EnvOverride, &p.BaseURLOverride,
-		&p.Concurrency, &p.Mode, &p.TotalIterations, &p.DurationSeconds, &p.AllocationStrategy, &poolJSON,
+		&p.Concurrency, &p.Mode, &p.TotalIterations, &p.DurationSeconds, &p.AllocationStrategy, &poolJSON, &poolUpdatesJSON,
 		&p.CreatedAt, &p.UpdatedAt, &deletedAt, &pendingSync,
 	)
 	if errors.Is(err, sql.ErrNoRows) {
@@ -109,6 +110,10 @@ func (r *StressRepository) GetStressProfile(projectID, profileID string) (*model
 	_ = json.Unmarshal([]byte(poolJSON), &p.DevicePool)
 	if p.DevicePool == nil {
 		p.DevicePool = []map[string]string{}
+	}
+	_ = json.Unmarshal([]byte(poolUpdatesJSON), &p.PoolUpdates)
+	if p.PoolUpdates == nil {
+		p.PoolUpdates = []models.PoolUpdateEntry{}
 	}
 	return &p, nil
 }
@@ -152,9 +157,9 @@ func (r *StressRepository) UpsertStressProfile(p *models.StressProfile) error {
 	_, err := r.db.Exec(`
 		INSERT INTO stress_profiles (
 			project_id, id, variant, name, description, target_type, target_id, env_override, base_url_override,
-			concurrency, mode, total_iterations, duration_seconds, allocation_strategy, device_pool_json,
+			concurrency, mode, total_iterations, duration_seconds, allocation_strategy, device_pool_json, pool_updates_json,
 			created_at, updated_at, deleted_at, pending_sync
-		) VALUES (?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, NULL, 1)
+		) VALUES (?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, NULL, 1)
 		ON CONFLICT(project_id, id) DO UPDATE SET
 			variant = excluded.variant,
 			name = excluded.name,
@@ -169,12 +174,13 @@ func (r *StressRepository) UpsertStressProfile(p *models.StressProfile) error {
 			duration_seconds = excluded.duration_seconds,
 			allocation_strategy = excluded.allocation_strategy,
 			device_pool_json = excluded.device_pool_json,
+			pool_updates_json = excluded.pool_updates_json,
 			updated_at = excluded.updated_at,
 			deleted_at = NULL,
 			pending_sync = 1
 	`, p.ProjectID, p.ID, strings.TrimSpace(p.Variant), p.Name, p.Description, p.TargetType, p.TargetID, p.EnvOverride, p.BaseURLOverride,
 		p.Concurrency, p.Mode, p.TotalIterations, p.DurationSeconds, p.AllocationStrategy,
-		mustMarshalJSON(p.DevicePool, "[]"), p.CreatedAt, p.UpdatedAt)
+		mustMarshalJSON(p.DevicePool, "[]"), mustMarshalJSON(p.PoolUpdates, "[]"), p.CreatedAt, p.UpdatedAt)
 	if err != nil {
 		return fmt.Errorf("upsert stress profile %q/%q: %w", p.ProjectID, p.ID, err)
 	}

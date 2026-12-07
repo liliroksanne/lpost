@@ -9,6 +9,7 @@ import type { AuthConfig, ProjectEnvironment } from '@/models/workspace';
 import { useWorkspaceStore } from '@/controllers/workspaceStore';
 import { useI18n } from '@/services/i18nService';
 import { midiSound } from '@/services/midiSoundService';
+import { wailsBridge } from '@/services/wailsBridge';
 
 const store = useWorkspaceStore();
 const { t } = useI18n();
@@ -22,6 +23,16 @@ const formEnvName = ref('');
 const formEnvUrl = ref('');
 const globalAuthDraft = ref<AuthConfig>({ type: 'none' });
 const globalAuthSavedFlash = ref(false);
+const globalCacheCleared = ref(false);
+
+async function clearGlobalAuthCache(): Promise<void> {
+  await wailsBridge.clearAuthTokenCache();
+  midiSound.play('click');
+  globalCacheCleared.value = true;
+  setTimeout(() => {
+    globalCacheCleared.value = false;
+  }, 1600);
+}
 
 const hasGlobalAuth = computed(() => {
   const kind = (store.activeProject?.globalAuth?.type || 'none').toLowerCase();
@@ -459,11 +470,35 @@ function cancelEditor(): void {
             <input v-model="globalAuthDraft.oauth2Scope" class="lp-input" placeholder="read write" />
           </div>
         </template>
+
+        <template
+          v-if="globalAuthDraft.type === 'oauth2' || (globalAuthDraft.type === 'jwt' && globalAuthDraft.jwtMode !== 'static')"
+        >
+          <div class="ga-span">
+            <label class="lp-label">{{ t('auth.tokenTtlLabel') }}</label>
+            <input
+              v-model.number="globalAuthDraft.tokenTtlSeconds"
+              type="number"
+              min="0"
+              step="60"
+              class="lp-input lp-mono"
+              :placeholder="t('auth.tokenTtlPlaceholder')"
+            />
+          </div>
+        </template>
       </div>
 
       <div class="add-env-actions">
         <button type="button" class="lp-btn lp-btn-primary mini-btn" @click="saveGlobalAuth">
           {{ t('globalAuth.save') }}
+        </button>
+        <button
+          v-if="globalAuthDraft.type === 'oauth2' || (globalAuthDraft.type === 'jwt' && globalAuthDraft.jwtMode !== 'static')"
+          type="button"
+          class="lp-btn mini-btn"
+          @click="clearGlobalAuthCache"
+        >
+          🔄 {{ globalCacheCleared ? t('auth.tokenCacheCleared') : t('auth.clearTokenCacheBtn') }}
         </button>
         <span v-if="globalAuthSavedFlash" class="ga-ok lp-mono">{{ t('globalAuth.saved') }}</span>
       </div>

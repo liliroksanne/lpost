@@ -62,6 +62,23 @@ function openHttpConsole(): void {
         </header>
         <p v-if="step.error" class="lp-badge lp-badge-error console-error" role="status">{{ step.error }}</p>
         <p v-if="step.branchAction" class="lp-mono">{{ t('flows.branchTaken', { action: step.branchAction }) }}</p>
+        <div
+          v-if="step.extractedVariables && Object.keys(step.extractedVariables).length > 0"
+          class="console-vars lp-mono"
+        >
+          <span class="lp-label">
+            {{ step.blockType === 'pool_update' ? t('flows.poolStepAppliedTitle') : t('flows.blockExtractors') }}
+          </span>
+          <div class="console-var-chips">
+            <span
+              v-for="(val, key) in step.extractedVariables"
+              :key="key"
+              class="lp-badge lp-badge-success"
+            >
+              {{ key }} = {{ val }}
+            </span>
+          </div>
+        </div>
         <ul v-if="wire?.warnings?.length || wire?.failedAsserts?.length" class="console-diagnostics lp-mono">
           <li v-for="(warning, index) in [...(wire?.warnings ?? []), ...(wire?.failedAsserts ?? [])]" :key="index">{{ warning }}</li>
         </ul>
@@ -94,6 +111,8 @@ function openHttpConsole(): void {
 .console-head { display: flex; align-items: center; justify-content: space-between; gap: 8px; flex-wrap: wrap; }
 .console-muted { color: var(--lp-text-muted); font-size: 11px; }
 .console-error { white-space: normal; overflow-wrap: anywhere; }
+.console-vars { display: flex; flex-direction: column; gap: 5px; padding: 8px; border: 1px solid var(--lp-border); border-radius: var(--lp-radius-sm); background: var(--lp-canvas); }
+.console-var-chips { display: flex; flex-wrap: wrap; gap: 6px; }
 .console-diagnostics { padding-left: 20px; color: var(--lp-warning); }
 .console-panes { display: grid; grid-template-columns: repeat(2, minmax(0, 1fr)); gap: 12px; }
 .console-panes article { min-width: 0; }

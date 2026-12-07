@@ -8,6 +8,7 @@ import { filterApis } from '@/services/apiSearch';
 import { computed, ref, watch } from 'vue';
 import { useWorkspaceStore } from '@/controllers/workspaceStore';
 import { useI18n } from '@/services/i18nService';
+import SectionGuideBanner from '@/components/SectionGuideBanner.vue';
 
 const store = useWorkspaceStore();
 const { t } = useI18n();
@@ -112,6 +113,7 @@ function downloadPrompt(): void {
   <div class="db-grid">
     <section class="db-left lp-card">
       <span class="lp-section-header">{{ t('dbPrompt.title') }}</span>
+      <SectionGuideBanner section-key="dbPrompt" compact />
       <p class="subtitle">{{ t('dbPrompt.subtitle') }}</p>
 
       <div class="controls-grid">

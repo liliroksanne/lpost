@@ -1,5 +1,5 @@
 <!--
-  Phase 4 Concurrent Load & Stress Testing View with Dynamic Device Variable Pools and Real-Time SVG Metrics Charts.
+  Phase 4 Concurrent Load & Stress Testing View focused on QA Flows with Isolated Per-VU Pool Propagation Blocks and Real-Time SVG Metrics Charts.
   Owner: Liliana Roksanne Diaz Maldonado
   Modified: 2026-12-01
 -->
@@ -7,10 +7,10 @@
 import StressTimeChart from '@/components/StressTimeChart.vue';
 import { rateStress } from '@/services/stressAnalysis';
 import StressRunInspector from '@/components/StressRunInspector.vue';
-import DeviceFixtureControls from '@/components/DeviceFixtureControls.vue';
-import ApiCombobox from '@/components/ApiCombobox.vue';
-import { computed, ref, watch } from 'vue';
-import type { StressProfileSummary, StressRunResult } from '@/models/workspace';
+import PoolUpdatesEditor from '@/components/PoolUpdatesEditor.vue';
+import SectionGuideBanner from '@/components/SectionGuideBanner.vue';
+import { computed, onBeforeUnmount, ref, watch } from 'vue';
+import type { PoolUpdateEntry, StressProfileSummary, StressRunResult } from '@/models/workspace';
 import { useWorkspaceStore } from '@/controllers/workspaceStore';
 import { useI18n } from '@/services/i18nService';
 import { wailsBridge } from '@/services/wailsBridge';
@@ -20,9 +20,69 @@ const { t } = useI18n();
 
 const creating = ref(false);
 const newName = ref('');
-const poolDraft = ref('');
 const copiedReport = ref(false);
-const stressTabs = ['charts', 'history', 'results'] as const;
+const exportingExcel = ref(false);
+const expandMetrics = ref(false);
+
+// Live elapsed stopwatch ("relojito") tracking how long the current stress test has been running.
+const liveElapsedMs = ref(0);
+let stopwatchTimer: ReturnType<typeof setInterval> | null = null;
+let stopwatchStartedAt = 0;
+
+function stopStopwatch(): void {
+  if (stopwatchTimer) {
+    clearInterval(stopwatchTimer);
+    stopwatchTimer = null;
+  }
+}
+
+watch(
+  () => store.executingStress,
+  (running) => {
+    if (running) {
+      stopwatchStartedAt = Date.now();
+      liveElapsedMs.value = 0;
+      stopStopwatch();
+      stopwatchTimer = setInterval(() => {
+        liveElapsedMs.value = Date.now() - stopwatchStartedAt;
+      }, 100);
+    } else {
+      stopStopwatch();
+      if (store.lastStressResult?.elapsedMs) {
+        liveElapsedMs.value = store.lastStressResult.elapsedMs;
+      }
+    }
+  },
+  { immediate: true },
+);
+
+onBeforeUnmount(stopStopwatch);
+
+function formatElapsedClock(ms: number): string {
+  const safe = Math.max(0, Math.floor(ms || 0));
+  const totalSec = Math.floor(safe / 1000);
+  const tenths = Math.floor((safe % 1000) / 100);
+  const hrs = Math.floor(totalSec / 3600);
+  const mins = Math.floor((totalSec % 3600) / 60);
+  const secs = totalSec % 60;
+  const mm = String(mins).padStart(2, '0');
+  const ss = String(secs).padStart(2, '0');
+  if (hrs > 0) {
+    return `${String(hrs).padStart(2, '0')}:${mm}:${ss}`;
+  }
+  return `${mm}:${ss}.${tenths}`;
+}
+
+const clockDisplay = computed<string>(() => {
+  if (store.executingStress) {
+    return formatElapsedClock(Math.max(liveElapsedMs.value, store.liveStressTick?.elapsedMs ?? 0));
+  }
+  if (displayedReport.value?.elapsedMs) {
+    return formatElapsedClock(displayedReport.value.elapsedMs);
+  }
+  return '00:00.0';
+});
+const stressTabs = ['charts', 'results', 'history'] as const;
 type StressTab = typeof stressTabs[number];
 const stressTab = ref<StressTab>('charts');
 const goalMs = ref(500);
@@ -43,6 +103,22 @@ const historyReport = ref<StressRunResult | null>(null);
 watch(() => [store.activeProject?.id, store.activeStress?.id, store.executingStress], () => {
   historyReport.value = null;
 });
+// Keep active stress profiles aligned to QA Flow targets cleanly.
+watch(
+  () => store.activeStress,
+  (profile) => {
+    if (!profile) return;
+    if (!profile.poolUpdates) profile.poolUpdates = [];
+    if (profile.targetType !== 'flow') {
+      profile.targetType = 'flow';
+      if (!store.flowSummaries.some((f) => f.id === profile.targetId)) {
+        profile.targetId = '';
+      }
+    }
+  },
+  { immediate: true },
+);
+
 const currentReport = computed(() => store.lastStressResult?.profileId === store.activeStress?.id &&
   store.lastStressResult?.projectId === store.activeProject?.id ? store.lastStressResult : null);
 const displayedReport = computed(() => historyReport.value ?? currentReport.value);
@@ -50,17 +126,26 @@ const activeMetrics = computed(() => store.executingStress ? store.liveStressTic
 const timeline = computed(() => store.executingStress ? store.liveStressTimeline : displayedReport.value?.timeline ?? []);
 const rating = computed(() => displayedReport.value && !store.executingStress ? rateStress(displayedReport.value, goalMs.value) : null);
 
-// effectiveStressVariant resolves the active variant context for Target API / Flow selection.
+// activeConcurrencyDisplay shows live in-flight count while running or peak concurrent operations on a finished report.
+const activeConcurrencyDisplay = computed<string>(() => {
+  const configured = store.activeStress?.concurrency ?? displayedReport.value?.concurrency ?? 0;
+  if (store.executingStress && store.liveStressTick) {
+    return `${store.liveStressTick.inFlight ?? 0} / ${configured}`;
+  }
+  if (displayedReport.value) {
+    const peak = displayedReport.value.peakInFlight ?? 0;
+    return `${peak} / ${displayedReport.value.concurrency || configured}`;
+  }
+  return `0 / ${configured}`;
+});
+
+// effectiveStressVariant resolves the active variant context for Target QA Flow selection.
 const effectiveStressVariant = computed<string>(() => {
   const sv = (store.activeStress?.variant ?? '').trim();
   if (sv) return sv;
   if (store.activeVariantId && store.activeVariantId !== '__general__') return store.activeVariantId;
   return '';
 });
-
-
-
-
 
 const variantScopedFlows = computed(() => {
   const v = effectiveStressVariant.value;
@@ -79,6 +164,15 @@ const chartStart = computed(() => {
   const first = timeline.value[0]?.elapsedMs ?? 0;
   return store.executingStress && first > 2000 ? first : 0;
 });
+const completedPoints = computed(() =>
+  timeline.value.map((tick) => ({ time: tick.elapsedMs, value: tick.completed })),
+);
+const inFlightPoints = computed(() =>
+  timeline.value.map((tick) => ({ time: tick.elapsedMs, value: tick.inFlight ?? 0 })),
+);
+const inFlightCeiling = computed(() =>
+  Math.max(1, store.activeStress?.concurrency ?? 1, ...timeline.value.map((tick) => tick.inFlight ?? 0)),
+);
 const cpuPoints = computed(() => timeline.value.flatMap((tick) =>
   tick.local?.cpuPercent === undefined ? [] : [{ time: tick.elapsedMs, value: tick.local.cpuPercent }]));
 const ramPoints = computed(() => timeline.value.flatMap((tick) =>
@@ -93,7 +187,7 @@ const rpsPoints = computed(() => timeline.value.flatMap((tick, index, ticks) => 
   return elapsed > 0 ? [{ time: tick.elapsedMs, value: (tick.completed - (prev?.completed ?? 0)) * 1000 / elapsed }] : [];
 }));
 
-// submitCreate validates name and creates a new stress profile.
+// submitCreate validates name and creates a new QA-flow stress profile.
 // Owner: Liliana Roksanne Diaz Maldonado
 // Modified: 2026-12-01
 async function submitCreate(): Promise<void> {
@@ -103,7 +197,8 @@ async function submitCreate(): Promise<void> {
     return;
   }
   try {
-    await store.createStressProfile(name, 'api', '');
+    const firstFlowId = variantScopedFlows.value[0]?.id ?? store.flowSummaries[0]?.id ?? '';
+    await store.createStressProfile(name, 'flow', firstFlowId);
     newName.value = '';
     creating.value = false;
   } catch (err) {
@@ -125,51 +220,41 @@ async function confirmDelete(prof: StressProfileSummary): Promise<void> {
   }
 }
 
-// loadDevicePool parses CSV, JSON, or newline device lists into activeStress.devicePool.
-// Owner: Liliana Roksanne Diaz Maldonado
-// Modified: 2026-12-01
-async function loadDevicePool(): Promise<void> {
-  if (!store.activeStress || !poolDraft.value.trim()) return;
-  try {
-    const parsed = await wailsBridge.parseDevicePool(poolDraft.value);
-    store.activeStress.devicePool = parsed;
-    poolDraft.value = '';
-  } catch (err) {
-    store.showError(t('dialog.validationTitle'), err instanceof Error ? err.message : String(err));
-  }
+function updateProfilePoolUpdates(next: PoolUpdateEntry[]): void {
+  if (!store.activeStress) return;
+  store.activeStress.poolUpdates = next;
 }
 
 const presets = {
-  quick: { concurrency: 1, mode: 'iterations', totalIterations: 5 },
-  parallel: { concurrency: 5, mode: 'iterations', totalIterations: 25 },
-  steady: { concurrency: 10, mode: 'duration', durationSeconds: 30 },
-};
-type Preset = keyof typeof presets;
+  minimum: { concurrency: 2, mode: 'iterations', totalIterations: 10, durationSeconds: 10 },
+  medium: { concurrency: 10, mode: 'iterations', totalIterations: 50, durationSeconds: 30 },
+  maximum: { concurrency: 30, mode: 'duration', totalIterations: 300, durationSeconds: 60 },
+  ultra: { concurrency: 100, mode: 'duration', totalIterations: 1000, durationSeconds: 120 },
+} as const;
+type PresetKey = keyof typeof presets;
+const presetOrder: PresetKey[] = ['minimum', 'medium', 'maximum', 'ultra'];
 
-function applyPreset(event: Event): void {
-  const input = event.target as HTMLSelectElement;
-  const preset = presets[input.value as Preset];
-  if (preset && store.activeStress) Object.assign(store.activeStress, preset);
-  input.value = '';
+function selectPreset(key: PresetKey): void {
+  if (!store.activeStress) return;
+  Object.assign(store.activeStress, presets[key]);
 }
 
-function addSyntheticDevices(variable: string, path: string, rows: { serial: string; devicePlatform: string; deviceModel: string }[]): void {
-  const profile = store.activeStress;
-  if (!profile) return;
-  for (const device of rows) {
-    const row: Record<string, string> = { ...device, [variable]: device.serial };
-    if (profile.targetType === 'api' && path) row['body:' + path] = device.serial;
-    profile.devicePool.push(row);
-  }
+function isPresetActive(key: PresetKey): boolean {
+  const s = store.activeStress;
+  if (!s) return false;
+  const p = presets[key];
+  if (s.concurrency !== p.concurrency || s.mode !== p.mode) return false;
+  return p.mode === 'duration' ? s.durationSeconds === p.durationSeconds : s.totalIterations === p.totalIterations;
 }
 
-// handleRun validates target selection and launches the Go concurrent goroutine load engine.
+// handleRun validates QA flow selection and launches the Go concurrent goroutine load engine.
 // Owner: Liliana Roksanne Diaz Maldonado
 // Modified: 2026-12-01
 async function handleRun(): Promise<void> {
   if (!store.activeStress) return;
+  store.activeStress.targetType = 'flow';
   if (!store.activeStress.targetId.trim()) {
-    store.showError(t('dialog.validationTitle'), t('dialog.missingStressTarget'));
+    store.showError(t('dialog.validationTitle'), t('dialog.missingStressFlowTarget'));
     return;
   }
   await store.executeActiveStress();
@@ -187,10 +272,43 @@ async function copyReportJSON(): Promise<void> {
     copiedReport.value = false;
   }, 1500);
 }
+
+// exportReportExcel downloads a native .xlsx Excel workbook with formatted KPI tables and embedded charts.
+// Owner: Liliana Roksanne Diaz Maldonado
+// Modified: 2026-12-01
+async function exportReportExcel(): Promise<void> {
+  const report = displayedReport.value;
+  if (!report || exportingExcel.value) return;
+  exportingExcel.value = true;
+  try {
+    const b64 = await wailsBridge.exportStressResultExcelBase64(report);
+    const binStr = atob(b64);
+    const bytes = new Uint8Array(binStr.length);
+    for (let i = 0; i < binStr.length; i++) {
+      bytes[i] = binStr.charCodeAt(i);
+    }
+    const blob = new Blob([bytes], {
+      type: 'application/vnd.openxmlformats-officedocument.spreadsheetml.sheet',
+    });
+    const url = URL.createObjectURL(blob);
+    const a = document.createElement('a');
+    const safeName = (report.profileId || report.profileName || 'stress').replace(/[^a-zA-Z0-9_-]+/g, '-');
+    a.href = url;
+    a.download = `${safeName}-stress-report.xlsx`;
+    a.click();
+    URL.revokeObjectURL(url);
+  } catch (err) {
+    store.showError(t('dialog.errorTitle'), err instanceof Error ? err.message : String(err));
+  } finally {
+    exportingExcel.value = false;
+  }
+}
 </script>
 
 <template>
-  <div class="stress-grid">
+  <div class="stress-page">
+    <SectionGuideBanner section-key="stress" compact />
+    <div class="stress-grid" :class="{ 'metrics-expanded': expandMetrics }">
     <!-- Left Sidebar: Stress Profiles -->
     <aside class="stress-sidebar lp-card">
       <div class="bar-top">
@@ -198,6 +316,35 @@ async function copyReportJSON(): Promise<void> {
         <button class="lp-btn lp-btn-primary tiny-btn" @click="creating = !creating">
           {{ t('stress.newProfile') }}
         </button>
+      </div>
+
+      <div class="sidebar-run-wrap">
+        <button
+          v-if="store.executingStress"
+          type="button"
+          class="lp-btn lp-btn-danger run-stress-cta"
+          @click="store.stopActiveStress()"
+        >
+          ■ {{ t('stress.stop') }}
+        </button>
+        <button
+          v-else
+          type="button"
+          class="lp-btn lp-btn-primary run-stress-cta"
+          :disabled="!store.activeStress"
+          @click="handleRun"
+        >
+          ▶ {{ t('stress.run') }}
+        </button>
+        <div
+          class="stress-clock lp-mono"
+          :class="{ running: store.executingStress }"
+          :title="t('stress.clockTitle')"
+        >
+          <span class="clock-ico">⏱</span>
+          <span class="clock-val">{{ clockDisplay }}</span>
+          <span v-if="store.executingStress" class="clock-live">{{ t('stress.clockRunning') }}</span>
+        </div>
       </div>
 
       <div v-if="creating" class="create-box lp-card-muted">
@@ -253,7 +400,7 @@ async function copyReportJSON(): Promise<void> {
     </aside>
 
     <!-- Center: Stress Configuration & Dynamic Device Pool -->
-    <section class="stress-config lp-card">
+    <section v-show="!expandMetrics" class="stress-config lp-card">
       <template v-if="store.activeStress">
         <div class="bar-top">
           <div class="title-row">
@@ -271,71 +418,48 @@ async function copyReportJSON(): Promise<void> {
               </option>
             </select>
           </div>
-          <div class="btn-row">
-            <button
-              v-if="store.executingStress"
-              class="lp-btn lp-btn-danger tiny-btn"
-              @click="store.stopActiveStress()"
-            >
-              ■ {{ t('stress.stop') }}
-            </button>
-            <button
-              class="lp-btn lp-btn-primary tiny-btn"
-              :disabled="store.executingStress"
-              @click="handleRun"
-            >
-              {{ store.executingStress ? t('stress.running') : t('stress.run') }}
-            </button>
-          </div>
         </div>
 
         <div class="scroll-list">
-          <div class="two-col">
-            <div>
-              <label class="lp-label">{{ t('stress.targetTypeLabel') }}</label>
-              <select v-model="store.activeStress.targetType" class="lp-select">
-                <option value="api">{{ t('stress.targetApi') }}</option>
-                <option value="flow">{{ t('stress.targetFlow') }}</option>
-              </select>
+          <div class="sub-card lp-card-muted">
+            <div class="bar-top">
+              <label class="lp-label">{{ t('stress.flowTargetLabel') }}</label>
+              <button
+                v-if="store.flowSummaries.length === 0"
+                type="button"
+                class="lp-btn tiny-btn"
+                @click="store.setActiveSection('flows')"
+              >
+                {{ t('stress.goToFlowsBtn') }}
+              </button>
             </div>
-            <div>
-              <label class="lp-label">{{ t('stress.targetSelectLabel') }}</label>
-              <select v-if="store.activeStress.targetType === 'flow'" v-model="store.activeStress.targetId" class="lp-select">
-                <option value="">--</option>
-                  <template v-if="effectiveStressVariant && otherVariantFlows.length > 0">
-                    <optgroup
-                      :label="
-                        t('variants.activeVariantGroup', {
-                          name: store.getVariantById(effectiveStressVariant)?.name || effectiveStressVariant,
-                        })
-                      "
-                    >
-                      <option v-for="fl in variantScopedFlows" :key="fl.id" :value="fl.id">
-                        {{ fl.name }} ({{ fl.id }})
-                      </option>
-                    </optgroup>
-                    <optgroup :label="t('variants.otherVariantsGroup')">
-                      <option v-for="fl in otherVariantFlows" :key="fl.id" :value="fl.id">
-                        {{ fl.name }}{{ fl.variant ? ` · ${store.getVariantById(fl.variant)?.name || fl.variant}` : '' }} ({{ fl.id }})
-                      </option>
-                    </optgroup>
-                  </template>
-                  <template v-else>
-                    <option v-for="fl in variantScopedFlows" :key="fl.id" :value="fl.id">
-                      {{ fl.name }} ({{ fl.id }})
-                    </option>
-                  </template>
-
-              </select>
-              <ApiCombobox
-                v-else
-                v-model="store.activeStress.targetId"
-                :apis="store.apiSummaries"
-                :label="t('stress.targetSelectLabel')"
-                :empty-label="t('apiSearch.none')"
-                :primary-variant="effectiveStressVariant"
-              />
-            </div>
+            <select v-model="store.activeStress.targetId" class="lp-select">
+              <option value="">-- {{ t('stress.pickFlowOption') }} --</option>
+              <template v-if="effectiveStressVariant && otherVariantFlows.length > 0">
+                <optgroup
+                  :label="
+                    t('variants.activeVariantGroup', {
+                      name: store.getVariantById(effectiveStressVariant)?.name || effectiveStressVariant,
+                    })
+                  "
+                >
+                  <option v-for="fl in variantScopedFlows" :key="fl.id" :value="fl.id">
+                    {{ fl.name }} ({{ fl.id }})
+                  </option>
+                </optgroup>
+                <optgroup :label="t('variants.otherVariantsGroup')">
+                  <option v-for="fl in otherVariantFlows" :key="fl.id" :value="fl.id">
+                    {{ fl.name }}{{ fl.variant ? ` · ${store.getVariantById(fl.variant)?.name || fl.variant}` : '' }} ({{ fl.id }})
+                  </option>
+                </optgroup>
+              </template>
+              <template v-else>
+                <option v-for="fl in variantScopedFlows" :key="fl.id" :value="fl.id">
+                  {{ fl.name }} ({{ fl.id }})
+                </option>
+              </template>
+            </select>
+            <small class="stress-flow-hint">{{ t('stress.flowOnlyHint') }}</small>
           </div>
 
           <div class="two-col">
@@ -362,15 +486,22 @@ async function copyReportJSON(): Promise<void> {
             </div>
           </div>
 
-          <label class="sub-card lp-card-muted">
+          <div class="sub-card lp-card-muted">
             <span class="lp-label">{{ t('stress.presets') }}</span>
-            <select class="lp-select" @change="applyPreset">
-              <option value="">{{ t('stress.pickPreset') }}</option>
-              <option value="quick">{{ t('stress.presetQuick') }}</option>
-              <option value="parallel">{{ t('stress.presetParallel') }}</option>
-              <option value="steady">{{ t('stress.presetSteady') }}</option>
-            </select>
-          </label>
+            <div class="preset-grid">
+              <button
+                v-for="key in presetOrder"
+                :key="key"
+                type="button"
+                class="lp-btn preset-btn"
+                :class="{ 'lp-btn-selected': isPresetActive(key) }"
+                @click="selectPreset(key)"
+              >
+                <strong>{{ t('stress.preset.' + key + '.title') }}</strong>
+                <span class="lp-mono preset-sub">{{ t('stress.preset.' + key + '.sub') }}</span>
+              </button>
+            </div>
+          </div>
           <div class="three-col lp-card-muted">
             <div>
               <label class="lp-label">{{ t('stress.concurrencyLabel') }}</label>
@@ -411,56 +542,21 @@ async function copyReportJSON(): Promise<void> {
             </div>
           </div>
 
-          <!-- Dynamic Device / Dataset Variable Pool -->
+          <!-- Per-VU Isolated Pool & Variable Propagation Blocks -->
           <div class="sub-card lp-card-muted">
             <div class="bar-top">
-              <span class="lp-label">{{ t('stress.devicePoolTitle') }}</span>
+              <span class="lp-label">{{ t('stress.poolBlocksTitle') }}</span>
               <span class="lp-badge">
-                {{ t('stress.poolCount', { count: store.activeStress.devicePool.length }) }}
+                {{ (store.activeStress.poolUpdates ?? []).length }}
               </span>
             </div>
-
-            <div>
-              <label class="lp-label">{{ t('stress.strategyLabel') }}</label>
-              <select v-model="store.activeStress.allocationStrategy" class="lp-select">
-                <option value="round_robin">{{ t('stress.strategyRoundRobin') }}</option>
-                <option value="random">{{ t('stress.strategyRandom') }}</option>
-                <option value="unique">{{ t('stress.strategyUnique') }}</option>
-              </select>
-            </div>
-
-            <DeviceFixtureControls multiple :allow-body-path="store.activeStress.targetType === 'api'"
-              @generate="addSyntheticDevices" />
-            <textarea
-              v-model="poolDraft"
-              class="lp-textarea"
-              rows="3"
-              :placeholder="t('stress.poolPlaceholder')"
+            <small class="stress-flow-hint">{{ t('stress.poolBlocksHint') }}</small>
+            <PoolUpdatesEditor
+              :entries="store.activeStress.poolUpdates ?? []"
+              :variant-id="effectiveStressVariant"
+              compact
+              @update:entries="updateProfilePoolUpdates"
             />
-
-            <div class="btn-row">
-              <button class="lp-btn lp-btn-primary tiny-btn" @click="loadDevicePool">
-                {{ t('stress.parsePool') }}
-              </button>
-                            <button
-                v-if="store.activeStress.devicePool.length > 0"
-                class="lp-btn tiny-btn"
-                @click="store.activeStress.devicePool = []"
-              >
-                {{ t('stress.clearPool') }}
-              </button>
-            </div>
-
-            <div v-if="store.activeStress.devicePool.length > 0" class="pool-preview lp-mono">
-              <div
-                v-for="(row, idx) in store.activeStress.devicePool.slice(0, 12)"
-                :key="idx"
-                class="pool-row"
-              >
-                <span class="pool-idx">#{{ idx + 1 }}</span>
-                <span class="pool-json">{{ JSON.stringify(row) }}</span>
-              </div>
-            </div>
           </div>
         </div>
       </template>
@@ -472,15 +568,38 @@ async function copyReportJSON(): Promise<void> {
 
     <!-- Right Panel: Live Metrics & SVG Charts -->
     <section class="stress-metrics lp-card">
-      <div class="bar-top">
-        <span class="lp-section-header">{{ t('stress.metricsTitle') }}</span>
-        <span v-if="rating" class="lp-badge" :class="rating.grade === 'excellent' || rating.grade === 'good'
-          ? 'lp-badge-success' : rating.grade === 'poor' ? 'lp-badge-warning' : 'lp-badge-error'">
-          {{ t('stress.ratingTitle') }} · {{ t('stress.rating.' + rating.grade) }} · {{ rating.score }}/100
-        </span>
-        <button v-if="activeMetrics" class="lp-btn tiny-btn" @click="copyReportJSON">
-          {{ copiedReport ? t('portability.copied') : t('stress.copyReport') }}
-        </button>
+      <div class="bar-top metrics-header">
+        <div class="title-row">
+          <span class="lp-section-header">{{ t('stress.metricsTitle') }}</span>
+          <span v-if="rating" class="lp-badge" :class="rating.grade === 'excellent' || rating.grade === 'good'
+            ? 'lp-badge-success' : rating.grade === 'poor' ? 'lp-badge-warning' : 'lp-badge-error'">
+            {{ t('stress.ratingTitle') }} · {{ t('stress.rating.' + rating.grade) }} · {{ rating.score }}/100
+          </span>
+        </div>
+        <div class="btn-row metrics-header-acts">
+          <span
+            v-if="store.executingStress || displayedReport"
+            class="lp-badge lp-mono"
+            :class="store.executingStress ? 'lp-badge-warning' : ''"
+          >
+            ⏱ {{ clockDisplay }}
+          </span>
+          <button type="button" class="lp-btn tiny-btn" @click="expandMetrics = !expandMetrics">
+            {{ expandMetrics ? t('stress.showConfigPanel') : t('stress.expandPanel') }}
+          </button>
+          <button
+            v-if="displayedReport && !store.executingStress"
+            type="button"
+            class="lp-btn lp-btn-primary tiny-btn"
+            :disabled="exportingExcel"
+            @click="exportReportExcel"
+          >
+            📊 {{ exportingExcel ? t('stress.exportingExcel') : t('stress.exportExcelBtn') }}
+          </button>
+          <button v-if="activeMetrics" class="lp-btn tiny-btn" @click="copyReportJSON">
+            {{ copiedReport ? t('portability.copied') : t('stress.copyReport') }}
+          </button>
+        </div>
       </div>
 
       <div class="stress-tabs" role="tablist" :aria-label="t('stress.metricsTitle')">
@@ -495,48 +614,57 @@ async function copyReportJSON(): Promise<void> {
         {{ t('stress.viewingRun', { time: new Date(displayedReport.executedAt).toLocaleString() }) }}
       </div>
       <div id="stress-tab-content" class="scroll-list" role="tabpanel" :aria-labelledby="'stress-tab-' + stressTab">
+        <!-- Compact KPI Strip inside Charts & Results tabs only (never overlapping tabs or cluttering History) -->
+        <div v-if="(stressTab === 'charts' || stressTab === 'results') && activeMetrics" class="kpi-grid kpi-compact-strip">
+          <div class="kpi-card kpi-card-sm lp-card-muted">
+            <span class="lp-label">{{ t('stress.sentCount') }}</span>
+            <div class="kpi-val lp-mono">{{ activeMetrics.completed }}</div>
+          </div>
+          <div class="kpi-card kpi-card-sm lp-card-muted">
+            <span class="lp-label">{{ t('stress.concurrentActive') }}</span>
+            <div class="kpi-val accent-pink lp-mono">{{ activeConcurrencyDisplay }}</div>
+          </div>
+          <div class="kpi-card kpi-card-sm lp-card-muted">
+            <span class="lp-label">{{ t('stress.rps') }}</span>
+            <div class="kpi-val accent-pink lp-mono">{{ activeMetrics.rps }}</div>
+          </div>
+          <div class="kpi-card kpi-card-sm lp-card-muted">
+            <span class="lp-label">{{ t('stress.successRate') }}</span>
+            <div class="kpi-val lp-mono">
+              <span class="ok-txt">{{ activeMetrics.successCount }}</span> /
+              <span class="err-txt">{{ activeMetrics.errorCount }}</span>
+            </div>
+          </div>
+          <div class="kpi-card kpi-card-sm lp-card-muted">
+            <span class="lp-label">{{ t('stress.avgLat') }}</span>
+            <div class="kpi-val lp-mono">{{ activeMetrics.avgLatencyMs }}ms</div>
+          </div>
+          <div class="kpi-card kpi-card-sm lp-card-muted">
+            <span class="lp-label">{{ t('stress.p95Lat') }}</span>
+            <div class="kpi-val lp-mono">{{ activeMetrics.p95LatencyMs }}ms</div>
+          </div>
+          <div class="kpi-card kpi-card-sm lp-card-muted">
+            <span class="lp-label">{{ t('stress.p99Lat') }}</span>
+            <div class="kpi-val lp-mono">{{ activeMetrics.p99LatencyMs }}ms</div>
+          </div>
+        </div>
+
         <StressRunInspector v-if="store.activeProject && store.activeStress && !store.executingStress"
           :key="store.activeProject.id + ':' + store.activeStress.id"
           :project-id="store.activeProject.id" :profile-id="store.activeStress.id" :latest="currentReport"
           :view="stressTab" :goal-ms="goalMs"
           @report="historyReport = $event" @show-charts="stressTab = 'charts'" @goal="updateGoal" />
         <template v-if="stressTab !== 'history' && activeMetrics">
-          <div v-if="stressTab === 'results'" class="kpi-grid">
-            <div class="kpi-card lp-card-muted">
-              <span class="lp-label">{{ t('stress.rps') }}</span>
-              <div class="kpi-val accent-pink lp-mono">{{ activeMetrics.rps }}</div>
+          <template v-if="stressTab === 'charts'">
+            <div class="stress-chart-grid">
+              <StressTimeChart :title="t('stress.chartSentRequests')" :unit="t('stress.requestsUnit')" :points="completedPoints" :duration="chartDuration" :start="chartStart" />
+              <StressTimeChart :title="t('stress.chartConcurrentRequests')" unit="VUs" :points="inFlightPoints" :duration="chartDuration" :start="chartStart" :ceiling="inFlightCeiling" tone="secondary" />
+              <StressTimeChart :title="t('stress.localCPU')" unit="%" :points="cpuPoints" :duration="chartDuration" :start="chartStart" :ceiling="100" />
+              <StressTimeChart :title="t('stress.localRAM')" unit="GiB" :points="ramPoints" :duration="chartDuration" :start="chartStart" :ceiling="ramCapacity" tone="secondary" />
+              <StressTimeChart :title="t('stress.p95Accumulated')" unit="ms" :points="latencyPoints" :duration="chartDuration" :start="chartStart" tone="secondary" />
+              <StressTimeChart :title="t('stress.intervalRPS')" :unit="t('stress.operationsUnit')" :points="rpsPoints" :duration="chartDuration" :start="chartStart" />
             </div>
-            <div class="kpi-card lp-card-muted">
-              <span class="lp-label">{{ t('stress.completed') }}</span>
-              <div class="kpi-val lp-mono">{{ activeMetrics.completed }}</div>
-            </div>
-            <div class="kpi-card lp-card-muted">
-              <span class="lp-label">{{ t('stress.successRate') }}</span>
-              <div class="kpi-val lp-mono">
-                <span class="ok-txt">{{ activeMetrics.successCount }}</span> /
-                <span class="err-txt">{{ activeMetrics.errorCount }}</span>
-              </div>
-            </div>
-            <div class="kpi-card lp-card-muted">
-              <span class="lp-label">{{ t('stress.avgLat') }}</span>
-              <div class="kpi-val lp-mono">{{ activeMetrics.avgLatencyMs }}ms</div>
-            </div>
-            <div class="kpi-card lp-card-muted">
-              <span class="lp-label">{{ t('stress.p95Lat') }}</span>
-              <div class="kpi-val lp-mono">{{ activeMetrics.p95LatencyMs }}ms</div>
-            </div>
-            <div class="kpi-card lp-card-muted">
-              <span class="lp-label">{{ t('stress.p99Lat') }}</span>
-              <div class="kpi-val lp-mono">{{ activeMetrics.p99LatencyMs }}ms</div>
-            </div>
-          </div>
-
-          <div v-if="stressTab === 'charts'" class="stress-chart-grid">
-            <StressTimeChart :title="t('stress.localCPU')" unit="%" :points="cpuPoints" :duration="chartDuration" :start="chartStart" :ceiling="100" />
-            <StressTimeChart :title="t('stress.localRAM')" unit="GiB" :points="ramPoints" :duration="chartDuration" :start="chartStart" :ceiling="ramCapacity" tone="secondary" />
-            <StressTimeChart :title="t('stress.p95Accumulated')" unit="ms" :points="latencyPoints" :duration="chartDuration" :start="chartStart" tone="secondary" />
-            <StressTimeChart :title="t('stress.intervalRPS')" :unit="t('stress.operationsUnit')" :points="rpsPoints" :duration="chartDuration" :start="chartStart" />
-          </div>
+          </template>
 
           <div v-if="stressTab === 'results'" class="sub-card lp-card-muted">
             <span class="lp-label">{{ t('stress.statusBreakdown') }}</span>
@@ -573,21 +701,112 @@ async function copyReportJSON(): Promise<void> {
         </div>
       </div>
     </section>
+    </div>
   </div>
 </template>
 
 <style scoped>
-.stress-tabs { display: flex; flex-wrap: wrap; gap: 5px; }
-.selected-run { font-size: 10.5px; color: var(--lp-text-muted); }
+.stress-tabs { display: flex; flex-wrap: wrap; gap: 5px; flex-shrink: 0; }
+.selected-run { font-size: 10.5px; color: var(--lp-text-muted); flex-shrink: 0; }
+.stress-flow-hint { font-size: 11px; color: var(--lp-text-muted); line-height: 1.35; }
+.metrics-header { align-items: center; flex-shrink: 0; }
+.metrics-header-acts { margin-left: auto; }
+.stress-page {
+  flex: 1;
+  min-height: 0;
+  display: flex;
+  flex-direction: column;
+  gap: 8px;
+  overflow: hidden;
+}
+.sidebar-run-wrap {
+  display: flex;
+  flex-direction: column;
+  gap: 6px;
+  flex-shrink: 0;
+}
+.stress-clock {
+  display: flex;
+  align-items: center;
+  justify-content: center;
+  gap: 6px;
+  padding: 5px 8px;
+  border-radius: var(--lp-radius-sm);
+  border: 1px solid var(--lp-border);
+  background: var(--lp-canvas);
+  font-size: 12.5px;
+  font-weight: 800;
+  color: var(--lp-text);
+}
+.stress-clock.running {
+  border-color: var(--lp-accent);
+  background: var(--lp-accent-soft);
+  color: var(--lp-accent-hover);
+}
+.clock-live {
+  font-size: 9.5px;
+  text-transform: uppercase;
+  letter-spacing: 0.4px;
+  padding: 1px 5px;
+  border-radius: 3px;
+  background: var(--lp-accent);
+  color: #fff;
+}
+.run-stress-cta {
+  width: 100%;
+  justify-content: center;
+  padding: 9px 14px;
+  font-size: 12.5px;
+  font-weight: 800;
+  letter-spacing: 0.4px;
+  box-shadow: 0 2px 10px color-mix(in srgb, var(--lp-accent) 30%, transparent);
+}
+.preset-grid {
+  display: grid;
+  grid-template-columns: repeat(2, minmax(0, 1fr));
+  gap: 5px;
+}
+.preset-btn {
+  display: flex;
+  flex-direction: column;
+  align-items: flex-start;
+  gap: 2px;
+  padding: 6px 8px;
+  font-size: 11px;
+  text-align: left;
+}
+.preset-sub {
+  font-size: 9.5px;
+  color: var(--lp-text-muted);
+}
+.kpi-compact-strip {
+  grid-template-columns: repeat(auto-fit, minmax(84px, 1fr));
+  gap: 5px;
+  flex-shrink: 0;
+}
+.kpi-card-sm {
+  padding: 5px 7px;
+  gap: 2px;
+}
+.kpi-card-sm .lp-label {
+  font-size: 9px;
+}
+.kpi-card-sm .kpi-val {
+  font-size: 13px;
+}
 .stress-chart-grid { display: grid; grid-template-columns: repeat(auto-fit, minmax(min(100%, 205px), 1fr)); gap: 7px; }
 
 .stress-grid {
   flex: 1;
   min-height: 0;
   display: grid;
-  grid-template-columns: 240px 1.3fr 1.05fr;
+  grid-template-columns: 230px minmax(290px, 1fr) minmax(360px, 1.35fr);
   gap: 10px;
   overflow: hidden;
+}
+
+.stress-grid.metrics-expanded {
+  grid-template-columns: 230px 1fr;
 }
 
 @media (max-width: 1080px) {

@@ -7,6 +7,7 @@ import (
 	"encoding/json"
 	"errors"
 	"fmt"
+	"sort"
 	"strings"
 	"time"
 
@@ -883,16 +884,30 @@ func (s *ProjectService) SaveVariablePool(projectID string, pool models.Variable
 	existingID := models.SlugifyName(pool.ID)
 	updated := false
 
+	poolType := strings.ToLower(strings.TrimSpace(pool.PoolType))
+	if poolType != "generator" {
+		poolType = "list"
+	}
+	var genCopy *models.SchemaFieldAdvanced
+	if poolType == "generator" && pool.Generator != nil {
+		cp := *pool.Generator
+		genCopy = &cp
+	}
+
 	if existingID != "" {
 		for i := range pools {
 			if pools[i].ID == existingID {
 				pools[i].Name = cleanName
+				pools[i].VariableName = strings.TrimSpace(pool.VariableName)
+				pools[i].PoolType = poolType
+				pools[i].Generator = genCopy
 				pools[i].Scope = scope
 				pools[i].VariantID = variantID
 				pools[i].Values = cleanValues
 				pools[i].ActiveValue = activeVal
 				pools[i].Description = strings.TrimSpace(pool.Description)
 				pools[i].UpdatedAt = now
+				pools[i].DeletedAt = nil
 				updated = true
 				break
 			}
@@ -922,14 +937,17 @@ func (s *ProjectService) SaveVariablePool(projectID string, pool models.Variable
 			newID = fmt.Sprintf("%s-%d", baseID, idx)
 		}
 		pools = append(pools, models.VariablePool{
-			ID:          newID,
-			Name:        cleanName,
-			Scope:       scope,
-			VariantID:   variantID,
-			Values:      cleanValues,
-			ActiveValue: activeVal,
-			Description: strings.TrimSpace(pool.Description),
-			UpdatedAt:   now,
+			ID:           newID,
+			Name:         cleanName,
+			VariableName: strings.TrimSpace(pool.VariableName),
+			PoolType:     poolType,
+			Generator:    genCopy,
+			Scope:        scope,
+			VariantID:    variantID,
+			Values:       cleanValues,
+			ActiveValue:  activeVal,
+			Description:  strings.TrimSpace(pool.Description),
+			UpdatedAt:    now,
 		})
 	}
 
@@ -939,7 +957,7 @@ func (s *ProjectService) SaveVariablePool(projectID string, pool models.Variable
 	return s.repo.GetProjectByID(projCanonical)
 }
 
-// DeleteVariablePool removes poolID from projectID's pools list in SQLite.
+// DeleteVariablePool soft-deletes poolID by setting DeletedAt so existing APIs and QA flows referencing it never break.
 // Owner: Liliana Roksanne Diaz Maldonado
 // Modified: 2026-12-01
 func (s *ProjectService) DeleteVariablePool(projectID, poolID string) (*models.Project, error) {
@@ -952,13 +970,45 @@ func (s *ProjectService) DeleteVariablePool(projectID, poolID string) (*models.P
 	if err != nil {
 		return nil, err
 	}
-	next := make([]models.VariablePool, 0, len(project.Pools))
-	for _, p := range project.Pools {
-		if p.ID != cleanPoolID {
-			next = append(next, p)
+	now := time.Now().UTC().Format(time.RFC3339Nano)
+	pools := append([]models.VariablePool(nil), project.Pools...)
+	for i := range pools {
+		if pools[i].ID == cleanPoolID {
+			del := now
+			pools[i].DeletedAt = &del
+			pools[i].UpdatedAt = now
+			break
 		}
 	}
-	if err := s.repo.UpdatePools(projCanonical, next); err != nil {
+	if err := s.repo.UpdatePools(projCanonical, pools); err != nil {
+		return nil, err
+	}
+	return s.repo.GetProjectByID(projCanonical)
+}
+
+// RestoreVariablePool clears the soft-delete flag on poolID so it becomes active again across APIs and QA flows.
+// Owner: Liliana Roksanne Diaz Maldonado
+// Modified: 2026-12-01
+func (s *ProjectService) RestoreVariablePool(projectID, poolID string) (*models.Project, error) {
+	projCanonical := models.SlugifyName(projectID)
+	cleanPoolID := models.SlugifyName(poolID)
+	if projCanonical == "" || cleanPoolID == "" {
+		return nil, errors.New("project id and pool id are required")
+	}
+	project, err := s.repo.GetProjectByID(projCanonical)
+	if err != nil {
+		return nil, err
+	}
+	now := time.Now().UTC().Format(time.RFC3339Nano)
+	pools := append([]models.VariablePool(nil), project.Pools...)
+	for i := range pools {
+		if pools[i].ID == cleanPoolID {
+			pools[i].DeletedAt = nil
+			pools[i].UpdatedAt = now
+			break
+		}
+	}
+	if err := s.repo.UpdatePools(projCanonical, pools); err != nil {
 		return nil, err
 	}
 	return s.repo.GetProjectByID(projCanonical)
@@ -1056,6 +1106,260 @@ func (s *ProjectService) PropagateVariablePool(projectID, poolID, activeValue st
 		UpdatedAPIIDs:   updatedIDs,
 		Project:         *hydrated,
 	}, nil
+}
+
+// AutoBindVariablePool scans all in-scope APIs (respecting global vs variant pool scope) and converts any Schema or RawBody JSON field
+// matching the specified variable name(s) into a VariablePool binding, optionally applying the pool's active value right away.
+// Owner: Liliana Roksanne Diaz Maldonado
+// Modified: 2026-12-01
+func (s *ProjectService) AutoBindVariablePool(
+	projectID string,
+	poolID string,
+	fieldNamesRaw string,
+	applyActiveValue bool,
+	dryRun bool,
+) (*models.PoolAutoBindResult, error) {
+	projCanonical := models.SlugifyName(projectID)
+	cleanPoolID := strings.TrimSpace(poolID)
+	if projCanonical == "" || cleanPoolID == "" {
+		return nil, errors.New("project id and pool id are required")
+	}
+
+	proj, err := s.repo.GetProjectByID(projCanonical)
+	if err != nil {
+		return nil, err
+	}
+
+	foundIdx := -1
+	for i := range proj.Pools {
+		if strings.TrimSpace(proj.Pools[i].ID) == cleanPoolID {
+			foundIdx = i
+			break
+		}
+	}
+	if foundIdx == -1 {
+		return nil, fmt.Errorf("variable pool %q not found", cleanPoolID)
+	}
+
+	rawSpec := strings.TrimSpace(fieldNamesRaw)
+	if rawSpec == "" {
+		rawSpec = strings.TrimSpace(proj.Pools[foundIdx].VariableName)
+	}
+	fieldNames := parsePoolFieldNames(rawSpec)
+	if len(fieldNames) == 0 {
+		return nil, errors.New("at least one variable / JSON field name is required")
+	}
+
+	targetSet := make(map[string]bool, len(fieldNames))
+	for _, fn := range fieldNames {
+		targetSet[strings.ToLower(fn)] = true
+	}
+
+	if !dryRun && rawSpec != "" && strings.TrimSpace(proj.Pools[foundIdx].VariableName) != rawSpec {
+		pools := append([]models.VariablePool(nil), proj.Pools...)
+		pools[foundIdx].VariableName = rawSpec
+		pools[foundIdx].UpdatedAt = time.Now().UTC().Format(time.RFC3339Nano)
+		if err := s.repo.UpdatePools(projCanonical, pools); err != nil {
+			return nil, err
+		}
+		proj.Pools = pools
+	}
+
+	targetPool := proj.Pools[foundIdx]
+	updatedIDs := make([]string, 0)
+	updatedNames := make([]string, 0)
+	matchedFieldsTotal := 0
+
+	matchesTarget := func(dotPath string) bool {
+		clean := strings.TrimSpace(dotPath)
+		if clean == "" {
+			return false
+		}
+		lowerFull := strings.ToLower(clean)
+		if targetSet[lowerFull] {
+			return true
+		}
+		leaf := lowerFull
+		if dot := strings.LastIndex(lowerFull, "."); dot >= 0 && dot+1 < len(lowerFull) {
+			leaf = lowerFull[dot+1:]
+		}
+		return targetSet[leaf]
+	}
+
+	if s.apiRepo != nil {
+		allAPIs, listErr := s.apiRepo.ListAllAPIs(projCanonical)
+		if listErr != nil {
+			return nil, listErr
+		}
+
+		for i := range allAPIs {
+			api := &allAPIs[i]
+			if strings.ToLower(strings.TrimSpace(targetPool.Scope)) == "variant" && strings.TrimSpace(targetPool.VariantID) != "" {
+				if strings.TrimSpace(api.Variant) != strings.TrimSpace(targetPool.VariantID) {
+					continue
+				}
+			}
+
+			seenPaths := make(map[string]bool, len(api.Schema))
+			apiMatches := 0
+
+			// 1. Convert matching existing Schema fields.
+			for fi := range api.Schema {
+				f := &api.Schema[fi]
+				p := strings.TrimSpace(f.Path)
+				if p != "" {
+					seenPaths[p] = true
+				}
+				if !matchesTarget(p) {
+					continue
+				}
+				apiMatches++
+				if !dryRun {
+					f.Advanced = &models.SchemaFieldAdvanced{
+						Mode:   "pool",
+						PoolID: targetPool.ID,
+					}
+					if applyActiveValue && targetPool.ActiveValue != "" {
+						f.DefaultValue = targetPool.ActiveValue
+					}
+				}
+			}
+
+			// 2. Discover matching keys inside RawBody JSON not yet declared in Schema.
+			if raw := strings.TrimSpace(api.RawBody); raw != "" {
+				var obj map[string]any
+				dec := json.NewDecoder(strings.NewReader(raw))
+				dec.UseNumber()
+				if dec.Decode(&obj) == nil && obj != nil {
+					for _, leaf := range collectJSONLeafFields(obj, "") {
+						if seenPaths[leaf.path] || !matchesTarget(leaf.path) {
+							continue
+						}
+						seenPaths[leaf.path] = true
+						apiMatches++
+						if !dryRun {
+							defVal := leaf.defaultStr
+							if applyActiveValue && targetPool.ActiveValue != "" {
+								defVal = targetPool.ActiveValue
+							}
+							api.Schema = append(api.Schema, models.SchemaFieldDef{
+								Path:         leaf.path,
+								Label:        leaf.key,
+								Type:         leaf.fieldType,
+								DefaultValue: defVal,
+								Advanced: &models.SchemaFieldAdvanced{
+									Mode:   "pool",
+									PoolID: targetPool.ID,
+								},
+							})
+						}
+					}
+				}
+			}
+
+			if apiMatches > 0 {
+				matchedFieldsTotal += apiMatches
+				updatedIDs = append(updatedIDs, api.ID)
+				updatedNames = append(updatedNames, api.Name)
+				if !dryRun {
+					if applyActiveValue && targetPool.ActiveValue != "" {
+						ApplyVariablePools(api, []models.VariablePool{targetPool})
+					}
+					if saveErr := s.apiRepo.UpsertAPI(api); saveErr != nil {
+						return nil, saveErr
+					}
+				}
+			}
+		}
+	}
+
+	hydrated, err := s.repo.GetProjectByID(projCanonical)
+	if err != nil {
+		return nil, err
+	}
+	return &models.PoolAutoBindResult{
+		PoolID:            targetPool.ID,
+		FieldNames:        fieldNames,
+		DryRun:            dryRun,
+		MatchedAPICount:   len(updatedIDs),
+		MatchedFieldCount: matchedFieldsTotal,
+		UpdatedAPIIDs:     updatedIDs,
+		UpdatedAPINames:   updatedNames,
+		Project:           *hydrated,
+	}, nil
+}
+
+type jsonLeafField struct {
+	path       string
+	key        string
+	fieldType  string
+	defaultStr string
+}
+
+// collectJSONLeafFields recursively gathers scalar JSON leaf fields from a parsed object map in deterministic order.
+// Owner: Liliana Roksanne Diaz Maldonado
+// Modified: 2026-12-01
+func collectJSONLeafFields(obj map[string]any, prefix string) []jsonLeafField {
+	keys := make([]string, 0, len(obj))
+	for k := range obj {
+		keys = append(keys, k)
+	}
+	sort.Strings(keys)
+
+	out := make([]jsonLeafField, 0)
+	for _, k := range keys {
+		v := obj[k]
+		fullPath := k
+		if prefix != "" {
+			fullPath = prefix + "." + k
+		}
+		switch typed := v.(type) {
+		case map[string]any:
+			out = append(out, collectJSONLeafFields(typed, fullPath)...)
+		case []any:
+			// Skip array containers so we don't corrupt array structures with scalar pool values.
+			continue
+		case bool:
+			out = append(out, jsonLeafField{path: fullPath, key: k, fieldType: "boolean", defaultStr: fmt.Sprintf("%t", typed)})
+		case json.Number:
+			ft := "integer"
+			if strings.Contains(typed.String(), ".") {
+				ft = "number"
+			}
+			out = append(out, jsonLeafField{path: fullPath, key: k, fieldType: ft, defaultStr: typed.String()})
+		case float64:
+			out = append(out, jsonLeafField{path: fullPath, key: k, fieldType: "number", defaultStr: fmt.Sprintf("%v", typed)})
+		case string:
+			out = append(out, jsonLeafField{path: fullPath, key: k, fieldType: "string", defaultStr: typed})
+		default:
+			out = append(out, jsonLeafField{path: fullPath, key: k, fieldType: "string", defaultStr: ""})
+		}
+	}
+	return out
+}
+
+// parsePoolFieldNames splits comma, semicolon, or newline-delimited variable names into a deduplicated slice.
+// Owner: Liliana Roksanne Diaz Maldonado
+// Modified: 2026-12-01
+func parsePoolFieldNames(raw string) []string {
+	parts := strings.FieldsFunc(raw, func(r rune) bool {
+		return r == ',' || r == ';' || r == '\n' || r == '\r'
+	})
+	seen := make(map[string]bool, len(parts))
+	out := make([]string, 0, len(parts))
+	for _, p := range parts {
+		clean := strings.TrimSpace(p)
+		if clean == "" {
+			continue
+		}
+		key := strings.ToLower(clean)
+		if seen[key] {
+			continue
+		}
+		seen[key] = true
+		out = append(out, clean)
+	}
+	return out
 }
 
 // allocateVariantAPIID finds an unused canonical API ID within projectID using a variant-scoped suffix.
@@ -1338,6 +1642,356 @@ func (s *ProjectService) ImportProjectJSON(rawJSON string, mode models.ImportMod
 		ProjectID: hydrated.ID,
 		Project:   *hydrated,
 	}, nil
+}
+
+// mergeAuthConfigPreserveSecrets adopts incoming auth config while preserving existing local secrets when the bundle was exported with scrubbed secrets.
+// Owner: Liliana Roksanne Diaz Maldonado
+// Modified: 2026-12-01
+func mergeAuthConfigPreserveSecrets(existing, incoming models.AuthConfig) models.AuthConfig {
+	merged := incoming
+	if strings.TrimSpace(existing.Type) != strings.TrimSpace(incoming.Type) {
+		return merged
+	}
+	if merged.Token == "" {
+		merged.Token = existing.Token
+	}
+	if merged.Password == "" {
+		merged.Password = existing.Password
+	}
+	if merged.JWTSecret == "" {
+		merged.JWTSecret = existing.JWTSecret
+	}
+	if merged.OAuth2ClientSecret == "" {
+		merged.OAuth2ClientSecret = existing.OAuth2ClientSecret
+	}
+	if merged.OAuth2Password == "" {
+		merged.OAuth2Password = existing.OAuth2Password
+	}
+	if merged.OAuth2RefreshToken == "" {
+		merged.OAuth2RefreshToken = existing.OAuth2RefreshToken
+	}
+	if merged.APIKeyValue == "" {
+		merged.APIKeyValue = existing.APIKeyValue
+	}
+	return merged
+}
+
+// InjectProjectJSON smart-merges a single lpost.project v1 solution bundle into targetProjectID:
+// matching items (environments, variants, pools, variables, APIs, QA flows, stress profiles) are updated,
+// missing items are added, and existing teammate items not present in the bundle are never deleted.
+// Owner: Liliana Roksanne Diaz Maldonado
+// Modified: 2026-12-01
+func (s *ProjectService) InjectProjectJSON(targetProjectID, rawJSON string) (*models.ProjectMergeResult, error) {
+	canonicalTarget := models.SlugifyName(targetProjectID)
+	if canonicalTarget == "" {
+		return nil, errors.New("target project id is required to inject a solution bundle")
+	}
+
+	var bundle models.ProjectExportBundle
+	if err := json.Unmarshal([]byte(rawJSON), &bundle); err != nil {
+		if s.logger != nil {
+			s.logger.WriteFailureSnapshot("project.inject", canonicalTarget, "", err, nil)
+		}
+		return nil, fmt.Errorf("parse lpost.project json: %w", err)
+	}
+	if bundle.Kind != models.KindProject {
+		return nil, fmt.Errorf("unsupported bundle kind %q: expected %q", bundle.Kind, models.KindProject)
+	}
+	if bundle.SchemaVersion != models.SchemaVersion {
+		return nil, fmt.Errorf("unsupported schemaVersion %d: expected %d", bundle.SchemaVersion, models.SchemaVersion)
+	}
+
+	existing, err := s.repo.GetProjectByID(canonicalTarget)
+	if err != nil {
+		return nil, err
+	}
+
+	res := &models.ProjectMergeResult{
+		Action:      "merged",
+		ProjectID:   existing.ID,
+		ProjectName: existing.Name,
+	}
+
+	// 1. Merge project-level variables key-by-key without wiping existing keys.
+	mergedVars := make(map[string]string, len(existing.Variables)+len(bundle.Project.Variables))
+	for k, v := range existing.Variables {
+		mergedVars[k] = v
+	}
+	for k, v := range bundle.Project.Variables {
+		if _, had := mergedVars[k]; had {
+			res.VariablesUpdated++
+		} else {
+			res.VariablesAdded++
+		}
+		mergedVars[k] = v
+	}
+
+	// 2. Merge environments by canonical ID, preserving existing teammate environments and merging env variables.
+	mergedEnvs := make([]models.ProjectEnvironment, len(existing.Environments))
+	copy(mergedEnvs, existing.Environments)
+	envIdx := make(map[string]int, len(mergedEnvs))
+	maxEnvOrder := -1
+	for i := range mergedEnvs {
+		envIdx[mergedEnvs[i].ID] = i
+		if mergedEnvs[i].SortOrder > maxEnvOrder {
+			maxEnvOrder = mergedEnvs[i].SortOrder
+		}
+	}
+	for _, e := range bundle.Project.Environments {
+		eName := strings.TrimSpace(e.Name)
+		if eName == "" {
+			eName = strings.TrimSpace(e.ID)
+		}
+		eID := models.SlugifyName(e.ID)
+		if eID == "" {
+			eID = models.SlugifyName(eName)
+		}
+		if eID == "" {
+			continue
+		}
+		if idx, exists := envIdx[eID]; exists {
+			if eName != "" {
+				mergedEnvs[idx].Name = eName
+			}
+			if trimmedURL := strings.TrimSpace(e.BaseURL); trimmedURL != "" {
+				mergedEnvs[idx].BaseURL = trimmedURL
+			}
+			mergedEnvs[idx].IsDefault = e.IsDefault
+			envVars := make(map[string]string, len(mergedEnvs[idx].Variables)+len(e.Variables))
+			for k, v := range mergedEnvs[idx].Variables {
+				envVars[k] = v
+			}
+			for k, v := range e.Variables {
+				envVars[k] = v
+			}
+			mergedEnvs[idx].Variables = envVars
+			res.EnvironmentsUpdated++
+		} else {
+			maxEnvOrder++
+			envVars := make(map[string]string, len(e.Variables))
+			for k, v := range e.Variables {
+				envVars[k] = v
+			}
+			mergedEnvs = append(mergedEnvs, models.ProjectEnvironment{
+				ID:        eID,
+				ProjectID: existing.ID,
+				Name:      eName,
+				BaseURL:   strings.TrimSpace(e.BaseURL),
+				Variables: envVars,
+				IsDefault: e.IsDefault,
+				SortOrder: maxEnvOrder,
+			})
+			envIdx[eID] = len(mergedEnvs) - 1
+			res.EnvironmentsAdded++
+		}
+	}
+
+	// 3. Merge project variants by canonical ID without removing local variants.
+	mergedVariants := make([]models.ProjectVariant, len(existing.Variants))
+	copy(mergedVariants, existing.Variants)
+	varIdx := make(map[string]int, len(mergedVariants))
+	for i := range mergedVariants {
+		varIdx[mergedVariants[i].ID] = i
+	}
+	for _, v := range bundle.Project.Variants {
+		vID := models.SlugifyName(v.ID)
+		if vID == "" {
+			vID = models.SlugifyName(v.Name)
+		}
+		if vID == "" {
+			continue
+		}
+		vCopy := v
+		vCopy.ID = vID
+		if idx, exists := varIdx[vID]; exists {
+			mergedVariants[idx] = vCopy
+			res.VariantsUpdated++
+		} else {
+			mergedVariants = append(mergedVariants, vCopy)
+			varIdx[vID] = len(mergedVariants) - 1
+			res.VariantsAdded++
+		}
+	}
+
+	// 4. Merge variable pools by canonical ID without deleting teammate pools.
+	mergedPools := make([]models.VariablePool, len(existing.Pools))
+	copy(mergedPools, existing.Pools)
+	poolIdx := make(map[string]int, len(mergedPools))
+	for i := range mergedPools {
+		poolIdx[mergedPools[i].ID] = i
+	}
+	for _, p := range bundle.Project.Pools {
+		pID := models.SlugifyName(p.ID)
+		if pID == "" {
+			pID = models.SlugifyName(p.Name)
+		}
+		if pID == "" {
+			continue
+		}
+		pCopy := p
+		pCopy.ID = pID
+		if idx, exists := poolIdx[pID]; exists {
+			mergedPools[idx] = pCopy
+			res.PoolsUpdated++
+		} else {
+			mergedPools = append(mergedPools, pCopy)
+			poolIdx[pID] = len(mergedPools) - 1
+			res.PoolsAdded++
+		}
+	}
+
+	// 5. Merge GlobalAuth only when the incoming bundle defines a non-empty auth configuration.
+	mergedAuth := existing.GlobalAuth
+	if incomingType := strings.TrimSpace(bundle.Project.GlobalAuth.Type); incomingType != "" && incomingType != "none" {
+		mergedAuth = mergeAuthConfigPreserveSecrets(existing.GlobalAuth, bundle.Project.GlobalAuth)
+		res.GlobalAuthUpdated = true
+	}
+
+	mergedDescription := existing.Description
+	if strings.TrimSpace(mergedDescription) == "" && strings.TrimSpace(bundle.Project.Description) != "" {
+		mergedDescription = strings.TrimSpace(bundle.Project.Description)
+	}
+	mergedActiveEnv := existing.ActiveEnvID
+	if strings.TrimSpace(mergedActiveEnv) == "" {
+		mergedActiveEnv = models.SlugifyName(bundle.Project.ActiveEnvID)
+		if mergedActiveEnv == "" && len(mergedEnvs) > 0 {
+			mergedActiveEnv = mergedEnvs[0].ID
+		}
+	}
+	mergedCustomBaseURL := existing.CustomBaseURL
+	if strings.TrimSpace(mergedCustomBaseURL) == "" && strings.TrimSpace(bundle.Project.CustomBaseURL) != "" {
+		mergedCustomBaseURL = strings.TrimSpace(bundle.Project.CustomBaseURL)
+	}
+
+	mergedProject := &models.Project{
+		ID:            existing.ID,
+		Name:          existing.Name,
+		Description:   mergedDescription,
+		ActiveEnvID:   mergedActiveEnv,
+		CustomBaseURL: mergedCustomBaseURL,
+		Variables:     mergedVars,
+		GlobalAuth:    mergedAuth,
+		Variants:      mergedVariants,
+		Pools:         mergedPools,
+		SortOrder:     existing.SortOrder,
+		IsOpen:        true,
+		CreatedAt:     existing.CreatedAt,
+		Environments:  mergedEnvs,
+	}
+
+	if err := s.repo.UpsertProject(mergedProject); err != nil {
+		return nil, err
+	}
+
+	// 6. Merge APIs into target project (update matching by ID, add missing, never delete others).
+	if s.apiRepo != nil && len(bundle.Project.APIs) > 0 {
+		existingAPIs := make(map[string]bool)
+		if summaries, listErr := s.apiRepo.ListAPISummaries(existing.ID); listErr == nil {
+			for _, sm := range summaries {
+				existingAPIs[sm.ID] = true
+			}
+		}
+		for _, bundledAPI := range bundle.Project.APIs {
+			apiCopy := bundledAPI
+			apiCopy.ProjectID = existing.ID
+			if apiCopy.ID == "" {
+				apiCopy.ID = models.SlugifyName(apiCopy.Name)
+			}
+			if apiCopy.ID == "" {
+				continue
+			}
+			if existingAPIs[apiCopy.ID] {
+				if oldAPI, gErr := s.apiRepo.GetAPI(existing.ID, apiCopy.ID); gErr == nil {
+					apiCopy.Auth = mergeAuthConfigPreserveSecrets(oldAPI.Auth, apiCopy.Auth)
+				}
+				res.APIsUpdated++
+			} else {
+				res.APIsAdded++
+				existingAPIs[apiCopy.ID] = true
+			}
+			if err := s.apiRepo.UpsertAPI(&apiCopy); err != nil {
+				return nil, err
+			}
+		}
+	}
+
+	// 7. Merge QA Flows into target project (update matching by ID, add missing, never delete others).
+	if s.flowRepo != nil && len(bundle.Project.Flows) > 0 {
+		existingFlows := make(map[string]bool)
+		if summaries, listErr := s.flowRepo.ListFlowSummaries(existing.ID); listErr == nil {
+			for _, sm := range summaries {
+				existingFlows[sm.ID] = true
+			}
+		}
+		for _, bundledFlow := range bundle.Project.Flows {
+			flowCopy := bundledFlow
+			flowCopy.ProjectID = existing.ID
+			if flowCopy.ID == "" {
+				flowCopy.ID = models.SlugifyName(flowCopy.Name)
+			}
+			if flowCopy.ID == "" {
+				continue
+			}
+			if existingFlows[flowCopy.ID] {
+				res.FlowsUpdated++
+			} else {
+				res.FlowsAdded++
+				existingFlows[flowCopy.ID] = true
+			}
+			if err := s.flowRepo.UpsertFlow(&flowCopy); err != nil {
+				return nil, err
+			}
+		}
+	}
+
+	// 8. Merge Stress Profiles into target project (update matching by ID, add missing, never delete others).
+	if s.stressRepo != nil && len(bundle.Project.StressProfiles) > 0 {
+		existingStress := make(map[string]bool)
+		if summaries, listErr := s.stressRepo.ListStressSummaries(existing.ID); listErr == nil {
+			for _, sm := range summaries {
+				existingStress[sm.ID] = true
+			}
+		}
+		for _, bundledStress := range bundle.Project.StressProfiles {
+			spCopy := bundledStress
+			spCopy.ProjectID = existing.ID
+			if spCopy.ID == "" {
+				spCopy.ID = models.SlugifyName(spCopy.Name)
+			}
+			if spCopy.ID == "" {
+				continue
+			}
+			if existingStress[spCopy.ID] {
+				res.StressUpdated++
+			} else {
+				res.StressAdded++
+				existingStress[spCopy.ID] = true
+			}
+			if err := s.stressRepo.UpsertStressProfile(&spCopy); err != nil {
+				return nil, err
+			}
+		}
+	}
+
+	hydrated, err := s.repo.GetProjectByID(existing.ID)
+	if err != nil {
+		return nil, err
+	}
+	res.Project = *hydrated
+
+	if s.logger != nil {
+		s.logger.LogEvent("info", "project.inject", map[string]any{
+			"projectId":  hydrated.ID,
+			"apisAdded":  res.APIsAdded,
+			"apisUpd":    res.APIsUpdated,
+			"flowsAdded": res.FlowsAdded,
+			"flowsUpd":   res.FlowsUpdated,
+			"poolsAdded": res.PoolsAdded,
+			"poolsUpd":   res.PoolsUpdated,
+		})
+	}
+
+	return res, nil
 }
 
 // allocateCopyName appends -copy (and numeric suffixes on repeated collisions) until a unique name-ID is found.

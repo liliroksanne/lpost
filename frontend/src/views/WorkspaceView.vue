@@ -10,6 +10,7 @@ import { useWorkspaceStore } from '@/controllers/workspaceStore';
 import { useI18n } from '@/services/i18nService';
 import { wailsBridge } from '@/services/wailsBridge';
 import LPostLogo from '@/components/LPostLogo.vue';
+import TopMenuBar from '@/components/TopMenuBar.vue';
 import ProjectTabBar from '@/components/ProjectTabBar.vue';
 import BaseUrlCombobox from '@/components/BaseUrlCombobox.vue';
 import VariantStripBar from '@/components/VariantStripBar.vue';
@@ -31,6 +32,7 @@ import HttpLogDock from '@/components/HttpLogDock.vue';
 import GlobalEditContextMenu from '@/components/GlobalEditContextMenu.vue';
 import ChangeHistoryModal from '@/components/ChangeHistoryModal.vue';
 import VariablePoolsModal from '@/components/VariablePoolsModal.vue';
+import SectionGuideBanner from '@/components/SectionGuideBanner.vue';
 
 const store = useWorkspaceStore();
 const { t } = useI18n();
@@ -352,6 +354,9 @@ onBeforeUnmount(() => {
       </div>
     </div>
 
+    <!-- Desktop Application Top Menu Bar (File, Edit, Tools, View, Help) -->
+    <TopMenuBar />
+
     <!-- Single Unified Project Bar (includes pinned ⚙ Settings/License tab + compact ☰ expandable menu) -->
     <ProjectTabBar />
 
@@ -359,17 +364,8 @@ onBeforeUnmount(() => {
       <SettingsHubView v-if="store.showSettingsTab" />
 
       <template v-else-if="store.activeProject">
-        <!-- Prominent, left-aligned, vertically centered Project Section Tabs -->
+        <!-- Prominent, left-aligned, vertically centered Project Section Tabs (Dashboard first, APIs second) -->
         <nav class="project-tabs-strip" aria-label="Project Sections">
-          <button
-            type="button"
-            class="section-tab lp-mono"
-            :class="store.uiState.activeSection === 'apis' ? 'tab-selected' : 'tab-pink'"
-            @click="store.setActiveSection('apis')"
-          >
-            <span class="tab-ico">⚡</span>
-            <span>{{ t('app.navApis') }}</span>
-          </button>
           <button
             type="button"
             class="section-tab lp-mono"
@@ -378,6 +374,15 @@ onBeforeUnmount(() => {
           >
             <span class="tab-ico">📊</span>
             <span>{{ t('app.navDashboard') }}</span>
+          </button>
+          <button
+            type="button"
+            class="section-tab lp-mono"
+            :class="store.uiState.activeSection === 'apis' ? 'tab-selected' : 'tab-pink'"
+            @click="store.setActiveSection('apis')"
+          >
+            <span class="tab-ico">⚡</span>
+            <span>{{ t('app.navApis') }}</span>
           </button>
           <button
             type="button"
@@ -440,6 +445,8 @@ onBeforeUnmount(() => {
             store.uiState.activeSection === 'stress'
           "
         />
+
+        <SectionGuideBanner v-if="store.uiState.activeSection === 'apis'" section-key="apis" compact />
 
         <div
           v-if="store.uiState.activeSection === 'apis'"
@@ -512,6 +519,25 @@ onBeforeUnmount(() => {
     <Transition name="lp-dialog">
       <AboutCreditsModal v-if="store.showAboutModal" />
     </Transition>
+    <Transition name="lp-dialog">
+      <div
+        v-if="store.poolSyncNotice"
+        class="pool-sync-toast lp-card lp-mono"
+        role="status"
+        aria-live="polite"
+      >
+        <span class="pool-sync-msg">{{ store.poolSyncNotice.message }}</span>
+        <button
+          type="button"
+          class="pool-sync-close"
+          :aria-label="t('tabs.close')"
+          @click="store.dismissPoolSyncNotice()"
+        >
+          ×
+        </button>
+      </div>
+    </Transition>
+
     <AlertConfirmModal />
     <BootSplashOverlay
       :visible="booting"
@@ -531,6 +557,45 @@ onBeforeUnmount(() => {
   background: var(--lp-canvas);
   border: 1px solid var(--lp-border);
   overflow: hidden;
+}
+
+.pool-sync-toast {
+  position: fixed;
+  top: 66px;
+  right: 16px;
+  z-index: 260;
+  display: flex;
+  align-items: center;
+  gap: 8px;
+  max-width: min(460px, calc(100vw - 32px));
+  padding: 7px 11px;
+  font-size: 11px;
+  font-weight: 700;
+  color: var(--lp-text);
+  background: var(--lp-surface-elevated);
+  border: 1px solid var(--lp-accent);
+  border-left: 4px solid var(--lp-accent);
+  box-shadow: 0 8px 24px rgba(0, 0, 0, 0.22);
+}
+
+.pool-sync-msg {
+  overflow: hidden;
+  text-overflow: ellipsis;
+  white-space: nowrap;
+}
+
+.pool-sync-close {
+  border: none;
+  background: transparent;
+  color: var(--lp-text-muted);
+  cursor: pointer;
+  font-size: 14px;
+  line-height: 1;
+  padding: 0 2px;
+}
+
+.pool-sync-close:hover {
+  color: var(--lp-accent);
 }
 
 .win-titlebar {

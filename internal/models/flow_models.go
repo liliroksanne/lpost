@@ -36,12 +36,12 @@ type ConditionSpec struct {
 	OnFalse     string `json:"onFalse"` // continue | stop_success | stop_fail | jump:<blockId>
 }
 
-// FlowBlock represents one visual node in a workflow sequence (either an API template block or a conditional block).
+// FlowBlock represents one visual node in a workflow sequence (API template, conditional, or downstream variable pool update).
 // Owner: Liliana Roksanne Diaz Maldonado
 // Modified: 2026-12-01
 type FlowBlock struct {
 	ID              string              `json:"id"`
-	Type            string              `json:"type"` // api | condition
+	Type            string              `json:"type"` // api | condition | pool_update
 	Label           string              `json:"label"`
 	Enabled         bool                `json:"enabled"`
 	OncePerRun      bool                `json:"oncePerRun,omitempty"`
@@ -51,6 +51,14 @@ type FlowBlock struct {
 	QueryOverrides  map[string]string   `json:"queryOverrides,omitempty"`
 	Extractors      []VariableExtractor `json:"extractors,omitempty"`
 	Condition       *ConditionSpec      `json:"condition,omitempty"`
+	PoolID          string              `json:"poolId,omitempty"`
+	PoolValue       string              `json:"poolValue,omitempty"`
+	PoolMode        string              `json:"poolMode,omitempty"` // fixed | pool_sequential | counter
+	PoolSeqPrefix   string              `json:"poolSeqPrefix,omitempty"`
+	PoolSeqStart    int64               `json:"poolSeqStart,omitempty"`
+	PoolSeqCurrent  int64               `json:"poolSeqCurrent,omitempty"`
+	PoolSeqDigits   int                 `json:"poolSeqDigits,omitempty"`
+	PoolUpdates     []PoolUpdateEntry   `json:"poolUpdates,omitempty"` // multi-pool & flow-variable propagation entries
 }
 
 // BatchScenarioRow holds a named parameter override dataset row for data-driven workflow runs.
@@ -66,12 +74,85 @@ type BatchScenarioRow struct {
 // Owner: Liliana Roksanne Diaz Maldonado
 // Modified: 2026-12-01
 type FlowSummary struct {
-	ID         string `json:"id"`
-	ProjectID  string `json:"projectId"`
-	Variant    string `json:"variant,omitempty"`
-	Name       string `json:"name"`
-	BlockCount int    `json:"blockCount"`
-	UpdatedAt  string `json:"updatedAt"`
+	ID               string `json:"id"`
+	ProjectID        string `json:"projectId"`
+	Variant          string `json:"variant,omitempty"`
+	Name             string `json:"name"`
+	Description      string `json:"description,omitempty"`
+	BlockCount       int    `json:"blockCount"`
+	SortOrder        int    `json:"sortOrder,omitempty"`
+	UpdatedAt        string `json:"updatedAt"`
+	LastRunSuccess   *bool  `json:"lastRunSuccess,omitempty"`
+	LastRunAt        string `json:"lastRunAt,omitempty"`
+	LastRunLatencyMs int64  `json:"lastRunLatencyMs,omitempty"`
+	LastRunPassed    int    `json:"lastRunPassed,omitempty"`
+	LastRunFailed    int    `json:"lastRunFailed,omitempty"`
+}
+
+// FlowRunSummary provides a lightweight history row for a saved QA workflow execution.
+// Owner: Liliana Roksanne Diaz Maldonado
+// Modified: 2026-12-01
+type FlowRunSummary struct {
+	RunID          string `json:"runId"`
+	ProjectID      string `json:"projectId"`
+	FlowID         string `json:"flowId"`
+	FlowName       string `json:"flowName"`
+	ScenarioName   string `json:"scenarioName,omitempty"`
+	Success        bool   `json:"success"`
+	TotalSteps     int    `json:"totalSteps"`
+	PassedSteps    int    `json:"passedSteps"`
+	FailedSteps    int    `json:"failedSteps"`
+	TotalLatencyMs int64  `json:"totalLatencyMs"`
+	Error          string `json:"error,omitempty"`
+	ExecutedAt     string `json:"executedAt"`
+}
+
+// FlowAPIFailureStat tracks failure frequency per API across persisted QA workflow runs.
+// Owner: Liliana Roksanne Diaz Maldonado
+// Modified: 2026-12-01
+type FlowAPIFailureStat struct {
+	APIID        string  `json:"apiId"`
+	Label        string  `json:"label"`
+	TotalCalls   int     `json:"totalCalls"`
+	FailedCalls  int     `json:"failedCalls"`
+	PassedCalls  int     `json:"passedCalls"`
+	FailRatePct  float64 `json:"failRatePct"`
+	AvgLatencyMs float64 `json:"avgLatencyMs"`
+	LastError    string  `json:"lastError,omitempty"`
+	LastFailedAt string  `json:"lastFailedAt,omitempty"`
+}
+
+// FlowHistoryAnalytics aggregates saved QA workflow runs, pass rate, and most-failing APIs.
+// Owner: Liliana Roksanne Diaz Maldonado
+// Modified: 2026-12-01
+type FlowHistoryAnalytics struct {
+	ProjectID       string               `json:"projectId"`
+	FlowID          string               `json:"flowId"`
+	TotalRuns       int                  `json:"totalRuns"`
+	PassedRuns      int                  `json:"passedRuns"`
+	FailedRuns      int                  `json:"failedRuns"`
+	PassRatePct     float64              `json:"passRatePct"`
+	AvgLatencyMs    float64              `json:"avgLatencyMs"`
+	LastRun         *FlowRunSummary      `json:"lastRun,omitempty"`
+	FailingAPIs     []FlowAPIFailureStat `json:"failingApis"`
+	RecentRuns      []FlowRunSummary     `json:"recentRuns"`
+}
+
+// QAAPIIssue describes an API failure detected in the latest persisted QA workflow run, with source classification (lpost vs provider vs network).
+// Owner: Liliana Roksanne Diaz Maldonado
+// Modified: 2026-12-01
+type QAAPIIssue struct {
+	APIID           string `json:"apiId"`
+	APILabel        string `json:"apiLabel"`
+	FlowID          string `json:"flowId"`
+	FlowName        string `json:"flowName"`
+	RunID           string `json:"runId"`
+	ExecutedAt      string `json:"executedAt"`
+	HTTPStatus      int    `json:"httpStatus,omitempty"`
+	Error           string `json:"error,omitempty"`
+	ResponseSnippet string `json:"responseSnippet,omitempty"`
+	Source          string `json:"source"`     // lpost | provider | network
+	ReasonCode      string `json:"reasonCode"` // http_4xx_payload | http_401_auth | http_404_route | assertion_mismatch | http_5xx_provider | http_429_ratelimit | network_timeout | lpost_config
 }
 
 // FlowDefinition represents a complete visual workflow uniquely keyed by normalized name within a project.
@@ -83,6 +164,7 @@ type FlowDefinition struct {
 	Variant        string             `json:"variant,omitempty"`
 	Name           string             `json:"name"`
 	Description    string             `json:"description"`
+	SortOrder      int                `json:"sortOrder,omitempty"`
 	InputParams    []FlowInputParam   `json:"inputParams"`
 	Blocks         []FlowBlock        `json:"blocks"`
 	BatchScenarios []BatchScenarioRow `json:"batchScenarios"`

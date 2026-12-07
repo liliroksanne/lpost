@@ -11,10 +11,13 @@ import (
 	"math/big"
 	"strconv"
 	"strings"
+	"sync/atomic"
 	"time"
 
 	"lpost/internal/models"
 )
+
+var globalPoolGenSeq uint64
 
 const (
 	alphaNumChars = "ABCDEFGHIJKLMNOPQRSTUVWXYZ0123456789"
@@ -50,6 +53,102 @@ var (
 	}
 )
 
+// resolveGeneratorLength picks a target length honoring MinLength/MaxLength ranges (crypto-random within [min, max]) and legacy Length/MaxDigits.
+// Owner: Liliana Roksanne Diaz Maldonado
+// Modified: 2026-12-01
+func resolveGeneratorLength(adv *models.SchemaFieldAdvanced) (targetLen int, maxCap int) {
+	if adv.MinLength > 0 || adv.MaxLength > 0 {
+		minL := adv.MinLength
+		maxL := adv.MaxLength
+		if maxL <= 0 {
+			if adv.Length > 0 {
+				maxL = adv.Length
+			} else if adv.MaxDigits > 0 {
+				maxL = adv.MaxDigits
+			} else {
+				maxL = minL
+			}
+		}
+		if minL <= 0 {
+			minL = maxL
+		}
+		if minL > maxL {
+			minL, maxL = maxL, minL
+		}
+		if minL < 1 {
+			minL = 1
+		}
+		if maxL < minL {
+			maxL = minL
+		}
+		targetLen = minL
+		if maxL > minL {
+			span := int64(maxL - minL + 1)
+			if n, err := rand.Int(rand.Reader, big.NewInt(span)); err == nil {
+				targetLen = minL + int(n.Int64())
+			}
+		}
+		maxCap = maxL
+		if adv.MaxDigits > 0 && adv.MaxLength <= 0 && adv.MaxDigits < maxCap {
+			maxCap = adv.MaxDigits
+			if targetLen > maxCap {
+				targetLen = maxCap
+			}
+		}
+		return targetLen, maxCap
+	}
+
+	targetLen = adv.Length
+	if targetLen <= 0 {
+		targetLen = adv.MaxDigits
+	}
+	if targetLen <= 0 {
+		targetLen = 12
+	}
+	if adv.MaxDigits > 0 && targetLen > adv.MaxDigits {
+		targetLen = adv.MaxDigits
+	}
+	return targetLen, adv.MaxDigits
+}
+
+// formatDateWithPattern formats a timestamp using user-friendly tokens (YYYY, YY, MM, DD, HH, mm, ss, SSS, Z, UNIX, UNIX_MS).
+// Owner: Liliana Roksanne Diaz Maldonado
+// Modified: 2026-12-01
+func formatDateWithPattern(now time.Time, pattern string, useUTC bool) string {
+	pat := strings.TrimSpace(pattern)
+	if pat == "" {
+		pat = "YYYY-MM-DDTHH:mm:ssZ"
+	}
+	upper := strings.ToUpper(pat)
+	switch upper {
+	case "UNIX":
+		return strconv.FormatInt(now.Unix(), 10)
+	case "UNIX_MS", "UNIXMS":
+		return strconv.FormatInt(now.UnixMilli(), 10)
+	case "ISO8601", "RFC3339":
+		if useUTC {
+			return now.UTC().Format(time.RFC3339)
+		}
+		return now.Format(time.RFC3339)
+	}
+
+	t := now
+	if useUTC || strings.HasSuffix(pat, "Z") {
+		t = now.UTC()
+	}
+	replacer := strings.NewReplacer(
+		"YYYY", fmt.Sprintf("%04d", t.Year()),
+		"YY", fmt.Sprintf("%02d", t.Year()%100),
+		"MM", fmt.Sprintf("%02d", int(t.Month())),
+		"DD", fmt.Sprintf("%02d", t.Day()),
+		"HH", fmt.Sprintf("%02d", t.Hour()),
+		"mm", fmt.Sprintf("%02d", t.Minute()),
+		"ss", fmt.Sprintf("%02d", t.Second()),
+		"SSS", fmt.Sprintf("%03d", t.Nanosecond()/1e6),
+	)
+	return replacer.Replace(pat)
+}
+
 // GenerateAdvancedFieldValue produces a generated value according to SchemaFieldAdvanced rules and reports if seq state changed.
 // Owner: Liliana Roksanne Diaz Maldonado
 // Modified: 2026-12-01
@@ -60,17 +159,7 @@ func GenerateAdvancedFieldValue(field *models.SchemaFieldDef) (string, bool) {
 	adv := field.Advanced
 	mode := strings.ToLower(strings.TrimSpace(adv.Mode))
 
-	targetLen := adv.Length
-	if targetLen <= 0 {
-		targetLen = adv.MaxDigits
-	}
-	if targetLen <= 0 {
-		targetLen = 12
-	}
-	if adv.MaxDigits > 0 && targetLen > adv.MaxDigits {
-		targetLen = adv.MaxDigits
-	}
-
+	targetLen, maxCap := resolveGeneratorLength(adv)
 	prefix := adv.Prefix
 	bodyLen := targetLen - len(prefix)
 	if bodyLen < 1 {
@@ -79,10 +168,13 @@ func GenerateAdvancedFieldValue(field *models.SchemaFieldDef) (string, bool) {
 
 	switch mode {
 	case "random_numeric":
-		return fitMaxLen(prefix+randomDigits(bodyLen), adv.MaxDigits), false
+		return fitMaxLen(prefix+randomDigits(bodyLen), maxCap), false
 
 	case "random_alphanumeric":
-		return fitMaxLen(prefix+randomAlphaNum(bodyLen), adv.MaxDigits), false
+		return fitMaxLen(prefix+randomAlphaNum(bodyLen), maxCap), false
+
+	case "date_formatted":
+		return prefix + formatDateWithPattern(time.Now(), adv.DateFormat, adv.UseUTC), false
 
 	case "timestamp_rrn":
 		// ISO-8583 / RRN style: timestamp digits combined with a rolling sequence to prevent same-second collisions.
@@ -104,27 +196,27 @@ func GenerateAdvancedFieldValue(field *models.SchemaFieldDef) (string, bool) {
 		combined := tsCore + seqPart
 
 		if bodyLen < len(combined) {
-			// Keep the least-significant timestamp+sequence digits so uniqueness is preserved within maxDigits.
+			// Keep the least-significant timestamp+sequence digits so uniqueness is preserved within maxCap.
 			combined = combined[len(combined)-bodyLen:]
 		} else if bodyLen > len(combined) {
 			combined = combined + randomDigits(bodyLen-len(combined))
 		}
-		return fitMaxLen(prefix+combined, adv.MaxDigits), true
+		return fitMaxLen(prefix+combined, maxCap), true
 
 	case "sequential":
 		nextSeq := adv.SeqCurrent + 1
 		if adv.SeqCurrent == 0 && adv.SeqStart > 0 {
 			nextSeq = adv.SeqStart
 		}
-		if adv.MaxDigits > 0 && adv.MaxDigits <= 18 {
-			limit := int64(math.Pow10(adv.MaxDigits))
+		if maxCap > 0 && maxCap <= 18 {
+			limit := int64(math.Pow10(maxCap))
 			if nextSeq >= limit {
 				nextSeq = 1
 			}
 		}
 		adv.SeqCurrent = nextSeq
 		formatted := fmt.Sprintf("%0*d", bodyLen, nextSeq)
-		return fitMaxLen(prefix+formatted, adv.MaxDigits), true
+		return fitMaxLen(prefix+formatted, maxCap), true
 
 	case "enum":
 		if len(adv.EnumValues) > 0 {
@@ -141,6 +233,28 @@ func GenerateAdvancedFieldValue(field *models.SchemaFieldDef) (string, bool) {
 
 	case "device_serial":
 		return generateDeviceSerial(adv, targetLen), false
+
+	case "emv_tlv":
+		return GenerateEMVApprovedSaleTLV(adv), false
+
+	case "js_script":
+		seq := atomic.AddUint64(&globalPoolGenSeq, 1)
+		ctxMap := map[string]any{
+			"seq":      seq,
+			"now":      time.Now().UnixMilli(),
+			"isoDate":  time.Now().UTC().Format(time.RFC3339),
+			"prefix":   adv.Prefix,
+			"amount":   adv.EMVAmount,
+			"currency": adv.EMVCurrency,
+			"country":  adv.EMVCountry,
+			"aid":      adv.EMVAID,
+			"poolName": field.Label,
+		}
+		val, err := EvaluateJSGeneratorScript(adv.Script, ctxMap)
+		if err != nil {
+			return "[JS ERROR] " + err.Error(), false
+		}
+		return adv.Prefix + val, false
 
 	default:
 		return field.DefaultValue, false
@@ -212,7 +326,34 @@ func ApplyAdvancedFieldGenerators(api *models.APIDefinition, forceAll bool) bool
 	return seqMutated
 }
 
-// ApplyVariablePools injects active values from linked global or variant-local VariablePools into api.RawBody right before execution.
+// GeneratePoolDynamicValue produces a thread-safe dynamic value from a SchemaFieldAdvanced generator rule (RRN, random, sequential, device serial/model).
+// Owner: Liliana Roksanne Diaz Maldonado
+// Modified: 2026-12-01
+func GeneratePoolDynamicValue(adv *models.SchemaFieldAdvanced, seqOverride int64) string {
+	if adv == nil {
+		return ""
+	}
+	// Clone adv so concurrent goroutines never race on SeqCurrent.
+	advCopy := *adv
+	if seqOverride > 0 {
+		advCopy.SeqCurrent = seqOverride - 1
+	} else {
+		seq := int64(atomic.AddUint64(&globalPoolGenSeq, 1))
+		if advCopy.SeqStart > 0 && strings.EqualFold(strings.TrimSpace(advCopy.Mode), "sequential") {
+			advCopy.SeqCurrent = advCopy.SeqStart + seq - 2
+		} else {
+			advCopy.SeqCurrent = seq - 1
+		}
+	}
+	field := models.SchemaFieldDef{
+		Type:     "string",
+		Advanced: &advCopy,
+	}
+	val, _ := GenerateAdvancedFieldValue(&field)
+	return val
+}
+
+// ApplyVariablePools injects active or dynamically generated values from linked global or variant-local VariablePools into api.RawBody right before execution.
 // Returns true if any JSON path was injected or updated.
 // Owner: Liliana Roksanne Diaz Maldonado
 // Modified: 2026-12-01
@@ -228,6 +369,8 @@ func ApplyVariablePools(api *models.APIDefinition, pools []models.VariablePool) 
 
 	apiVariant := strings.TrimSpace(api.Variant)
 	updates := make(map[string]any)
+	// Cache generated values per pool within a single API call so two fields bound to the same generative pool match.
+	generatedPerPool := make(map[string]string)
 
 	for i := range api.Schema {
 		field := &api.Schema[i]
@@ -239,7 +382,8 @@ func ApplyVariablePools(api *models.APIDefinition, pools []models.VariablePool) 
 		}
 		poolID := strings.TrimSpace(field.Advanced.PoolID)
 		pool, ok := poolByID[poolID]
-		if !ok {
+		if !ok || pool.DeletedAt != nil {
+			// Soft-deleted or missing pools are skipped gracefully so API requests keep working with existing JSON values.
 			continue
 		}
 		// Enforce variant scope coherence: variant-local pools apply only to APIs in that variant.
@@ -248,9 +392,20 @@ func ApplyVariablePools(api *models.APIDefinition, pools []models.VariablePool) 
 				continue
 			}
 		}
-		valStr := pool.ActiveValue
-		if valStr == "" && len(pool.Values) > 0 {
-			valStr = pool.Values[0]
+		var valStr string
+		if strings.EqualFold(strings.TrimSpace(pool.PoolType), "generator") && pool.Generator != nil &&
+			strings.TrimSpace(pool.Generator.Mode) != "" && !strings.EqualFold(strings.TrimSpace(pool.Generator.Mode), "none") {
+			if cached, ok := generatedPerPool[pool.ID]; ok {
+				valStr = cached
+			} else {
+				valStr = GeneratePoolDynamicValue(pool.Generator, 0)
+				generatedPerPool[pool.ID] = valStr
+			}
+		} else {
+			valStr = pool.ActiveValue
+			if valStr == "" && len(pool.Values) > 0 {
+				valStr = pool.Values[0]
+			}
 		}
 		updates[field.Path] = coercePoolFieldValue(field.Type, valStr)
 	}

@@ -10,14 +10,23 @@ import { qaResponseFields, type QAResponseField } from '@/services/qaResponseFie
 import { validDeviceVariable, type syntheticDevice } from '@/services/syntheticDevices';
 import ApiCombobox from '@/components/ApiCombobox.vue';
 import { computed, nextTick, onBeforeUnmount, reactive, ref, watch } from 'vue';
-import type { ExecutionRecord, FlowBlock, FlowStepTrace, FlowSummary } from '@/models/workspace';
+import type {
+  ExecutionRecord,
+  FlowBlock,
+  FlowHistoryAnalytics,
+  FlowStepTrace,
+  FlowSummary,
+  PoolUpdateEntry,
+} from '@/models/workspace';
 import { useWorkspaceStore } from '@/controllers/workspaceStore';
 import { useI18n } from '@/services/i18nService';
 import { wailsBridge } from '@/services/wailsBridge';
 import FlowStepConsole from '@/components/FlowStepConsole.vue';
+import PoolUpdatesEditor from '@/components/PoolUpdatesEditor.vue';
 import HelpTipButton from '@/components/HelpTipButton.vue';
 import FlowJsonImportModal from '@/components/FlowJsonImportModal.vue';
 import FlowAiPromptModal from '@/components/FlowAiPromptModal.vue';
+import SectionGuideBanner from '@/components/SectionGuideBanner.vue';
 
 const store = useWorkspaceStore();
 const { t } = useI18n();
@@ -166,30 +175,128 @@ function openAddMenu(event: MouseEvent, after: string | null = null): void {
   const anchor = event.currentTarget instanceof Element ? event.currentTarget.getBoundingClientRect() : null;
   addMenu.value = {
     x: Math.max(8, Math.min(event.clientX || (anchor ? anchor.left : 8), window.innerWidth - 230)),
-    y: Math.max(8, Math.min(event.clientY || (anchor ? anchor.bottom : 8), window.innerHeight - (after ? 203 : 132))),
+    y: Math.max(8, Math.min(event.clientY || (anchor ? anchor.bottom : 8), window.innerHeight - (after ? 245 : 175))),
     after,
   };
   void nextTick(() => addMenuRef.value?.querySelector('button')?.focus());
 }
 
-function addGraphBlock(type: 'api' | 'condition', useError = false): void {
+// flowAvailablePools returns global pools plus pools belonging to the active flow's variant.
+// Owner: Liliana Roksanne Diaz Maldonado
+// Modified: 2026-12-01
+const flowAvailablePools = computed(() => store.availablePoolsForVariant(effectiveFlowVariant.value));
+
+// getBlockPoolUpdates returns the multi-entry PoolUpdateEntry list for a pool_update block, migrating legacy single fields smoothly.
+// Owner: Liliana Roksanne Diaz Maldonado
+// Modified: 2026-12-01
+function getBlockPoolUpdates(block: FlowBlock): PoolUpdateEntry[] {
+  if (block.poolUpdates && block.poolUpdates.length > 0) {
+    return block.poolUpdates;
+  }
+  if (block.poolId) {
+    const migrated: PoolUpdateEntry[] = [
+      {
+        id: 'pu-' + block.id,
+        targetType: 'pool',
+        poolId: block.poolId,
+        mode: block.poolMode || 'fixed',
+        value: block.poolValue || '',
+        seqPrefix: block.poolSeqPrefix || '',
+        seqStart: block.poolSeqStart ?? 1,
+        seqCurrent: block.poolSeqCurrent ?? 0,
+        seqDigits: block.poolSeqDigits ?? 0,
+      },
+    ];
+    block.poolUpdates = migrated;
+    return migrated;
+  }
+  return block.poolUpdates ?? [];
+}
+
+function setBlockPoolUpdates(block: FlowBlock, next: PoolUpdateEntry[]): void {
+  block.poolUpdates = next;
+  // Keep legacy single-field summary mirrored to first pool entry for older export consumers.
+  const firstPool = next.find((e) => (e.targetType || 'pool') === 'pool');
+  block.poolId = firstPool?.poolId ?? '';
+  block.poolMode = firstPool?.mode ?? 'fixed';
+  block.poolValue = firstPool?.value ?? '';
+}
+
+// poolCaption summarizes one or more Pool/Variable propagations for the visual flow graph card.
+// Owner: Liliana Roksanne Diaz Maldonado
+// Modified: 2026-12-01
+function poolCaption(block: FlowBlock): string {
+  const entries = block.poolUpdates?.length
+    ? block.poolUpdates
+    : block.poolId
+      ? [{ targetType: 'pool', poolId: block.poolId, mode: block.poolMode, value: block.poolValue, seqPrefix: block.poolSeqPrefix, seqStart: block.poolSeqStart, seqCurrent: block.poolSeqCurrent, seqDigits: block.poolSeqDigits }]
+      : [];
+  if (entries.length === 0) return t('flows.poolUnselected');
+  return entries
+    .slice(0, 3)
+    .map((entry) => {
+      const targetName =
+        (entry.targetType || 'pool') === 'variable'
+          ? `{{${entry.variableName || '?'}}}`
+          : store.getPoolById(entry.poolId)?.name || entry.poolId || '?';
+      const mode = entry.mode || 'fixed';
+      if (mode === 'pool_sequential') return `${targetName} ↻`;
+      if (mode === 'counter') return `${targetName} ↻#`;
+      if (mode === 'pool_generate' || ['timestamp_rrn', 'random_numeric', 'random_alphanumeric', 'device_serial', 'device_model'].includes(mode)) {
+        return `${targetName} ⚡`;
+      }
+      return `${targetName}=${entry.value || '—'}`;
+    })
+    .join(' · ') + (entries.length > 3 ? ` (+${entries.length - 3})` : '');
+}
+
+function addGraphBlock(type: 'api' | 'condition' | 'pool_update', useError = false): void {
   const blocks = store.activeFlow?.blocks;
   if (!blocks || store.executingFlow || dependenciesBusy.value) return;
   const after = addMenu.value?.after;
   addMenu.value = null;
-  const block = type === 'api' ? apiBlock('', 'API Step') : {
-    id: 'cond-' + crypto.randomUUID(),
-    type: 'condition',
-    label: useError ? t('flows.errorCondition') : 'If / Else',
-    enabled: true,
-    condition: {
-      leftOperand: useError ? 'lastError' : 'status',
-      operator: useError ? 'not_empty' : 'eq',
-      rightValue: useError ? '' : '200',
-      onTrue: 'continue',
-      onFalse: useError ? 'continue' : 'stop_fail',
-    },
-  };
+  let block: FlowBlock;
+  if (type === 'api') {
+    block = apiBlock('', 'API Step');
+  } else if (type === 'pool_update') {
+    const firstPool = flowAvailablePools.value[0];
+    const isGen = firstPool?.poolType === 'generator';
+    block = {
+      id: 'pool-' + crypto.randomUUID(),
+      type: 'pool_update',
+      label: firstPool ? `Pool: ${firstPool.name}` : t('flows.poolDefaultLabel'),
+      enabled: true,
+      poolUpdates: firstPool
+        ? [
+            {
+              id: 'pu-' + crypto.randomUUID(),
+              targetType: 'pool',
+              poolId: firstPool.id,
+              mode: isGen ? 'pool_generate' : 'fixed',
+              value: firstPool.activeValue || firstPool.values[0] || '',
+              seqPrefix: '',
+              seqStart: 1,
+              seqCurrent: 0,
+              seqDigits: 0,
+            },
+          ]
+        : [],
+    };
+  } else {
+    block = {
+      id: 'cond-' + crypto.randomUUID(),
+      type: 'condition',
+      label: useError ? t('flows.errorCondition') : 'If / Else',
+      enabled: true,
+      condition: {
+        leftOperand: useError ? 'lastError' : 'status',
+        operator: useError ? 'not_empty' : 'eq',
+        rightValue: useError ? '' : '200',
+        onTrue: 'continue',
+        onFalse: useError ? 'continue' : 'stop_fail',
+      },
+    };
+  }
   const afterIndex = blocks.findIndex((item) => item.id === after);
   blocks.splice(afterIndex < 0 ? blocks.length : afterIndex + 1, 0, block);
   void editFlow(block.id);
@@ -686,6 +793,112 @@ async function handleRunBatch(): Promise<void> {
   await store.executeActiveFlowBatch(overrideEnvId.value, overrideBaseUrl.value.trim());
 }
 
+// Sidebar drag-and-drop QA Flow reordering state.
+const draggingFlowId = ref('');
+const flowDropPos = ref<{ id: string; after: boolean } | null>(null);
+const copiedBlockFlash = ref(false);
+
+function startFlowItemDrag(event: DragEvent, id: string): void {
+  if (store.executingFlow) {
+    event.preventDefault();
+    return;
+  }
+  draggingFlowId.value = id;
+  if (event.dataTransfer) {
+    event.dataTransfer.effectAllowed = 'move';
+    event.dataTransfer.setData('text/plain', id);
+  }
+}
+
+function dragOverFlowItem(event: DragEvent, id: string): void {
+  if (!draggingFlowId.value || draggingFlowId.value === id) return;
+  event.preventDefault();
+  if (event.dataTransfer) event.dataTransfer.dropEffect = 'move';
+  const el = event.currentTarget as HTMLElement | null;
+  if (!el) return;
+  const rect = el.getBoundingClientRect();
+  flowDropPos.value = { id, after: event.clientY >= rect.top + rect.height / 2 };
+}
+
+async function dropOnFlowItem(event: DragEvent, targetId: string): Promise<void> {
+  event.preventDefault();
+  const srcId = draggingFlowId.value;
+  const pos = flowDropPos.value;
+  draggingFlowId.value = '';
+  flowDropPos.value = null;
+  if (!srcId || srcId === targetId) return;
+
+  const allIds = store.flowSummaries.map((f) => f.id);
+  const fromIdx = allIds.indexOf(srcId);
+  if (fromIdx < 0) return;
+  allIds.splice(fromIdx, 1);
+  const toIdx = allIds.indexOf(targetId);
+  if (toIdx < 0) return;
+  allIds.splice(toIdx + (pos?.after ? 1 : 0), 0, srcId);
+  await store.reorderFlows(allIds);
+}
+
+function finishFlowItemDrag(): void {
+  draggingFlowId.value = '';
+  flowDropPos.value = null;
+}
+
+// copyBlockToClipboard copies a QA block into the store clipboard so it can be pasted into any other QA flow.
+// Owner: Liliana Roksanne Diaz Maldonado
+// Modified: 2026-12-01
+function copyBlockToClipboard(blockId: string): void {
+  addMenu.value = null;
+  const blk = store.activeFlow?.blocks.find((b) => b.id === blockId);
+  if (!blk) return;
+  store.copyFlowBlock(blk);
+  copiedBlockFlash.value = true;
+  setTimeout(() => {
+    copiedBlockFlash.value = false;
+  }, 1500);
+}
+
+// pasteBlockFromClipboard inserts a cloned block from the store clipboard into the active QA flow.
+// Owner: Liliana Roksanne Diaz Maldonado
+// Modified: 2026-12-01
+async function pasteBlockFromClipboard(afterId: string | null = null): Promise<void> {
+  addMenu.value = null;
+  const src = store.copiedFlowBlock;
+  const blocks = store.activeFlow?.blocks;
+  if (!src || !blocks || store.executingFlow || dependenciesBusy.value) return;
+
+  const cloned: FlowBlock = JSON.parse(JSON.stringify(src)) as FlowBlock;
+  const prefix = cloned.type === 'condition' ? 'cond-' : cloned.type === 'pool_update' ? 'pool-' : 'blk-';
+  cloned.id = prefix + crypto.randomUUID();
+  if (cloned.poolUpdates) {
+    for (const pu of cloned.poolUpdates) {
+      pu.id = 'pu-' + crypto.randomUUID();
+    }
+  }
+  // Reset cross-flow jump targets that do not exist in the destination flow.
+  const existingIds = new Set(blocks.map((b) => b.id));
+  if (cloned.condition) {
+    if (cloned.condition.onTrue?.startsWith('jump:') && !existingIds.has(cloned.condition.onTrue.slice(5))) {
+      cloned.condition.onTrue = 'continue';
+    }
+    if (cloned.condition.onFalse?.startsWith('jump:') && !existingIds.has(cloned.condition.onFalse.slice(5))) {
+      cloned.condition.onFalse = 'continue';
+    }
+  }
+
+  const afterIndex = afterId ? blocks.findIndex((b) => b.id === afterId) : -1;
+  blocks.splice(afterIndex < 0 ? blocks.length : afterIndex + 1, 0, cloned);
+  activeNodeId.value = cloned.id;
+  await store.saveActiveFlow();
+}
+
+// saveFlowDescription persists inline description edits cleanly.
+// Owner: Liliana Roksanne Diaz Maldonado
+// Modified: 2026-12-01
+async function saveFlowDescription(): Promise<void> {
+  if (!store.activeFlow || store.savingFlow) return;
+  await store.saveActiveFlow();
+}
+
 // copyTraceJSON copies the full structured execution trace JSON for AI agent debugging.
 // Owner: Liliana Roksanne Diaz Maldonado
 // Modified: 2026-12-01
@@ -698,10 +911,107 @@ async function copyTraceJSON(): Promise<void> {
     copiedTrace.value = false;
   }, 1500);
 }
+
+// QA Flow Summary & Run History tab state (persisted in SQLite flow_runs).
+const flowViewTab = ref<'builder' | 'summary'>('builder');
+const analyticsScope = ref<'flow' | 'project'>('flow');
+const flowAnalytics = ref<FlowHistoryAnalytics | null>(null);
+const loadingAnalytics = ref(false);
+
+const activeFlowSummary = computed<FlowSummary | undefined>(() =>
+  store.flowSummaries.find((f) => f.id === store.activeFlow?.id),
+);
+
+const topLastRunBadge = computed(() => {
+  if (visibleRun.value) {
+    const passed = visibleRun.value.steps.filter((s) => s.status === 'passed').length;
+    const failed = visibleRun.value.steps.filter((s) => s.status === 'failed').length;
+    return {
+      success: visibleRun.value.success,
+      executedAt: visibleRun.value.executedAt,
+      latencyMs: visibleRun.value.totalLatencyMs,
+      passed,
+      failed,
+    };
+  }
+  const sm = activeFlowSummary.value;
+  if (sm && sm.lastRunAt && sm.lastRunSuccess !== undefined) {
+    return {
+      success: sm.lastRunSuccess,
+      executedAt: sm.lastRunAt,
+      latencyMs: sm.lastRunLatencyMs ?? 0,
+      passed: sm.lastRunPassed ?? 0,
+      failed: sm.lastRunFailed ?? 0,
+    };
+  }
+  return null;
+});
+
+function formatRunDateTime(iso?: string): string {
+  if (!iso) return '—';
+  const d = new Date(iso);
+  if (Number.isNaN(d.getTime())) return iso;
+  return d.toLocaleString();
+}
+
+// refreshFlowAnalytics loads persisted QA run history and most-failing API rankings from SQLite.
+// Owner: Liliana Roksanne Diaz Maldonado
+// Modified: 2026-12-01
+async function refreshFlowAnalytics(): Promise<void> {
+  const projId = store.activeProject?.id;
+  if (!projId) {
+    flowAnalytics.value = null;
+    return;
+  }
+  const targetFlow = analyticsScope.value === 'flow' ? (store.activeFlow?.id ?? '') : '';
+  loadingAnalytics.value = true;
+  try {
+    flowAnalytics.value = await wailsBridge.getFlowAnalytics(projId, targetFlow);
+  } catch {
+    flowAnalytics.value = null;
+  } finally {
+    loadingAnalytics.value = false;
+  }
+}
+
+// openHistoricalFlowRun loads a saved QA run from SQLite into the visual trace graph.
+// Owner: Liliana Roksanne Diaz Maldonado
+// Modified: 2026-12-01
+async function openHistoricalFlowRun(runId: string, flowId: string): Promise<void> {
+  const projId = store.activeProject?.id;
+  if (!projId || !runId) return;
+  try {
+    if (flowId && store.activeFlow?.id !== flowId) {
+      await store.selectFlow(flowId);
+    }
+    const run = await wailsBridge.getFlowRun(projId, runId);
+    store.lastFlowBatch = null;
+    store.lastFlowRun = run;
+    flowViewTab.value = 'builder';
+  } catch (err) {
+    store.showError(t('dialog.errorTitle'), err instanceof Error ? err.message : String(err));
+  }
+}
+
+watch(
+  () => [
+    store.activeProject?.id,
+    store.activeFlow?.id,
+    analyticsScope.value,
+    store.lastFlowRun?.runId,
+    store.lastFlowBatch?.executedAt,
+  ],
+  () => {
+    void refreshFlowAnalytics();
+  },
+  { immediate: true },
+);
 </script>
 
 <template>
-  <div class="flows-grid">
+  <div class="flows-page">
+    <SectionGuideBanner section-key="flows" compact />
+    <div class="flows-grid">
     <!-- Left Sidebar: Workflows List + Dedicated JSON Import & AI Prompt Generator -->
     <aside class="flow-sidebar lp-card">
       <div class="bar-top">
@@ -756,9 +1066,19 @@ async function copyTraceJSON(): Promise<void> {
           v-for="fl in store.filteredFlowSummaries"
           :key="fl.id"
           class="flow-item"
-          :class="{ active: store.activeFlow?.id === fl.id }"
+          :class="{
+            active: store.activeFlow?.id === fl.id,
+            'flow-drop-before': flowDropPos?.id === fl.id && !flowDropPos.after,
+            'flow-drop-after': flowDropPos?.id === fl.id && flowDropPos.after,
+          }"
+          :draggable="renamingId !== fl.id && !store.executingFlow"
+          @dragstart="startFlowItemDrag($event, fl.id)"
+          @dragover="dragOverFlowItem($event, fl.id)"
+          @drop="dropOnFlowItem($event, fl.id)"
+          @dragend="finishFlowItemDrag"
           @click="store.selectFlow(fl.id)"
         >
+          <span class="flow-drag-grip" :title="t('flows.dragFlowHint')">⠿</span>
           <div class="flow-meta">
             <input
               v-if="renamingId === fl.id"
@@ -783,7 +1103,18 @@ async function copyTraceJSON(): Promise<void> {
                   {{ store.getVariantById(fl.variant)?.name }}
                 </span>
               </div>
-              <div class="flow-sub lp-mono">{{ fl.id }} · {{ fl.blockCount }} blk</div>
+              <div v-if="fl.description" class="flow-desc-mini">{{ fl.description }}</div>
+              <div class="flow-sub lp-mono">
+                <span>{{ fl.id }} · {{ fl.blockCount }} blk</span>
+                <span
+                  v-if="fl.lastRunAt && fl.lastRunSuccess !== undefined"
+                  class="flow-last-dot"
+                  :class="fl.lastRunSuccess ? 'ok' : 'fail'"
+                  :title="formatRunDateTime(fl.lastRunAt)"
+                >
+                  {{ fl.lastRunSuccess ? '✓' : '✗' }}
+                </span>
+              </div>
             </template>
           </div>
           <div class="item-acts" @click.stop>
@@ -804,6 +1135,17 @@ async function copyTraceJSON(): Promise<void> {
             <strong class="lp-mono">{{ store.activeFlow.name }}</strong>
           </div>
           <div class="btn-row">
+            <span v-if="copiedBlockFlash" class="lp-badge lp-badge-success">{{ t('flows.blockCopied') }}</span>
+            <button
+              v-if="store.copiedFlowBlock"
+              type="button"
+              class="lp-btn tiny-btn"
+              :disabled="store.executingFlow || dependenciesBusy"
+              :title="t('flows.pasteBlockHint', { name: store.copiedFlowBlock.label })"
+              @click="pasteBlockFromClipboard(activeNodeId || null)"
+            >
+              📥 {{ t('flows.pasteBlockBtn') }}
+            </button>
             <button type="button" class="lp-btn tiny-btn" :disabled="store.executingFlow" @click="editFlow()">
               {{ t('flows.graphSettings') }}
             </button>
@@ -817,6 +1159,178 @@ async function copyTraceJSON(): Promise<void> {
             </button>
           </div>
         </header>
+
+        <!-- Persistent Last Run Status + Timestamp + Builder / Summary Tabs -->
+        <div class="flow-top-status-row" @contextmenu.stop>
+          <div class="flow-view-tabs" role="tablist">
+            <button
+              type="button"
+              role="tab"
+              class="lp-btn tiny-btn"
+              :class="{ 'lp-btn-selected': flowViewTab === 'builder' }"
+              :aria-selected="flowViewTab === 'builder'"
+              @click="flowViewTab = 'builder'"
+            >
+              🧩 {{ t('flows.tabBuilder') }}
+            </button>
+            <button
+              type="button"
+              role="tab"
+              class="lp-btn tiny-btn"
+              :class="{ 'lp-btn-selected': flowViewTab === 'summary' }"
+              :aria-selected="flowViewTab === 'summary'"
+              @click="flowViewTab = 'summary'; refreshFlowAnalytics()"
+            >
+              📊 {{ t('flows.tabSummaryHistory') }}
+              <span v-if="flowAnalytics && flowAnalytics.totalRuns > 0" class="lp-mono">
+                ({{ flowAnalytics.totalRuns }})
+              </span>
+            </button>
+          </div>
+
+          <div v-if="topLastRunBadge" class="last-run-pill lp-mono" :class="topLastRunBadge.success ? 'ok' : 'fail'">
+            <span>{{ t('flows.lastRunLabel') }}:</span>
+            <strong>{{ topLastRunBadge.success ? '✓ ' + t('assert.passBadge') : '✗ ' + t('assert.failBadge') }}</strong>
+            <span>· {{ formatRunDateTime(topLastRunBadge.executedAt) }}</span>
+            <span>· {{ topLastRunBadge.passed }}✓ / {{ topLastRunBadge.failed }}✗</span>
+            <span>· {{ topLastRunBadge.latencyMs }} ms</span>
+          </div>
+          <div v-else class="last-run-pill lp-mono empty">
+            {{ t('flows.noRunsYet') }}
+          </div>
+        </div>
+
+        <div class="flow-desc-bar" @contextmenu.stop>
+          <input
+            v-model="store.activeFlow.description"
+            class="lp-input flow-desc-input"
+            :placeholder="t('flows.descriptionPlaceholder')"
+            @blur="saveFlowDescription"
+            @keyup.enter="saveFlowDescription"
+          />
+        </div>
+
+        <!-- Summary & History Tab: KPIs + Most-Failing APIs + Clickable Run History -->
+        <div v-if="flowViewTab === 'summary'" class="flow-summary-pane" @contextmenu.stop>
+          <div class="bar-top">
+            <div class="btn-row">
+              <button
+                type="button"
+                class="lp-btn tiny-btn"
+                :class="{ 'lp-btn-selected': analyticsScope === 'flow' }"
+                @click="analyticsScope = 'flow'"
+              >
+                {{ t('flows.scopeThisFlow') }}
+              </button>
+              <button
+                type="button"
+                class="lp-btn tiny-btn"
+                :class="{ 'lp-btn-selected': analyticsScope === 'project' }"
+                @click="analyticsScope = 'project'"
+              >
+                {{ t('flows.scopeAllFlows') }}
+              </button>
+            </div>
+            <button type="button" class="lp-btn tiny-btn" :disabled="loadingAnalytics" @click="refreshFlowAnalytics">
+              ↻ {{ t('dash.refresh') }}
+            </button>
+          </div>
+
+          <div v-if="!flowAnalytics || flowAnalytics.totalRuns === 0" class="empty-hint lp-mono center-empty">
+            {{ t('flows.summaryEmpty') }}
+          </div>
+
+          <template v-else>
+            <div class="qa-kpi-grid">
+              <div class="lp-card-muted qa-kpi-card">
+                <span class="lp-label">{{ t('flows.kpiTotalRuns') }}</span>
+                <strong class="lp-mono qa-kpi-val">{{ flowAnalytics.totalRuns }}</strong>
+              </div>
+              <div class="lp-card-muted qa-kpi-card">
+                <span class="lp-label">{{ t('flows.kpiPassRate') }}</span>
+                <strong
+                  class="lp-mono qa-kpi-val"
+                  :class="flowAnalytics.passRatePct >= 80 ? 'ok-txt' : 'err-txt'"
+                >
+                  {{ flowAnalytics.passRatePct }}%
+                </strong>
+              </div>
+              <div class="lp-card-muted qa-kpi-card">
+                <span class="lp-label">{{ t('flows.kpiPassFail') }}</span>
+                <strong class="lp-mono qa-kpi-val">
+                  <span class="ok-txt">{{ flowAnalytics.passedRuns }}✓</span> /
+                  <span class="err-txt">{{ flowAnalytics.failedRuns }}✗</span>
+                </strong>
+              </div>
+              <div class="lp-card-muted qa-kpi-card">
+                <span class="lp-label">{{ t('flows.kpiAvgLatency') }}</span>
+                <strong class="lp-mono qa-kpi-val">{{ flowAnalytics.avgLatencyMs }} ms</strong>
+              </div>
+            </div>
+
+            <!-- Most-Failing APIs Ranking -->
+            <div class="lp-card-muted qa-panel-box">
+              <div class="bar-top">
+                <span class="lp-section-header">{{ t('flows.failingApisTitle') }}</span>
+                <span class="lp-badge lp-mono">{{ flowAnalytics.failingApis.length }} APIs</span>
+              </div>
+              <div v-if="flowAnalytics.failingApis.length === 0" class="empty-hint lp-mono">
+                {{ t('flows.failingApisEmpty') }}
+              </div>
+              <div v-else class="failing-api-list">
+                <div v-for="(apiStat, idx) in flowAnalytics.failingApis" :key="apiStat.apiId || apiStat.label" class="failing-api-row">
+                  <div class="failing-api-head lp-mono">
+                    <span class="rank-pill">#{{ idx + 1 }}</span>
+                    <strong>{{ apiStat.label }}</strong>
+                    <span v-if="apiStat.apiId && apiStat.apiId !== apiStat.label" class="muted-id">({{ apiStat.apiId }})</span>
+                    <span
+                      class="lp-badge"
+                      :class="apiStat.failedCalls > 0 ? 'lp-badge-error' : 'lp-badge-success'"
+                    >
+                      {{ apiStat.failedCalls }} / {{ apiStat.totalCalls }} {{ t('flows.failsWord') }} ({{ apiStat.failRatePct }}%)
+                    </span>
+                    <span class="muted-id">~{{ apiStat.avgLatencyMs }} ms</span>
+                  </div>
+                  <div class="fail-bar-track">
+                    <div class="fail-bar-fill" :style="{ width: Math.min(100, apiStat.failRatePct) + '%' }" />
+                  </div>
+                  <div v-if="apiStat.lastError" class="err-line lp-mono">
+                    {{ t('flows.lastErrorLabel') }}: {{ apiStat.lastError }}
+                  </div>
+                </div>
+              </div>
+            </div>
+
+            <!-- Saved Runs History -->
+            <div class="lp-card-muted qa-panel-box">
+              <div class="bar-top">
+                <span class="lp-section-header">{{ t('flows.historyTitle') }}</span>
+                <span class="lp-badge lp-mono">{{ flowAnalytics.recentRuns.length }}</span>
+              </div>
+              <div class="qa-history-list">
+                <button
+                  v-for="run in flowAnalytics.recentRuns"
+                  :key="run.runId"
+                  type="button"
+                  class="qa-history-row lp-mono"
+                  @click="openHistoricalFlowRun(run.runId, run.flowId)"
+                >
+                  <span class="lp-badge" :class="run.success ? 'lp-badge-success' : 'lp-badge-error'">
+                    {{ run.success ? '✓ OK' : '✗ FAIL' }}
+                  </span>
+                  <strong>{{ run.flowName }}</strong>
+                  <span v-if="run.scenarioName" class="lp-badge">{{ run.scenarioName }}</span>
+                  <span class="muted-id">{{ formatRunDateTime(run.executedAt) }}</span>
+                  <span class="muted-id">{{ run.passedSteps }}✓ / {{ run.failedSteps }}✗</span>
+                  <span class="muted-id">{{ run.totalLatencyMs }} ms</span>
+                  <span class="open-run-cta">{{ t('flows.viewRunTrace') }} →</span>
+                </button>
+              </div>
+            </div>
+          </template>
+        </div>
+
+        <template v-else>
         <div v-if="batch || visibleRun || live" class="run-summary">
           <label v-if="batch" class="scenario-select lp-mono">
             {{ t('flows.scenarioView') }}
@@ -861,18 +1375,20 @@ async function copyTraceJSON(): Promise<void> {
               'drop-after-node': dropPosition?.id === block.id && dropPosition.after,
               'has-next': index < store.activeFlow.blocks.length - 1 &&
               (!block.condition || !block.enabled || branchActions(block).some((branch) => branch.action === 'continue')) }]">
-            <article class="flow-node lp-card-muted" :class="{ 'condition-node': block.type === 'condition' }"
+            <article class="flow-node lp-card-muted" :class="{ 'condition-node': block.type === 'condition', 'pool-node': block.type === 'pool_update' }"
               tabindex="0" @click="chooseGraphNode(block.id)" @dblclick="!linkDraft && editFlow(block.id)"
               @keydown.enter.self.prevent="linkDraft ? connectBranch(block.id) : editFlow(block.id)">
               <div class="node-top">
                 <span class="drag-handle" :draggable="!store.executingFlow && !dependenciesBusy"
                   :title="t('flows.dragNode')" @dragstart="startBlockDrag($event, block.id)" @dragend="finishGraphDrag">⠿</span>
-                <span class="node-index lp-mono" :class="{ 'diamond-node': block.type === 'condition' }">
-                  <span>{{ block.type === 'condition' ? '?' : index + 1 }}</span>
+                <span class="node-index lp-mono" :class="{ 'diamond-node': block.type === 'condition', 'pool-badge-node': block.type === 'pool_update' }">
+                  <span>{{ block.type === 'condition' ? '?' : block.type === 'pool_update' ? 'P' : index + 1 }}</span>
                 </span>
                 <div class="node-name">
                   <strong class="lp-mono">{{ block.label }}</strong>
-                  <span class="node-id lp-mono">{{ block.type === 'condition' ? conditionCaption(block) : block.apiId || block.type }}</span>
+                  <span class="node-id lp-mono">
+                    {{ block.type === 'condition' ? conditionCaption(block) : block.type === 'pool_update' ? poolCaption(block) : block.apiId || block.type }}
+                  </span>
                 </div>
                 <span class="lp-badge" :class="{
                   'lp-badge-success': stepStatus(block) === 'passed',
@@ -886,6 +1402,14 @@ async function copyTraceJSON(): Promise<void> {
                 <button v-if="stepTraceByBlockId[block.id] && stepStatus(block) !== 'running'" type="button"
                   class="lp-btn tiny-btn" @click.stop="inspector = stepTraceByBlockId[block.id]">
                   {{ t('flows.stepConsole') }}
+                </button>
+                <button
+                  type="button"
+                  class="lp-btn tiny-btn"
+                  :title="t('flows.copyBlockBtn')"
+                  @click.stop="copyBlockToClipboard(block.id)"
+                >
+                  📋
                 </button>
                 <button type="button" class="lp-btn tiny-btn" :disabled="store.executingFlow" @click.stop="editFlow(block.id)">
                   {{ t('variants.editBtn') }}
@@ -908,6 +1432,7 @@ async function copyTraceJSON(): Promise<void> {
             </ol>
           </div>
         </div>
+        </template>
       </template>
       <div v-else class="empty-hint lp-mono center-empty">{{ t('flows.selectPrompt') }}</div>
     </section>
@@ -917,8 +1442,20 @@ async function copyTraceJSON(): Promise<void> {
         @contextmenu.self.prevent="addMenu = null" @keydown.esc.stop="addMenu = null">
         <div ref="addMenuRef" class="graph-menu lp-card" :style="{ left: addMenu.x + 'px', top: addMenu.y + 'px' }">
           <button type="button" class="lp-btn" @click="addGraphBlock('api')">{{ t('flows.addApiBlock') }}</button>
+          <button type="button" class="lp-btn" @click="addGraphBlock('pool_update')">{{ t('flows.addPoolBlock') }}</button>
           <button type="button" class="lp-btn" @click="addGraphBlock('condition')">{{ t('flows.addCondBlock') }}</button>
           <button type="button" class="lp-btn" @click="addGraphBlock('condition', true)">{{ t('flows.errorCondition') }}</button>
+          <button v-if="addMenu.after" type="button" class="lp-btn" @click="copyBlockToClipboard(addMenu.after)">
+            📋 {{ t('flows.copyBlockBtn') }}
+          </button>
+          <button
+            v-if="store.copiedFlowBlock"
+            type="button"
+            class="lp-btn lp-btn-primary"
+            @click="pasteBlockFromClipboard(addMenu.after)"
+          >
+            📥 {{ t('flows.pasteBlockBtn') }} ({{ store.copiedFlowBlock.label }})
+          </button>
           <button v-if="addMenu.after" type="button" class="lp-btn lp-btn-danger" @click="removeGraphBlock(addMenu.after)">
             {{ t('flows.deleteBlock') }}
           </button>
@@ -960,6 +1497,17 @@ async function copyTraceJSON(): Promise<void> {
         </div>
 
         <div class="canvas-scroll">
+          <!-- Flow Description (Settings Modal) -->
+          <div v-if="!editorBlock" class="sub-card lp-card-muted">
+            <label class="lp-label">{{ t('flows.descriptionLabel') }}</label>
+            <textarea
+              v-model="store.activeFlow.description"
+              class="lp-textarea"
+              rows="2"
+              :placeholder="t('flows.descriptionPlaceholder')"
+            />
+          </div>
+
           <!-- Input Parameters & Single-Run Overrides -->
           <div v-if="!editorBlock" class="sub-card lp-card-muted">
             <div class="bar-top">
@@ -1162,6 +1710,20 @@ async function copyTraceJSON(): Promise<void> {
                   </div>
                 </template>
 
+                <!-- Downstream Variable Pool & Flow Variable Propagation Block Body -->
+                <template v-else-if="blk.type === 'pool_update'">
+                  <div class="pool-block-info lp-card-muted">
+                    <span class="lp-label">{{ t('flows.poolBlockTitle') }}</span>
+                    <small class="pool-block-note">{{ t('flows.poolBlockDownstreamNote') }}</small>
+                  </div>
+
+                  <PoolUpdatesEditor
+                    :entries="getBlockPoolUpdates(blk)"
+                    :variant-id="effectiveFlowVariant"
+                    @update:entries="setBlockPoolUpdates(blk, $event)"
+                  />
+                </template>
+
                 <!-- Conditional If/Else Block Body -->
                 <template v-else-if="blk.condition">
                   <div class="label-help">
@@ -1279,6 +1841,7 @@ async function copyTraceJSON(): Promise<void> {
     <FlowStepConsole v-if="inspector" :step="inspector" @close="inspector = null" />
     <FlowJsonImportModal v-if="showImportFlowModal" @close="showImportFlowModal = false" />
     <FlowAiPromptModal v-if="showAiPromptModal" @close="showAiPromptModal = false" />
+    </div>
   </div>
 </template>
 
@@ -1349,6 +1912,45 @@ async function copyTraceJSON(): Promise<void> {
 }
 .condition-node {
   background: color-mix(in srgb, var(--lp-accent) 8%, var(--lp-surface));
+}
+.pool-node {
+  background: color-mix(in srgb, var(--lp-accent-muted) 10%, var(--lp-surface));
+  border-left-color: var(--lp-accent-muted);
+}
+.pool-badge-node {
+  background: var(--lp-accent-muted);
+  color: var(--lp-surface-elevated);
+  font-weight: 700;
+}
+.pool-block-info {
+  display: grid;
+  gap: 4px;
+  padding: 8px 10px;
+}
+.pool-block-note {
+  font-size: 11px;
+  color: var(--lp-text-muted);
+  line-height: 1.4;
+}
+.pool-quick-chips {
+  display: grid;
+  gap: 5px;
+  margin-top: 4px;
+}
+.chip-wrap {
+  display: flex;
+  flex-wrap: wrap;
+  gap: 5px;
+}
+.pool-seq-box {
+  display: grid;
+  gap: 7px;
+  padding: 8px 10px;
+}
+.pool-counter-grid {
+  display: grid;
+  grid-template-columns: 1.4fr 1fr 1fr;
+  gap: 6px;
 }
 .diamond-node {
   min-width: 24px;
@@ -1527,6 +2129,40 @@ async function copyTraceJSON(): Promise<void> {
 .flow-item.active {
   background: var(--lp-accent-soft);
   border-color: var(--lp-accent);
+}
+
+.flow-item.flow-drop-before {
+  box-shadow: 0 -2px 0 var(--lp-accent);
+}
+
+.flow-item.flow-drop-after {
+  box-shadow: 0 2px 0 var(--lp-accent);
+}
+
+.flow-drag-grip {
+  cursor: grab;
+  font-size: 12px;
+  color: var(--lp-text-muted);
+  user-select: none;
+  flex-shrink: 0;
+}
+
+.flow-desc-mini {
+  font-size: 10.5px;
+  color: var(--lp-text-muted);
+  white-space: nowrap;
+  overflow: hidden;
+  text-overflow: ellipsis;
+}
+
+.flow-desc-bar {
+  display: flex;
+  flex-shrink: 0;
+}
+
+.flow-desc-input {
+  font-size: 11.5px;
+  padding: 5px 8px;
 }
 
 .flow-meta {
@@ -1783,6 +2419,190 @@ async function copyTraceJSON(): Promise<void> {
   width: 120px;
   padding: 3px 7px;
   font-size: 11px;
+  font-weight: 700;
+}
+
+.flows-page {
+  flex: 1;
+  min-height: 0;
+  display: flex;
+  flex-direction: column;
+  gap: 8px;
+  overflow: hidden;
+}
+
+.flow-top-status-row {
+  display: flex;
+  align-items: center;
+  justify-content: space-between;
+  gap: 8px;
+  flex-wrap: wrap;
+  flex-shrink: 0;
+}
+
+.flow-view-tabs {
+  display: flex;
+  gap: 5px;
+  flex-wrap: wrap;
+}
+
+.last-run-pill {
+  display: inline-flex;
+  align-items: center;
+  gap: 5px;
+  flex-wrap: wrap;
+  padding: 3px 9px;
+  border-radius: 999px;
+  font-size: 10.5px;
+  border: 1px solid var(--lp-border);
+  background: var(--lp-canvas);
+  color: var(--lp-text-muted);
+}
+
+.last-run-pill.ok {
+  border-color: color-mix(in srgb, var(--lp-success) 55%, var(--lp-border));
+  color: var(--lp-success);
+  background: color-mix(in srgb, var(--lp-success) 10%, var(--lp-canvas));
+}
+
+.last-run-pill.fail {
+  border-color: color-mix(in srgb, var(--lp-error) 55%, var(--lp-border));
+  color: var(--lp-error);
+  background: color-mix(in srgb, var(--lp-error) 10%, var(--lp-canvas));
+}
+
+.flow-last-dot {
+  margin-left: 6px;
+  font-weight: 800;
+}
+
+.flow-last-dot.ok {
+  color: var(--lp-success);
+}
+
+.flow-last-dot.fail {
+  color: var(--lp-error);
+}
+
+.flow-summary-pane {
+  flex: 1;
+  min-height: 0;
+  overflow-y: auto;
+  display: flex;
+  flex-direction: column;
+  gap: 10px;
+  padding-right: 2px;
+}
+
+.qa-kpi-grid {
+  display: grid;
+  grid-template-columns: repeat(auto-fit, minmax(130px, 1fr));
+  gap: 8px;
+}
+
+.qa-kpi-card {
+  padding: 8px 10px;
+  display: flex;
+  flex-direction: column;
+  gap: 3px;
+}
+
+.qa-kpi-val {
+  font-size: 16px;
+  font-weight: 800;
+}
+
+.ok-txt {
+  color: var(--lp-success);
+}
+
+.err-txt {
+  color: var(--lp-error);
+}
+
+.qa-panel-box {
+  padding: 10px;
+  display: flex;
+  flex-direction: column;
+  gap: 8px;
+}
+
+.failing-api-list,
+.qa-history-list {
+  display: flex;
+  flex-direction: column;
+  gap: 6px;
+}
+
+.failing-api-row {
+  display: flex;
+  flex-direction: column;
+  gap: 4px;
+  padding: 7px 9px;
+  border-radius: var(--lp-radius-sm);
+  border: 1px solid var(--lp-border);
+  background: var(--lp-surface);
+}
+
+.failing-api-head {
+  display: flex;
+  align-items: center;
+  gap: 6px;
+  flex-wrap: wrap;
+  font-size: 11.5px;
+}
+
+.rank-pill {
+  padding: 1px 6px;
+  border-radius: 3px;
+  background: var(--lp-accent-soft);
+  color: var(--lp-accent-hover);
+  font-weight: 800;
+}
+
+.muted-id {
+  font-size: 10.5px;
+  color: var(--lp-text-muted);
+}
+
+.fail-bar-track {
+  width: 100%;
+  height: 5px;
+  border-radius: 999px;
+  background: var(--lp-canvas);
+  overflow: hidden;
+}
+
+.fail-bar-fill {
+  height: 100%;
+  background: var(--lp-error);
+  border-radius: 999px;
+}
+
+.qa-history-row {
+  display: flex;
+  align-items: center;
+  gap: 8px;
+  flex-wrap: wrap;
+  width: 100%;
+  padding: 6px 9px;
+  border-radius: var(--lp-radius-sm);
+  border: 1px solid var(--lp-border);
+  background: var(--lp-surface);
+  color: var(--lp-text);
+  font-size: 11px;
+  text-align: left;
+  cursor: pointer;
+}
+
+.qa-history-row:hover {
+  border-color: var(--lp-accent);
+  background: var(--lp-accent-soft);
+}
+
+.open-run-cta {
+  margin-left: auto;
+  color: var(--lp-accent-hover);
   font-weight: 700;
 }
 </style>

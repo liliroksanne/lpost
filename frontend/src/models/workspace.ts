@@ -34,12 +34,43 @@ export interface ProjectVariant {
 export interface VariablePool {
   id: string;
   name: string;
+  variableName?: string;
+  poolType?: 'list' | 'generator' | string;
+  generator?: SchemaFieldAdvanced;
   scope: 'global' | 'variant' | string;
   variantId?: string;
   values: string[];
   activeValue: string;
   description?: string;
   updatedAt?: string;
+  deletedAt?: string | null;
+}
+
+export interface PoolUpdateEntry {
+  id?: string;
+  targetType?: 'pool' | 'variable' | string;
+  poolId?: string;
+  variableName?: string;
+  mode?:
+    | 'fixed'
+    | 'pool_sequential'
+    | 'counter'
+    | 'pool_generate'
+    | 'random_numeric'
+    | 'random_alphanumeric'
+    | 'timestamp_rrn'
+    | 'date_formatted'
+    | 'device_serial'
+    | 'device_model'
+    | 'emv_tlv'
+    | 'js_script'
+    | string;
+  value?: string;
+  seqPrefix?: string;
+  seqStart?: number;
+  seqCurrent?: number;
+  seqDigits?: number;
+  generator?: SchemaFieldAdvanced;
 }
 
 export interface PoolPropagationResult {
@@ -47,6 +78,17 @@ export interface PoolPropagationResult {
   activeValue: string;
   updatedApiCount: number;
   updatedApiIds: string[];
+  project: Project;
+}
+
+export interface PoolAutoBindResult {
+  poolId: string;
+  fieldNames: string[];
+  dryRun: boolean;
+  matchedApiCount: number;
+  matchedFieldCount: number;
+  updatedApiIds: string[];
+  updatedApiNames: string[];
   project: Project;
 }
 
@@ -80,18 +122,25 @@ export type AdvancedFieldMode =
   | 'random_numeric'
   | 'random_alphanumeric'
   | 'timestamp_rrn'
+  | 'date_formatted'
   | 'sequential'
   | 'enum'
   | 'device_model'
   | 'device_serial'
+  | 'emv_tlv'
+  | 'js_script'
   | 'pool';
 
 export interface SchemaFieldAdvanced {
   mode?: AdvancedFieldMode | string;
   poolId?: string;
   length?: number;
+  minLength?: number;
+  maxLength?: number;
   maxDigits?: number;
   prefix?: string;
+  dateFormat?: string;
+  useUtc?: boolean;
   seqStart?: number;
   seqCurrent?: number;
   autoGenerate?: boolean;
@@ -100,6 +149,12 @@ export interface SchemaFieldAdvanced {
   includeHyphens?: boolean;
   groupSize?: number;
   charset?: 'alphanumeric' | 'hex' | 'numeric' | string;
+  emvAmount?: string;
+  emvCurrency?: string;
+  emvCountry?: string;
+  emvAid?: string;
+  emvCvm?: string;
+  script?: string;
 }
 
 export interface SchemaFieldDef {
@@ -136,6 +191,7 @@ export interface AuthConfig {
   apiKeyName?: string;
   apiKeyValue?: string;
   apiKeyLocation?: 'header' | 'query' | string;
+  tokenTtlSeconds?: number;
 }
 
 export interface AssertionRule {
@@ -270,11 +326,33 @@ export interface HTTPWireLog {
   warnings?: string[];
 }
 
-export type ImportMode = 'upsert' | 'copy';
+export type ImportMode = 'upsert' | 'copy' | 'merge';
 
 export interface ImportResult {
   action: string;
   projectId: string;
+  project: Project;
+}
+
+export interface ProjectMergeResult {
+  action: string;
+  projectId: string;
+  projectName: string;
+  environmentsAdded: number;
+  environmentsUpdated: number;
+  variantsAdded: number;
+  variantsUpdated: number;
+  poolsAdded: number;
+  poolsUpdated: number;
+  variablesAdded: number;
+  variablesUpdated: number;
+  globalAuthUpdated: boolean;
+  apisAdded: number;
+  apisUpdated: number;
+  flowsAdded: number;
+  flowsUpdated: number;
+  stressAdded: number;
+  stressUpdated: number;
   project: Project;
 }
 
@@ -346,7 +424,7 @@ export interface ConditionSpec {
 
 export interface FlowBlock {
   id: string;
-  type: 'api' | 'condition' | string;
+  type: 'api' | 'condition' | 'pool_update' | string;
   label: string;
   enabled: boolean;
   apiId?: string;
@@ -356,6 +434,14 @@ export interface FlowBlock {
   queryOverrides?: Record<string, string>;
   extractors?: VariableExtractor[];
   condition?: ConditionSpec;
+  poolId?: string;
+  poolValue?: string;
+  poolMode?: 'fixed' | 'pool_sequential' | 'counter' | string;
+  poolSeqPrefix?: string;
+  poolSeqStart?: number;
+  poolSeqCurrent?: number;
+  poolSeqDigits?: number;
+  poolUpdates?: PoolUpdateEntry[];
 }
 
 export interface BatchScenarioRow {
@@ -369,8 +455,69 @@ export interface FlowSummary {
   projectId: string;
   variant?: string;
   name: string;
+  description?: string;
   blockCount: number;
+  sortOrder?: number;
   updatedAt: string;
+  lastRunSuccess?: boolean;
+  lastRunAt?: string;
+  lastRunLatencyMs?: number;
+  lastRunPassed?: number;
+  lastRunFailed?: number;
+}
+
+export interface FlowRunSummary {
+  runId: string;
+  projectId: string;
+  flowId: string;
+  flowName: string;
+  scenarioName?: string;
+  success: boolean;
+  totalSteps: number;
+  passedSteps: number;
+  failedSteps: number;
+  totalLatencyMs: number;
+  error?: string;
+  executedAt: string;
+}
+
+export interface FlowAPIFailureStat {
+  apiId: string;
+  label: string;
+  totalCalls: number;
+  failedCalls: number;
+  passedCalls: number;
+  failRatePct: number;
+  avgLatencyMs: number;
+  lastError?: string;
+  lastFailedAt?: string;
+}
+
+export interface FlowHistoryAnalytics {
+  projectId: string;
+  flowId: string;
+  totalRuns: number;
+  passedRuns: number;
+  failedRuns: number;
+  passRatePct: number;
+  avgLatencyMs: number;
+  lastRun?: FlowRunSummary;
+  failingApis: FlowAPIFailureStat[];
+  recentRuns: FlowRunSummary[];
+}
+
+export interface QAAPIIssue {
+  apiId: string;
+  apiLabel: string;
+  flowId: string;
+  flowName: string;
+  runId: string;
+  executedAt: string;
+  httpStatus?: number;
+  error?: string;
+  responseSnippet?: string;
+  source: 'lpost' | 'provider' | 'network' | string;
+  reasonCode: string;
 }
 
 export interface FlowDefinition {
@@ -379,6 +526,7 @@ export interface FlowDefinition {
   variant?: string;
   name: string;
   description: string;
+  sortOrder?: number;
   inputParams: FlowInputParam[];
   blocks: FlowBlock[];
   batchScenarios: BatchScenarioRow[];
@@ -493,6 +641,7 @@ export interface StressProfile {
   durationSeconds: number;
   allocationStrategy: 'round_robin' | 'random' | 'unique' | string;
   devicePool: Record<string, string>[];
+  poolUpdates?: PoolUpdateEntry[];
   createdAt: string;
   updatedAt: string;
   deletedAt?: string | null;

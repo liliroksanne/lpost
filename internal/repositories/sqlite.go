@@ -175,6 +175,7 @@ func (d *Database) migrate() error {
 			variant TEXT NOT NULL DEFAULT '',
 			name TEXT NOT NULL,
 			description TEXT NOT NULL DEFAULT '',
+			sort_order INTEGER NOT NULL DEFAULT 0,
 			input_params_json TEXT NOT NULL DEFAULT '[]',
 			blocks_json TEXT NOT NULL DEFAULT '[]',
 			batch_scenarios_json TEXT NOT NULL DEFAULT '[]',
@@ -202,6 +203,7 @@ func (d *Database) migrate() error {
 			duration_seconds INTEGER NOT NULL DEFAULT 10,
 			allocation_strategy TEXT NOT NULL DEFAULT 'round_robin',
 			device_pool_json TEXT NOT NULL DEFAULT '[]',
+			pool_updates_json TEXT NOT NULL DEFAULT '[]',
 			created_at TEXT NOT NULL,
 			updated_at TEXT NOT NULL,
 			deleted_at TEXT,
@@ -222,6 +224,23 @@ func (d *Database) migrate() error {
 			PRIMARY KEY (run_id, iteration, step),
 			FOREIGN KEY (run_id) REFERENCES stress_runs(id) ON DELETE CASCADE
 		);`,
+		`CREATE TABLE IF NOT EXISTS flow_runs (
+			id TEXT PRIMARY KEY,
+			project_id TEXT NOT NULL,
+			flow_id TEXT NOT NULL,
+			flow_name TEXT NOT NULL,
+			scenario_name TEXT NOT NULL DEFAULT '',
+			success INTEGER NOT NULL DEFAULT 0,
+			total_steps INTEGER NOT NULL DEFAULT 0,
+			passed_steps INTEGER NOT NULL DEFAULT 0,
+			failed_steps INTEGER NOT NULL DEFAULT 0,
+			total_latency_ms INTEGER NOT NULL DEFAULT 0,
+			error_text TEXT NOT NULL DEFAULT '',
+			executed_at TEXT NOT NULL,
+			result_json TEXT NOT NULL,
+			FOREIGN KEY (project_id) REFERENCES projects(id) ON UPDATE CASCADE ON DELETE CASCADE
+		);`,
+		`CREATE INDEX IF NOT EXISTS idx_flow_runs_project_flow ON flow_runs(project_id, flow_id, executed_at DESC);`,
 	}
 
 	for _, stmt := range statements {
@@ -236,6 +255,8 @@ func (d *Database) migrate() error {
 	_, _ = d.DB.Exec(`ALTER TABLE apis ADD COLUMN response_view_json TEXT NOT NULL DEFAULT '{}';`)
 	_, _ = d.DB.Exec(`ALTER TABLE apis ADD COLUMN variant TEXT NOT NULL DEFAULT '';`)
 	_, _ = d.DB.Exec(`ALTER TABLE flows ADD COLUMN variant TEXT NOT NULL DEFAULT '';`)
+	_, _ = d.DB.Exec(`ALTER TABLE flows ADD COLUMN sort_order INTEGER NOT NULL DEFAULT 0;`)
 	_, _ = d.DB.Exec(`ALTER TABLE stress_profiles ADD COLUMN variant TEXT NOT NULL DEFAULT '';`)
+	_, _ = d.DB.Exec(`ALTER TABLE stress_profiles ADD COLUMN pool_updates_json TEXT NOT NULL DEFAULT '[]';`)
 	return nil
 }

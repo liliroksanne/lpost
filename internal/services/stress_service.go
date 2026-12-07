@@ -124,8 +124,8 @@ func (s *StressService) CreateProfileWithVariant(projectID, name, targetType, ta
 		}
 	}
 
-	if targetType != "flow" {
-		targetType = "api"
+	if targetType != "api" {
+		targetType = "flow"
 	}
 
 	prof := &models.StressProfile{
@@ -141,6 +141,7 @@ func (s *StressService) CreateProfileWithVariant(projectID, name, targetType, ta
 		DurationSeconds:    10,
 		AllocationStrategy: "round_robin",
 		DevicePool:         []map[string]string{},
+		PoolUpdates:        []models.PoolUpdateEntry{},
 	}
 	if err := s.stressRepo.UpsertStressProfile(prof); err != nil {
 		return nil, err
@@ -431,8 +432,16 @@ func (s *StressService) ExecuteStress(
 						}
 					}
 				} else {
-					flowRes, execErr := s.flowSvc.ExecuteFlowDefinition(
-						project, flowTemplate, profile.EnvOverride, profile.BaseURLOverride, deviceVars, fmt.Sprintf("VU-%d", seqIdx+1),
+					stressScopeKey := fmt.Sprintf("stress:%s:%s", runID, profile.ID)
+					flowRes, execErr := s.flowSvc.ExecuteFlowIsolatedForStress(
+						project,
+						flowTemplate,
+						profile.EnvOverride,
+						profile.BaseURLOverride,
+						deviceVars,
+						profile.PoolUpdates,
+						stressScopeKey,
+						fmt.Sprintf("VU-%d", seqIdx+1),
 					)
 					if flowRes != nil {
 						for index, trace := range flowRes.Steps {

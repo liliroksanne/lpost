@@ -704,6 +704,15 @@ async function onFormPoolValuePick(poolId: string, nextValue: string): Promise<v
   await store.propagateVariablePool(poolId, nextValue);
 }
 
+const authCacheCleared = ref(false);
+async function clearCachedAuthTokens(): Promise<void> {
+  await wailsBridge.clearAuthTokenCache();
+  authCacheCleared.value = true;
+  setTimeout(() => {
+    authCacheCleared.value = false;
+  }, 1600);
+}
+
 // formatRawJson pretty-prints the Raw JSON editor payload in place.
 // Owner: Liliana Roksanne Diaz Maldonado
 // Modified: 2026-12-01
@@ -1327,8 +1336,15 @@ async function handleSend(): Promise<void> {
               {{ t('pools.boundFields', { count: poolManagedFields.length }) }}
             </summary>
             <div class="raw-pool-chips">
-              <span v-for="item in poolManagedFields" :key="item.field.path" class="lp-badge">
+              <span
+                v-for="item in poolManagedFields"
+                :key="item.field.path"
+                class="lp-badge"
+                :class="item.pool?.deletedAt ? 'lp-badge-warning' : ''"
+              >
                 {{ item.field.path }} → {{ item.pool?.name }}
+                <template v-if="item.pool?.deletedAt"> ({{ t('pools.deletedFlag') }})</template>
+                <template v-else-if="item.pool?.poolType === 'generator'"> ⚡ {{ t('pools.genOnSendShort') }}</template>
               </span>
               <button type="button" class="lp-btn tiny-btn" @click="store.showVariablePoolsModal = true">
                 {{ t('pools.manageBtn') }}
@@ -1735,6 +1751,32 @@ async function handleSend(): Promise<void> {
               <label class="lp-label">{{ t('auth.oauthRefreshToken') }}</label>
               <input v-model="store.activeApi.auth.oauth2RefreshToken" class="lp-input" type="password" />
             </div>
+          </div>
+
+          <!-- Token Cache TTL & Manual Renewal (for OAuth2 & JWT) -->
+          <div
+            v-if="store.activeApi.auth.type === 'oauth2' || (store.activeApi.auth.type === 'jwt' && store.activeApi.auth.jwtMode !== 'static')"
+            class="auth-card lp-card-muted"
+          >
+            <div class="auth-grid">
+              <div>
+                <label class="lp-label">{{ t('auth.tokenTtlLabel') }}</label>
+                <input
+                  v-model.number="store.activeApi.auth.tokenTtlSeconds"
+                  type="number"
+                  min="0"
+                  step="60"
+                  class="lp-input lp-mono"
+                  :placeholder="t('auth.tokenTtlPlaceholder')"
+                />
+              </div>
+              <div class="auth-cache-act">
+                <button type="button" class="lp-btn tiny-btn" @click="clearCachedAuthTokens">
+                  🔄 {{ authCacheCleared ? t('auth.tokenCacheCleared') : t('auth.clearTokenCacheBtn') }}
+                </button>
+              </div>
+            </div>
+            <small class="hint-text">{{ t('auth.tokenTtlHint') }}</small>
           </div>
         </div>
 

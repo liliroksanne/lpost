@@ -10,6 +10,7 @@ import (
 	"fmt"
 	"strconv"
 	"strings"
+	"sync"
 	"sync/atomic"
 	"time"
 
@@ -26,6 +27,8 @@ type FlowService struct {
 	projectRepo *repositories.ProjectRepository
 	apiSvc      *APIService
 	logger      *LoggerService
+	seqMu       sync.Mutex
+	seqCursors  map[string]int64
 }
 
 // NewFlowService constructs a FlowService wired to Phase 2 API execution and Phase 3 flow persistence.
@@ -114,12 +117,14 @@ func (s *FlowService) CreateFlowWithVariant(projectID, name, description, varian
 		}
 	}
 
+	sortOrder, _ := s.flowRepo.NextFlowSortOrder(projID)
 	flow := &models.FlowDefinition{
 		ID:             flowID,
 		ProjectID:      projID,
 		Variant:        cleanVariant,
 		Name:           cleanName,
 		Description:    strings.TrimSpace(description),
+		SortOrder:      sortOrder,
 		InputParams:    []models.FlowInputParam{},
 		Blocks:         []models.FlowBlock{},
 		BatchScenarios: []models.BatchScenarioRow{},
@@ -153,7 +158,54 @@ func (s *FlowService) SaveFlow(flow models.FlowDefinition) (*models.FlowDefiniti
 	if err := s.flowRepo.UpsertFlow(&flow); err != nil {
 		return nil, err
 	}
+	s.resetFlowSequenceCursors(projID, flowID)
 	return s.flowRepo.GetFlow(projID, flowID)
+}
+
+// resetFlowSequenceCursors clears cached in-memory pool sequence cursors for a saved flow so manual resets take effect immediately.
+// Owner: Liliana Roksanne Diaz Maldonado
+// Modified: 2026-12-01
+func (s *FlowService) resetFlowSequenceCursors(projectID, flowID string) {
+	prefix := fmt.Sprintf("%s:%s:", projectID, flowID)
+	s.seqMu.Lock()
+	defer s.seqMu.Unlock()
+	for k := range s.seqCursors {
+		if strings.HasPrefix(k, prefix) {
+			delete(s.seqCursors, k)
+		}
+	}
+}
+
+// nextEntrySequence atomically returns the next sequential value/index for any PoolUpdateEntry across runs, loops, batches, and concurrent stress VUs.
+// Owner: Liliana Roksanne Diaz Maldonado
+// Modified: 2026-12-01
+func (s *FlowService) nextEntrySequence(scopeKey string, seqStart, seqCurrent int64, mode string) (int64, int64) {
+	s.seqMu.Lock()
+	defer s.seqMu.Unlock()
+	if s.seqCursors == nil {
+		s.seqCursors = make(map[string]int64)
+	}
+	cur, ok := s.seqCursors[scopeKey]
+	if !ok {
+		if mode == "counter" {
+			start := seqStart
+			if start == 0 && seqCurrent == 0 {
+				start = 1
+			}
+			cur = seqCurrent
+			if cur < start {
+				cur = start
+			}
+		} else {
+			cur = seqCurrent
+			if cur < 0 {
+				cur = 0
+			}
+		}
+	}
+	next := cur + 1
+	s.seqCursors[scopeKey] = next
+	return cur, next
 }
 
 // RenameFlow updates a workflow's display name and canonical name-ID atomically.
@@ -178,6 +230,20 @@ func (s *FlowService) RenameFlow(projectID, oldID, newName string) (*models.Flow
 // Modified: 2026-12-01
 func (s *FlowService) DeleteFlow(projectID, flowID string) error {
 	return s.flowRepo.SoftDeleteFlow(models.SlugifyName(projectID), models.SlugifyName(flowID))
+}
+
+// ReorderFlows updates the display order of QA workflows within projectID and returns the refreshed summary list.
+// Owner: Liliana Roksanne Diaz Maldonado
+// Modified: 2026-12-01
+func (s *FlowService) ReorderFlows(projectID string, orderedIDs []string) ([]models.FlowSummary, error) {
+	projID := models.SlugifyName(projectID)
+	if projID == "" {
+		return nil, errors.New("project id is required")
+	}
+	if err := s.flowRepo.ReorderFlows(projID, orderedIDs); err != nil {
+		return nil, err
+	}
+	return s.flowRepo.ListFlowSummaries(projID)
 }
 
 // ExecuteFlow loads and runs a saved workflow end-to-end with runtime parameter and Base URL overrides.
@@ -212,6 +278,42 @@ func (s *FlowService) ExecuteFlowDefinition(
 	envOverride string,
 	baseURLOverride string,
 	varOverrides map[string]string,
+	scenarioName string,
+	progress ...func(models.FlowProgress),
+) (*models.FlowRunResult, error) {
+	return s.executeFlowWithIsolation(project, flow, envOverride, baseURLOverride, varOverrides, nil, "", true, scenarioName, progress...)
+}
+
+// ExecuteFlowIsolatedForStress executes a QA flow inside a fully isolated concurrent context per Virtual User.
+// Any stress-level PoolUpdates are evaluated into this VU's private vars and flowPoolOverrides so parallel VUs never collide,
+// and SQLite flow cursor writes are skipped during high-concurrency runs.
+// Owner: Liliana Roksanne Diaz Maldonado
+// Modified: 2026-12-01
+func (s *FlowService) ExecuteFlowIsolatedForStress(
+	project *models.Project,
+	flow *models.FlowDefinition,
+	envOverride string,
+	baseURLOverride string,
+	varOverrides map[string]string,
+	stressPoolUpdates []models.PoolUpdateEntry,
+	stressScopeKey string,
+	scenarioName string,
+) (*models.FlowRunResult, error) {
+	return s.executeFlowWithIsolation(project, flow, envOverride, baseURLOverride, varOverrides, stressPoolUpdates, stressScopeKey, false, scenarioName)
+}
+
+// executeFlowWithIsolation runs a flow with isolated per-run maps (vars, flowResponses, flowPoolOverrides, visited) and optional initial stress pool updates.
+// Owner: Liliana Roksanne Diaz Maldonado
+// Modified: 2026-12-01
+func (s *FlowService) executeFlowWithIsolation(
+	project *models.Project,
+	flow *models.FlowDefinition,
+	envOverride string,
+	baseURLOverride string,
+	varOverrides map[string]string,
+	initialPoolUpdates []models.PoolUpdateEntry,
+	initialScopePrefix string,
+	persistCursors bool,
 	scenarioName string,
 	progress ...func(models.FlowProgress),
 ) (*models.FlowRunResult, error) {
@@ -260,13 +362,27 @@ func (s *FlowService) ExecuteFlowDefinition(
 	lastHTTPStatus := 0
 	lastRespBody := ""
 	flowResponses := make(map[string]string)
+	flowPoolOverrides := make(map[string]string)
+	// Map blockID -> entryIndex -> updated cursor so multi-entry pool_update blocks persist cursors cleanly.
+	poolSeqUpdated := make(map[string]map[int]int64)
 	visited := make(map[string]bool)
 	vars["lastError"] = ""
 	flowSuccess := true
 	flowErr := ""
 
+	// Apply any stress-profile initial PoolUpdates into THIS execution's isolated context before Step 1.
+	if len(initialPoolUpdates) > 0 {
+		if _, _, err := s.applyPoolUpdateEntries(project, initialScopePrefix, initialPoolUpdates, vars, flowPoolOverrides); err != nil {
+			flowSuccess = false
+			flowErr = err.Error()
+		}
+	}
+
 	maxSteps := len(flow.Blocks)*3 + 10
 	idx := 0
+	if !flowSuccess {
+		idx = len(flow.Blocks)
+	}
 	executedCount := 0
 
 	for idx < len(flow.Blocks) {
@@ -299,7 +415,7 @@ func (s *FlowService) ExecuteFlowDefinition(
 		publish(models.FlowStepTrace{BlockID: blk.ID, BlockType: blk.Type, Label: blk.Label, APIID: blk.APIID, Status: "running"})
 		switch strings.ToLower(strings.TrimSpace(blk.Type)) {
 		case "api":
-			step, rec, err := s.executeAPIBlock(project, blk, envOverride, baseURLOverride, vars, flowResponses)
+			step, rec, err := s.executeAPIBlock(project, blk, envOverride, baseURLOverride, vars, flowResponses, flowPoolOverrides)
 			appendStep(step)
 			if err != nil {
 				flowSuccess = false
@@ -323,6 +439,20 @@ func (s *FlowService) ExecuteFlowDefinition(
 				if flowErr == "" {
 					flowErr = step.Error
 				}
+			}
+			idx++
+
+		case "pool_update":
+			step, updatedCursors, err := s.executePoolUpdateBlock(project, flow.ID, blk, vars, flowPoolOverrides)
+			appendStep(step)
+			if len(updatedCursors) > 0 {
+				poolSeqUpdated[blk.ID] = updatedCursors
+			}
+			if err != nil {
+				flowSuccess = false
+				flowErr = err.Error()
+				idx = len(flow.Blocks)
+				continue
 			}
 			idx++
 
@@ -352,6 +482,32 @@ func (s *FlowService) ExecuteFlowDefinition(
 			flowSuccess = false
 			flowErr = fmt.Sprintf("unsupported block type %q", blk.Type)
 			idx = len(flow.Blocks)
+		}
+	}
+
+	if persistCursors && len(poolSeqUpdated) > 0 && flow.ID != "" && s.flowRepo != nil {
+		if persisted, pErr := s.flowRepo.GetFlow(project.ID, flow.ID); pErr == nil && persisted != nil {
+			changed := false
+			for i := range persisted.Blocks {
+				entryCursors, ok := poolSeqUpdated[persisted.Blocks[i].ID]
+				if !ok {
+					continue
+				}
+				if len(persisted.Blocks[i].PoolUpdates) > 0 {
+					for entryIdx, nextCur := range entryCursors {
+						if entryIdx >= 0 && entryIdx < len(persisted.Blocks[i].PoolUpdates) {
+							persisted.Blocks[i].PoolUpdates[entryIdx].SeqCurrent = nextCur
+							changed = true
+						}
+					}
+				} else if nextCur, hasLegacy := entryCursors[0]; hasLegacy {
+					persisted.Blocks[i].PoolSeqCurrent = nextCur
+					changed = true
+				}
+			}
+			if changed {
+				_ = s.flowRepo.UpsertFlow(persisted)
+			}
 		}
 	}
 
@@ -388,7 +544,252 @@ func (s *FlowService) ExecuteFlowDefinition(
 		}
 	}
 
+	// Persist standard QA workflow runs (skip concurrent stress VU runs where persistCursors == false).
+	if persistCursors && s.flowRepo != nil {
+		_ = s.flowRepo.SaveFlowRun(result)
+	}
+
 	return result, nil
+}
+
+// ListFlowRuns returns recent persisted QA workflow execution summaries for projectID (optionally filtered by flowID).
+// Owner: Liliana Roksanne Diaz Maldonado
+// Modified: 2026-12-01
+func (s *FlowService) ListFlowRuns(projectID, flowID string, limit int) ([]models.FlowRunSummary, error) {
+	return s.flowRepo.ListFlowRuns(models.SlugifyName(projectID), models.SlugifyName(flowID), limit)
+}
+
+// GetFlowRun hydrates a complete persisted FlowRunResult by runID.
+// Owner: Liliana Roksanne Diaz Maldonado
+// Modified: 2026-12-01
+func (s *FlowService) GetFlowRun(projectID, runID string) (*models.FlowRunResult, error) {
+	return s.flowRepo.GetFlowRun(models.SlugifyName(projectID), strings.TrimSpace(runID))
+}
+
+// GetFlowAnalytics returns persisted run KPIs, history, and most-failing API rankings for a flow (or whole project when flowID is empty).
+// Owner: Liliana Roksanne Diaz Maldonado
+// Modified: 2026-12-01
+func (s *FlowService) GetFlowAnalytics(projectID, flowID string) (*models.FlowHistoryAnalytics, error) {
+	return s.flowRepo.GetFlowAnalytics(models.SlugifyName(projectID), models.SlugifyName(flowID))
+}
+
+// GetLatestQAAPIIssues returns currently failing APIs from the latest persisted QA run of each active flow in projectID.
+// Owner: Liliana Roksanne Diaz Maldonado
+// Modified: 2026-12-01
+func (s *FlowService) GetLatestQAAPIIssues(projectID string) ([]models.QAAPIIssue, error) {
+	return s.flowRepo.GetLatestQAAPIIssues(models.SlugifyName(projectID))
+}
+
+// normalizeBlockPoolUpdates converts legacy single-pool block fields into a unified PoolUpdateEntry slice.
+// Owner: Liliana Roksanne Diaz Maldonado
+// Modified: 2026-12-01
+func normalizeBlockPoolUpdates(blk models.FlowBlock) []models.PoolUpdateEntry {
+	if len(blk.PoolUpdates) > 0 {
+		return blk.PoolUpdates
+	}
+	if strings.TrimSpace(blk.PoolID) == "" {
+		return nil
+	}
+	return []models.PoolUpdateEntry{{
+		ID:         "legacy-0",
+		TargetType: "pool",
+		PoolID:     blk.PoolID,
+		Mode:       blk.PoolMode,
+		Value:      blk.PoolValue,
+		SeqPrefix:  blk.PoolSeqPrefix,
+		SeqStart:   blk.PoolSeqStart,
+		SeqCurrent: blk.PoolSeqCurrent,
+		SeqDigits:  blk.PoolSeqDigits,
+	}}
+}
+
+// applyPoolUpdateEntries evaluates one or more Pool/Variable propagation entries strictly in memory inside the current run's isolated maps.
+// Owner: Liliana Roksanne Diaz Maldonado
+// Modified: 2026-12-01
+func (s *FlowService) applyPoolUpdateEntries(
+	project *models.Project,
+	scopePrefix string,
+	entries []models.PoolUpdateEntry,
+	vars map[string]string,
+	flowPoolOverrides map[string]string,
+) (map[string]string, map[int]int64, error) {
+	applied := make(map[string]string, len(entries))
+	updatedCursors := make(map[int]int64)
+
+	for idx, entry := range entries {
+		targetType := strings.ToLower(strings.TrimSpace(entry.TargetType))
+		if targetType != "variable" {
+			targetType = "pool"
+		}
+
+		var matchedPool *models.VariablePool
+		if targetType == "pool" {
+			poolID := strings.TrimSpace(entry.PoolID)
+			if poolID == "" {
+				// Skip empty pool reference gracefully so incomplete or deleted entries never break flow runs.
+				continue
+			}
+			for i := range project.Pools {
+				if strings.TrimSpace(project.Pools[i].ID) == poolID {
+					matchedPool = &project.Pools[i]
+					break
+				}
+			}
+			if matchedPool == nil || matchedPool.DeletedAt != nil {
+				label := poolID
+				if matchedPool != nil && strings.TrimSpace(matchedPool.Name) != "" {
+					label = matchedPool.Name
+				}
+				applied[label] = "[pool eliminado · omitido]"
+				continue
+			}
+		} else if strings.TrimSpace(entry.VariableName) == "" {
+			continue
+		}
+
+		mode := strings.ToLower(strings.TrimSpace(entry.Mode))
+		entryKey := fmt.Sprintf("%s:%d:%s:%s", scopePrefix, idx, strings.TrimSpace(entry.ID), mode)
+		var resolvedVal string
+
+		switch mode {
+		case "pool_sequential":
+			if matchedPool == nil || len(matchedPool.Values) == 0 {
+				return applied, updatedCursors, errors.New("selected variable pool has no values for sequential rotation")
+			}
+			usedIdx, nextIdx := s.nextEntrySequence(entryKey, entry.SeqStart, entry.SeqCurrent, mode)
+			pos := int(usedIdx % int64(len(matchedPool.Values)))
+			if pos < 0 {
+				pos += len(matchedPool.Values)
+			}
+			resolvedVal = matchedPool.Values[pos]
+			updatedCursors[idx] = nextIdx
+
+		case "counter":
+			usedNum, nextNum := s.nextEntrySequence(entryKey, entry.SeqStart, entry.SeqCurrent, mode)
+			numStr := strconv.FormatInt(usedNum, 10)
+			if entry.SeqDigits > 0 && usedNum >= 0 {
+				numStr = fmt.Sprintf("%0*d", entry.SeqDigits, usedNum)
+			}
+			prefix := InterpolateTemplate(entry.SeqPrefix, vars)
+			resolvedVal = prefix + numStr
+			updatedCursors[idx] = nextNum
+
+		case "pool_generate":
+			if matchedPool == nil {
+				return applied, updatedCursors, errors.New("pool_generate requires a target variable pool")
+			}
+			if matchedPool.Generator != nil && strings.TrimSpace(matchedPool.Generator.Mode) != "" &&
+				!strings.EqualFold(strings.TrimSpace(matchedPool.Generator.Mode), "none") {
+				var seqHint int64
+				if strings.EqualFold(strings.TrimSpace(matchedPool.Generator.Mode), "sequential") {
+					usedNum, nextNum := s.nextEntrySequence(entryKey, matchedPool.Generator.SeqStart, entry.SeqCurrent, "counter")
+					seqHint = usedNum
+					updatedCursors[idx] = nextNum
+				}
+				resolvedVal = GeneratePoolDynamicValue(matchedPool.Generator, seqHint)
+			} else if len(matchedPool.Values) > 0 {
+				usedIdx, nextIdx := s.nextEntrySequence(entryKey, 0, entry.SeqCurrent, "pool_sequential")
+				resolvedVal = matchedPool.Values[int(usedIdx%int64(len(matchedPool.Values)))]
+				updatedCursors[idx] = nextIdx
+			} else {
+				resolvedVal = matchedPool.ActiveValue
+			}
+
+		case "random_numeric", "random_alphanumeric", "timestamp_rrn", "date_formatted", "device_serial", "device_model", "emv_tlv", "js_script":
+			var adv models.SchemaFieldAdvanced
+			if entry.Generator != nil {
+				adv = *entry.Generator
+			}
+			adv.Mode = mode
+			if adv.Prefix != "" {
+				adv.Prefix = InterpolateTemplate(adv.Prefix, vars)
+			} else if entry.SeqPrefix != "" {
+				adv.Prefix = InterpolateTemplate(entry.SeqPrefix, vars)
+			}
+			if adv.Length <= 0 && entry.SeqDigits > 0 {
+				adv.Length = entry.SeqDigits
+			}
+			resolvedVal = GeneratePoolDynamicValue(&adv, 0)
+
+		default:
+			resolvedVal = InterpolateTemplate(entry.Value, vars)
+		}
+
+		if targetType == "pool" {
+			flowPoolOverrides[matchedPool.ID] = resolvedVal
+			vars["pool."+matchedPool.ID] = resolvedVal
+			poolLabel := strings.TrimSpace(matchedPool.Name)
+			if poolLabel == "" {
+				poolLabel = matchedPool.ID
+			}
+			applied[poolLabel] = resolvedVal
+		} else {
+			varName := strings.TrimSpace(entry.VariableName)
+			vars[varName] = resolvedVal
+			applied["{{"+varName+"}}"] = resolvedVal
+		}
+	}
+
+	return applied, updatedCursors, nil
+}
+
+// executePoolUpdateBlock overrides one or more Variable Pools and/or flow variables strictly in memory for downstream blocks in the current flow run.
+// It never writes to SQLite project pools or mutates saved API definitions.
+// Owner: Liliana Roksanne Diaz Maldonado
+// Modified: 2026-12-01
+func (s *FlowService) executePoolUpdateBlock(
+	project *models.Project,
+	flowID string,
+	blk models.FlowBlock,
+	vars map[string]string,
+	flowPoolOverrides map[string]string,
+) (models.FlowStepTrace, map[int]int64, error) {
+	trace := models.FlowStepTrace{
+		BlockID:            blk.ID,
+		BlockType:          "pool_update",
+		Label:              blk.Label,
+		ExtractedVariables: map[string]string{},
+	}
+
+	entries := normalizeBlockPoolUpdates(blk)
+	if len(entries) == 0 {
+		trace.Status = "failed"
+		trace.Error = "at least one pool or variable propagation entry is required"
+		return trace, nil, errors.New(trace.Error)
+	}
+
+	scopePrefix := fmt.Sprintf("%s:%s:%s", project.ID, flowID, blk.ID)
+	applied, updatedCursors, err := s.applyPoolUpdateEntries(project, scopePrefix, entries, vars, flowPoolOverrides)
+	trace.ExtractedVariables = applied
+	if err != nil {
+		trace.Status = "failed"
+		trace.Error = err.Error()
+		return trace, updatedCursors, err
+	}
+
+	trace.Status = "passed"
+	return trace, updatedCursors, nil
+}
+
+// projectWithPoolOverrides returns a shallow copy of project with flow-scoped pool values applied only in memory.
+// Overridden pools switch to list mode in the cloned slice so every downstream API block in this run receives the exact propagated value.
+// Owner: Liliana Roksanne Diaz Maldonado
+// Modified: 2026-12-01
+func projectWithPoolOverrides(project *models.Project, overrides map[string]string) *models.Project {
+	if project == nil || len(overrides) == 0 || len(project.Pools) == 0 {
+		return project
+	}
+	clonedProject := *project
+	clonedPools := make([]models.VariablePool, len(project.Pools))
+	copy(clonedPools, project.Pools)
+	for i := range clonedPools {
+		if val, ok := overrides[strings.TrimSpace(clonedPools[i].ID)]; ok {
+			clonedPools[i].PoolType = "list"
+			clonedPools[i].ActiveValue = val
+		}
+	}
+	clonedProject.Pools = clonedPools
+	return &clonedProject
 }
 
 // executeAPIBlock resolves the referenced API template, applies overrides/variables, executes HTTP, and extracts outputs.
@@ -401,6 +802,7 @@ func (s *FlowService) executeAPIBlock(
 	baseURLOverride string,
 	vars map[string]string,
 	flowResponses map[string]string,
+	flowPoolOverrides map[string]string,
 ) (models.FlowStepTrace, *models.ExecutionRecord, error) {
 	trace := models.FlowStepTrace{
 		BlockID:            blk.ID,
@@ -450,7 +852,8 @@ func (s *FlowService) executeAPIBlock(
 	}
 	execAPI.RawBody = interpolatedBody
 
-	rec, err := s.apiSvc.executeDefinition(project, &execAPI, envOverride, baseURLOverride, flowResponses)
+	execProject := projectWithPoolOverrides(project, flowPoolOverrides)
+	rec, err := s.apiSvc.executeDefinition(execProject, &execAPI, envOverride, baseURLOverride, flowResponses)
 	if err != nil {
 		trace.Status = "failed"
 		trace.Error = err.Error()

@@ -26,6 +26,7 @@ import type {
   DialogState,
   ExecutionRecord,
   FlowBatchRunResult,
+  FlowBlock,
   FlowDefinition,
   FlowImportResult,
   FlowRunResult,
@@ -37,11 +38,15 @@ import type {
   ImportMode,
   ImportResult,
   LocaleInfo,
+  PoolAutoBindResult,
   PoolPropagationResult,
+  PoolUpdateEntry,
   PostmanImportResult,
   Project,
+  ProjectMergeResult,
   ProjectTabSummary,
   ProjectVariant,
+  QAAPIIssue,
   RequestEditorTab,
   ResponseViewerTab,
   SchemaFieldDef,
@@ -152,6 +157,14 @@ export const useWorkspaceStore = defineStore('workspace', () => {
 
   // Phase 3 lazy-loaded workflow & DB prompt state strictly scoped to activeProject.
   const flowSummaries = ref<FlowSummary[]>([]);
+  const qaApiIssues = ref<QAAPIIssue[]>([]);
+  const qaApiIssuesById = computed<Record<string, QAAPIIssue>>(() => {
+    const map: Record<string, QAAPIIssue> = {};
+    for (const issue of qaApiIssues.value) {
+      if (issue.apiId) map[issue.apiId] = issue;
+    }
+    return map;
+  });
   const activeFlow = ref<FlowDefinition | null>(null);
   const lastFlowRun = ref<FlowRunResult | null>(null);
   const liveFlow = ref<(Omit<FlowProgress, 'step'> & { steps: Record<string, FlowStepTrace> }) | null>(null);
@@ -896,8 +909,13 @@ export const useWorkspaceStore = defineStore('workspace', () => {
     }
   }
 
-  // projectPools returns all global and variant-local Variable Pools defined on activeProject.
-  const projectPools = computed<VariablePool[]>(() => activeProject.value?.pools ?? []);
+  // projectPools returns all active (non-deleted) global and variant-local Variable Pools defined on activeProject.
+  const projectPools = computed<VariablePool[]>(() => (activeProject.value?.pools ?? []).filter((p) => !p.deletedAt));
+
+  // deletedProjectPools returns soft-deleted Variable Pools that can still be restored without breaking existing APIs/flows.
+  const deletedProjectPools = computed<VariablePool[]>(() =>
+    (activeProject.value?.pools ?? []).filter((p) => Boolean(p.deletedAt)),
+  );
 
   // availablePoolsForVariant returns Global pools plus pools local to variantId (defaults to activeVariantId).
   // Owner: Liliana Roksanne Diaz Maldonado
@@ -911,13 +929,13 @@ export const useWorkspaceStore = defineStore('workspace', () => {
     });
   }
 
-  // getPoolById resolves a VariablePool entry by its canonical ID.
+  // getPoolById resolves a VariablePool entry (including soft-deleted ones so badges remain safe and non-breaking).
   // Owner: Liliana Roksanne Diaz Maldonado
   // Modified: 2026-12-01
   function getPoolById(poolId?: string): VariablePool | null {
     const clean = (poolId ?? '').trim();
     if (!clean) return null;
-    return projectPools.value.find((p) => p.id === clean) ?? null;
+    return (activeProject.value?.pools ?? []).find((p) => p.id === clean) ?? null;
   }
 
   // saveVariablePool creates or updates a global or variant-local Variable Pool in SQLite.
@@ -964,7 +982,7 @@ export const useWorkspaceStore = defineStore('workspace', () => {
     }
   }
 
-  // deleteVariablePool removes a Variable Pool from activeProject.
+  // deleteVariablePool soft-deletes a Variable Pool from activeProject so existing APIs and QA flows keep working safely.
   // Owner: Liliana Roksanne Diaz Maldonado
   // Modified: 2026-12-01
   async function deleteVariablePool(poolId: string): Promise<void> {
@@ -980,11 +998,56 @@ export const useWorkspaceStore = defineStore('workspace', () => {
           'delete',
           `Borrado Pool '${prevPool.name}'`,
           async () => {
-            activeProject.value = await wailsBridge.saveVariablePool(projId, { ...prevPool, id: '' });
+            activeProject.value = await wailsBridge.restoreVariablePool(projId, prevPool.id);
           },
           projId,
         );
       }
+    } catch (err) {
+      showError('LPOST // ERROR', err instanceof Error ? err.message : String(err));
+    }
+  }
+
+  // restoreVariablePool clears the soft-delete flag on a Variable Pool in activeProject.
+  // Owner: Liliana Roksanne Diaz Maldonado
+  // Modified: 2026-12-01
+  async function restoreVariablePool(poolId: string): Promise<void> {
+    if (!activeProject.value) return;
+    const projId = activeProject.value.id;
+    try {
+      activeProject.value = await wailsBridge.restoreVariablePool(projId, poolId);
+      midiSound.play('success');
+    } catch (err) {
+      showError('LPOST // ERROR', err instanceof Error ? err.message : String(err));
+    }
+  }
+
+  // Cross-flow block clipboard so users can copy & paste blocks between different QA flows.
+  const copiedFlowBlock = ref<FlowBlock | null>(null);
+  function copyFlowBlock(block: FlowBlock): void {
+    copiedFlowBlock.value = cloneDeep(block);
+    midiSound.play('click');
+  }
+
+  // reorderFlows persists drag-and-drop QA workflow order in SQLite and records an Undo entry.
+  // Owner: Liliana Roksanne Diaz Maldonado
+  // Modified: 2026-12-01
+  async function reorderFlows(orderedIds: string[]): Promise<void> {
+    if (!activeProject.value) return;
+    const projId = activeProject.value.id;
+    const prevOrder = flowSummaries.value.map((f) => f.id);
+    try {
+      flowSummaries.value = await wailsBridge.reorderFlows(projId, orderedIds);
+      midiSound.play('drop');
+      pushChange(
+        'flows',
+        'move',
+        'Reordenar Flujos QA',
+        async () => {
+          flowSummaries.value = await wailsBridge.reorderFlows(projId, prevOrder);
+        },
+        projId,
+      );
     } catch (err) {
       showError('LPOST // ERROR', err instanceof Error ? err.message : String(err));
     }
@@ -1014,6 +1077,31 @@ export const useWorkspaceStore = defineStore('workspace', () => {
           },
           projId,
         );
+      }
+      return res;
+    } catch (err) {
+      showError('LPOST // ERROR', err instanceof Error ? err.message : String(err));
+      return null;
+    }
+  }
+
+  // autoBindVariablePool converts all matching JSON/schema fields across in-scope APIs to read from poolId.
+  // Owner: Liliana Roksanne Diaz Maldonado
+  // Modified: 2026-12-01
+  async function autoBindVariablePool(
+    poolId: string,
+    fieldNamesRaw: string,
+    applyActiveValue: boolean,
+    dryRun: boolean,
+  ): Promise<PoolAutoBindResult | null> {
+    if (!activeProject.value) return null;
+    const projId = activeProject.value.id;
+    try {
+      const res = await wailsBridge.autoBindVariablePool(projId, poolId, fieldNamesRaw, applyActiveValue, dryRun);
+      if (!dryRun) {
+        activeProject.value = res.project;
+        await refreshActiveProjectEntities(activeApi.value?.id, activeFlow.value?.id, activeStress.value?.id);
+        midiSound.play('success');
       }
       return res;
     } catch (err) {
@@ -1331,19 +1419,22 @@ export const useWorkspaceStore = defineStore('workspace', () => {
         stressSummaries.value = [];
         activeStress.value = null;
         executionHistory.value = [];
+        qaApiIssues.value = [];
         return;
       }
       const projId = activeProject.value.id;
-      const [apis, flows, stresses, hist] = await Promise.all([
+      const [apis, flows, stresses, hist, qaIssues] = await Promise.all([
         wailsBridge.listAPIs(projId),
         wailsBridge.listFlows(projId),
         wailsBridge.listStressProfiles(projId),
         wailsBridge.listExecutionHistory(projId, '', 60),
+        wailsBridge.getLatestQAAPIIssues(projId).catch(() => [] as QAAPIIssue[]),
       ]);
       apiSummaries.value = apis;
       flowSummaries.value = flows;
       stressSummaries.value = stresses;
       executionHistory.value = hist;
+      qaApiIssues.value = qaIssues;
 
       const rememberedApi = uiState.value.selectedApiByProject[projId];
       const targetApiId = keepApiId ?? activeApi.value?.id ?? rememberedApi;
@@ -1353,6 +1444,9 @@ export const useWorkspaceStore = defineStore('workspace', () => {
         activeApi.value = await wailsBridge.getAPI(projId, apis[0].id);
       } else {
         activeApi.value = null;
+      }
+      if (activeApi.value) {
+        await syncActivePoolsIntoApi(activeApi.value, 'open');
       }
 
       const rememberedFlow = uiState.value.selectedFlowByProject[projId];
@@ -1645,6 +1739,281 @@ export const useWorkspaceStore = defineStore('workspace', () => {
     }
   }
 
+  // Floating pool/flow sync alert banner (e.g. when opening/sending an API updates pool values or syncing a folder to QA Flow).
+  const poolSyncNotice = ref<{ kind: 'open' | 'send' | 'flow'; message: string } | null>(null);
+  let poolSyncTimer: ReturnType<typeof setTimeout> | null = null;
+
+  function showPoolSyncNotice(kind: 'open' | 'send' | 'flow', message: string): void {
+    poolSyncNotice.value = { kind, message };
+    if (poolSyncTimer) clearTimeout(poolSyncTimer);
+    poolSyncTimer = setTimeout(() => {
+      poolSyncNotice.value = null;
+      poolSyncTimer = null;
+    }, 4200);
+  }
+
+  function dismissPoolSyncNotice(): void {
+    poolSyncNotice.value = null;
+    if (poolSyncTimer) {
+      clearTimeout(poolSyncTimer);
+      poolSyncTimer = null;
+    }
+  }
+
+  function getDotPathVal(obj: Record<string, unknown>, dotPath: string): unknown {
+    const parts = dotPath.split('.').filter(Boolean);
+    let cur: unknown = obj;
+    for (const seg of parts) {
+      if (!cur || typeof cur !== 'object' || Array.isArray(cur)) return undefined;
+      cur = (cur as Record<string, unknown>)[seg];
+    }
+    return cur;
+  }
+
+  function setDotPathVal(obj: Record<string, unknown>, dotPath: string, value: unknown): void {
+    const parts = dotPath.split('.').filter(Boolean);
+    if (parts.length === 0) return;
+    let cur: Record<string, unknown> = obj;
+    for (let i = 0; i < parts.length - 1; i++) {
+      const seg = parts[i];
+      if (!cur[seg] || typeof cur[seg] !== 'object' || Array.isArray(cur[seg])) {
+        cur[seg] = {};
+      }
+      cur = cur[seg] as Record<string, unknown>;
+    }
+    cur[parts[parts.length - 1]] = value;
+  }
+
+  function coercePoolVal(fieldType: string, raw: string): unknown {
+    const ft = (fieldType || 'string').toLowerCase();
+    if (ft === 'integer' || ft === 'number') {
+      const num = Number(raw);
+      if (raw.trim() !== '' && !Number.isNaN(num)) return num;
+    }
+    if (ft === 'boolean') {
+      if (raw.toLowerCase() === 'true') return true;
+      if (raw.toLowerCase() === 'false') return false;
+    }
+    return raw;
+  }
+
+  // syncActivePoolsIntoApi applies active list values and freshly generated pool values into an API's rawBody & schema defaults.
+  // Owner: Liliana Roksanne Diaz Maldonado
+  // Modified: 2026-12-01
+  async function syncActivePoolsIntoApi(
+    api: APIDefinition | null,
+    mode: 'open' | 'send',
+    sentRequestBody?: string,
+  ): Promise<void> {
+    if (!api || !api.schema?.length) return;
+    const apiVariant = (api.variant ?? '').trim();
+
+    let bodyObj: Record<string, unknown> | null = null;
+    try {
+      const trimmed = (api.rawBody ?? '').trim();
+      const parsed = trimmed ? JSON.parse(trimmed) : {};
+      if (parsed && typeof parsed === 'object' && !Array.isArray(parsed)) {
+        bodyObj = parsed as Record<string, unknown>;
+      }
+    } catch {
+      bodyObj = null;
+    }
+
+    let sentObj: Record<string, unknown> | null = null;
+    if (sentRequestBody) {
+      try {
+        const parsed = JSON.parse(sentRequestBody);
+        if (parsed && typeof parsed === 'object' && !Array.isArray(parsed)) {
+          sentObj = parsed as Record<string, unknown>;
+        }
+      } catch {
+        sentObj = null;
+      }
+    }
+
+    const updatedSummary: string[] = [];
+    let bodyChanged = false;
+
+    for (const field of api.schema) {
+      if (field.advanced?.mode !== 'pool' || !field.path?.trim()) continue;
+      const pool = getPoolById(field.advanced.poolId);
+      if (!pool || pool.deletedAt) continue;
+      if ((pool.scope || 'global') === 'variant' && pool.variantId?.trim()) {
+        if (apiVariant !== pool.variantId.trim()) continue;
+      }
+
+      let nextStr = '';
+      if (mode === 'send' && sentObj) {
+        const sentVal = getDotPathVal(sentObj, field.path);
+        if (sentVal !== undefined && sentVal !== null) {
+          nextStr = String(sentVal);
+        }
+      }
+      if (!nextStr) {
+        if (pool.poolType === 'generator' && pool.generator?.mode && pool.generator.mode !== 'none') {
+          try {
+            nextStr = await wailsBridge.previewAdvancedFieldValue({
+              path: field.path,
+              label: field.label || field.path,
+              type: field.type || 'string',
+              required: Boolean(field.required),
+              defaultValue: field.defaultValue ?? '',
+              advanced: { ...pool.generator },
+            });
+          } catch {
+            nextStr = pool.activeValue || '';
+          }
+        } else {
+          nextStr = pool.activeValue || pool.values?.[0] || '';
+        }
+      }
+
+      if (!nextStr) continue;
+      const prevVal = bodyObj ? getDotPathVal(bodyObj, field.path) : undefined;
+      const nextTyped = coercePoolVal(field.type, nextStr);
+      if (bodyObj && String(prevVal ?? '') !== String(nextTyped)) {
+        setDotPathVal(bodyObj, field.path, nextTyped);
+        bodyChanged = true;
+      }
+      field.defaultValue = nextStr;
+      updatedSummary.push(`${field.path}=${nextStr}`);
+    }
+
+    if (bodyChanged && bodyObj) {
+      api.rawBody = JSON.stringify(bodyObj, null, 2);
+    }
+
+    if (updatedSummary.length > 0) {
+      const preview =
+        updatedSummary.slice(0, 3).join(' · ') +
+        (updatedSummary.length > 3 ? ` (+${updatedSummary.length - 3})` : '');
+      const prefix = mode === 'send' ? '⚡ Pools actualizados al enviar: ' : '🎱 Pools sincronizados al abrir: ';
+      showPoolSyncNotice(mode, prefix + preview);
+    }
+  }
+
+  // sendFolderToQaFlow creates or updates a QA Flow containing every API in folderName plus a top global Pool block with all active pools.
+  // Owner: Liliana Roksanne Diaz Maldonado
+  // Modified: 2026-12-01
+  async function sendFolderToQaFlow(folderName: string, folderApis: APISummary[]): Promise<void> {
+    if (!activeProject.value || !folderName.trim()) return;
+    const projId = activeProject.value.id;
+    const cleanFolder = folderName.trim();
+    if (folderApis.length === 0) return;
+
+    const effectiveVariant =
+      activeVariantId.value && activeVariantId.value !== '__general__'
+        ? activeVariantId.value
+        : (folderApis[0]?.variant ?? '').trim();
+
+    const activePools = availablePoolsForVariant(effectiveVariant);
+    const buildPoolEntry = (pool: VariablePool): PoolUpdateEntry => {
+      const isGen = pool.poolType === 'generator';
+      return {
+        id: 'pu-' + crypto.randomUUID(),
+        targetType: 'pool',
+        poolId: pool.id,
+        mode: isGen ? 'pool_generate' : 'fixed',
+        value: isGen ? '' : pool.activeValue || pool.values[0] || '',
+        seqPrefix: '',
+        seqStart: 1,
+        seqCurrent: 0,
+        seqDigits: 0,
+      };
+    };
+
+    try {
+      // Find an existing QA Flow for this folder name inside the same variant.
+      const lowerFolder = cleanFolder.toLowerCase();
+      const existingSummary = flowSummaries.value.find(
+        (f) => f.name.trim().toLowerCase() === lowerFolder && (f.variant ?? '').trim() === effectiveVariant,
+      );
+
+      let flow: FlowDefinition;
+      let addedApiCount = 0;
+      let addedPoolCount = 0;
+      let createdNew = false;
+
+      if (existingSummary) {
+        flow = await wailsBridge.getFlow(projId, existingSummary.id);
+      } else {
+        flow = await wailsBridge.createFlowInVariant(
+          projId,
+          cleanFolder,
+          `Flujo QA generado desde la carpeta "${cleanFolder}" (${folderApis.length} APIs)`,
+          effectiveVariant,
+        );
+        createdNew = true;
+      }
+
+      if (!flow.blocks) flow.blocks = [];
+
+      // Ensure Block #1 at the very top is a pool_update block holding all active pools.
+      if (activePools.length > 0) {
+        const firstBlk = flow.blocks[0];
+        if (firstBlk && firstBlk.type === 'pool_update') {
+          if (!firstBlk.poolUpdates) firstBlk.poolUpdates = [];
+          const existingPoolIds = new Set(
+            firstBlk.poolUpdates
+              .filter((e) => (e.targetType || 'pool') === 'pool' && e.poolId)
+              .map((e) => e.poolId),
+          );
+          for (const pool of activePools) {
+            if (!existingPoolIds.has(pool.id)) {
+              firstBlk.poolUpdates.push(buildPoolEntry(pool));
+              addedPoolCount++;
+            }
+          }
+        } else {
+          const topPoolBlock: FlowBlock = {
+            id: 'pool-' + crypto.randomUUID(),
+            type: 'pool_update',
+            label: 'Pools globales / iniciales',
+            enabled: true,
+            poolUpdates: activePools.map(buildPoolEntry),
+          };
+          flow.blocks.unshift(topPoolBlock);
+          addedPoolCount = activePools.length;
+        }
+      }
+
+      // Append any folder APIs not yet present in the flow (preserving user's existing blocks/conditions/extractors).
+      const existingApiIds = new Set(
+        flow.blocks.filter((b) => b.type === 'api' && b.apiId).map((b) => b.apiId),
+      );
+      for (const api of folderApis) {
+        if (existingApiIds.has(api.id)) continue;
+        flow.blocks.push({
+          id: 'blk-' + crypto.randomUUID(),
+          type: 'api',
+          label: api.name,
+          enabled: true,
+          apiId: api.id,
+          bodyOverrides: {},
+          headerOverrides: {},
+          queryOverrides: {},
+          extractors: [],
+        });
+        addedApiCount++;
+      }
+
+      const saved = await wailsBridge.saveFlow(flow);
+      flowSummaries.value = await wailsBridge.listFlows(projId);
+      activeFlow.value = saved;
+      uiState.value.selectedFlowByProject[projId] = saved.id;
+      await setActiveSection('flows');
+      midiSound.play('success');
+      showPoolSyncNotice(
+        'flow',
+        createdNew
+          ? `🔀 Flujo QA '${saved.name}' creado con ${addedPoolCount} pool(s) arriba y ${addedApiCount} API(s).`
+          : `🔀 Flujo QA '${saved.name}' actualizado (+${addedApiCount} API(s), +${addedPoolCount} pool(s)).`,
+      );
+    } catch (err) {
+      showError('LPOST // ERROR', err instanceof Error ? err.message : String(err));
+    }
+  }
+
   // selectApi saves any pending edits on the current API before lazily loading apiID.
   // Owner: Liliana Roksanne Diaz Maldonado
   // Modified: 2026-12-01
@@ -1656,7 +2025,9 @@ export const useWorkspaceStore = defineStore('workspace', () => {
     errorMessage.value = '';
     hydratingEntities = true;
     try {
-      activeApi.value = await wailsBridge.getAPI(activeProject.value.id, apiID);
+      const loaded = await wailsBridge.getAPI(activeProject.value.id, apiID);
+      await syncActivePoolsIntoApi(loaded, 'open');
+      activeApi.value = loaded;
       syncApiBaseline(activeApi.value);
       uiState.value.selectedApiByProject[activeProject.value.id] = apiID;
       await persistUIState();
@@ -2042,8 +2413,14 @@ export const useWorkspaceStore = defineStore('workspace', () => {
     errorMessage.value = '';
     midiSound.play('send');
     try {
+      const wasDirty = isApiDirty(activeApi.value.id);
       const rec = await wailsBridge.executeAPI(activeApi.value, '', '');
       lastRun.value = rec;
+      // Reflect freshly generated / active Pool values that were actually sent over HTTP back into the editor + toast alert.
+      await syncActivePoolsIntoApi(activeApi.value, 'send', rec.requestBody);
+      if (!wasDirty) {
+        syncApiBaseline(activeApi.value);
+      }
       executionHistory.value = await wailsBridge.listExecutionHistory(activeProject.value.id, '', 60);
       apiSummaries.value = await wailsBridge.listAPIs(activeProject.value.id);
       if (rec.error) {
@@ -2283,6 +2660,7 @@ export const useWorkspaceStore = defineStore('workspace', () => {
       if (activeProject.value?.id !== flow.projectId) return;
       lastFlowRun.value = res;
       flowSummaries.value = await wailsBridge.listFlows(flow.projectId);
+      qaApiIssues.value = await wailsBridge.getLatestQAAPIIssues(flow.projectId).catch(() => []);
       executionHistory.value = await wailsBridge.listExecutionHistory(flow.projectId, '', 60);
     } catch (err) {
       showError('LPOST // FLOW ERROR', err instanceof Error ? err.message : String(err));
@@ -2309,6 +2687,8 @@ export const useWorkspaceStore = defineStore('workspace', () => {
       const res = await wailsBridge.executeFlowBatchLive(flow, envOverride, baseURLOverride, requestId);
       if (activeProject.value?.id !== flow.projectId) return;
       lastFlowBatch.value = res;
+      flowSummaries.value = await wailsBridge.listFlows(flow.projectId);
+      qaApiIssues.value = await wailsBridge.getLatestQAAPIIssues(flow.projectId).catch(() => []);
       executionHistory.value = await wailsBridge.listExecutionHistory(flow.projectId, '', 60);
     } catch (err) {
       showError('LPOST // BATCH ERROR', err instanceof Error ? err.message : String(err));
@@ -2481,12 +2861,12 @@ export const useWorkspaceStore = defineStore('workspace', () => {
     return res;
   }
 
-  // exportActiveProject returns formatted lpost.project v1 JSON (including APIs and flows).
+  // exportActiveProject returns formatted lpost.project v1 JSON containing all configured project entities.
   // Owner: Liliana Roksanne Diaz Maldonado
   // Modified: 2026-12-01
-  async function exportActiveProject(): Promise<string> {
+  async function exportActiveProject(scrubSecrets = false): Promise<string> {
     if (!activeProject.value) return '';
-    return wailsBridge.exportProjectJSON(activeProject.value.id);
+    return wailsBridge.exportProjectJSONWithOptions(activeProject.value.id, scrubSecrets);
   }
 
   // exportActiveApi returns formatted lpost.api v1 JSON with optional secret scrubbing.
@@ -2530,6 +2910,25 @@ export const useWorkspaceStore = defineStore('workspace', () => {
     uiState.value.activeProjectId = res.projectId;
     await refreshTabHeaders();
     await refreshActiveProjectEntities();
+    await persistUIState();
+    return res;
+  }
+
+  // injectProjectIntoActive smart-merges a full solution JSON into the active project without deleting existing items.
+  // Owner: Liliana Roksanne Diaz Maldonado
+  // Modified: 2026-12-01
+  async function injectProjectIntoActive(rawJSON: string): Promise<ProjectMergeResult> {
+    if (!activeProject.value) {
+      throw new Error('Select or create a project before injecting a solution bundle');
+    }
+    errorMessage.value = '';
+    const keepApi = activeApi.value?.id;
+    const keepFlow = activeFlow.value?.id;
+    const keepStress = activeStress.value?.id;
+    const res = await wailsBridge.injectProjectJSON(activeProject.value.id, rawJSON);
+    activeProject.value = res.project;
+    await refreshTabHeaders();
+    await refreshActiveProjectEntities(keepApi, keepFlow, keepStress);
     await persistUIState();
     return res;
   }
@@ -2789,6 +3188,8 @@ export const useWorkspaceStore = defineStore('workspace', () => {
     saveAllPendingChanges,
     handleSaveShortcut,
     flowSummaries,
+    qaApiIssues,
+    qaApiIssuesById,
     activeFlow,
     lastFlowRun,
     liveFlow,
@@ -2868,11 +3269,20 @@ export const useWorkspaceStore = defineStore('workspace', () => {
     deleteVariant,
     reorderVariants,
     projectPools,
+    deletedProjectPools,
     availablePoolsForVariant,
     getPoolById,
     saveVariablePool,
     deleteVariablePool,
+    restoreVariablePool,
     propagateVariablePool,
+    autoBindVariablePool,
+    copiedFlowBlock,
+    copyFlowBlock,
+    reorderFlows,
+    poolSyncNotice,
+    dismissPoolSyncNotice,
+    sendFolderToQaFlow,
     copyApisToVariant,
     moveApisToVariant,
     copyApiDefinition,
@@ -2922,6 +3332,7 @@ export const useWorkspaceStore = defineStore('workspace', () => {
     exportActiveFlow,
     exportRunSnapshot,
     importProject,
+    injectProjectIntoActive,
     importApi,
     importFlow,
     importPostman,

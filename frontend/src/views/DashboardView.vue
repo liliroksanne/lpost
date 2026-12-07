@@ -5,6 +5,7 @@
 -->
 <script setup lang="ts">
 import ApiCombobox from '@/components/ApiCombobox.vue';
+import SectionGuideBanner from '@/components/SectionGuideBanner.vue';
 import { computed, onMounted, ref, watch } from 'vue';
 import { useWorkspaceStore } from '@/controllers/workspaceStore';
 import { useI18n } from '@/services/i18nService';
@@ -105,6 +106,7 @@ onMounted(() => {
 
 <template>
   <section class="dash-wrap">
+    <SectionGuideBanner section-key="dashboard" />
     <div class="dash-header lp-card">
       <span class="lp-section-header">{{ t('dash.title') }}</span>
       <div class="dash-controls">

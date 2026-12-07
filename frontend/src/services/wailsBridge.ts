@@ -22,19 +22,24 @@ import type {
   ExecutionRecord,
   FlowBatchRunResult,
   FlowDefinition,
+  FlowHistoryAnalytics,
   FlowImportResult,
   FlowRunResult,
+  FlowRunSummary,
   FlowProgress,
   FlowSummary,
   HTTPWireLog,
   ImportMode,
   ImportResult,
   LocaleInfo,
+  PoolAutoBindResult,
   PoolPropagationResult,
   PostmanImportResult,
   Project,
+  ProjectMergeResult,
   ProjectTabSummary,
   ProjectVariant,
+  QAAPIIssue,
   SchemaFieldDef,
   StressImportResult,
   StressMetricsTick,
@@ -65,7 +70,9 @@ interface WailsAppControllerBinding {
   RenameEnvironment(projectID: string, oldEnvID: string, newName: string, newBaseURL: string): Promise<Project>;
   DeleteEnvironment(projectID: string, envID: string): Promise<Project>;
   ExportProjectJSON(projectID: string): Promise<string>;
+  ExportProjectJSONWithOptions(projectID: string, scrubSecrets: boolean): Promise<string>;
   ImportProjectJSON(rawJSON: string, mode: string): Promise<ImportResult>;
+  InjectProjectJSON(targetProjectID: string, rawJSON: string): Promise<ProjectMergeResult>;
   ListAPIs(projectID: string): Promise<APISummary[]>;
   GetAPI(projectID: string, apiID: string): Promise<APIDefinition>;
   CreateAPI(projectID: string, name: string, folder: string, method: string, path: string): Promise<APIDefinition>;
@@ -111,6 +118,10 @@ interface WailsAppControllerBinding {
   ParseBatchScenarios(rawText: string): Promise<BatchScenarioRow[]>;
   ExportFlowJSON(projectID: string, flowID: string, includeAPIs: boolean): Promise<string>;
   ImportFlowJSON(projectID: string, rawJSON: string, mode: string): Promise<FlowImportResult>;
+  ListFlowRuns(projectID: string, flowID: string, limit: number): Promise<FlowRunSummary[]>;
+  GetFlowRun(projectID: string, runID: string): Promise<FlowRunResult>;
+  GetFlowAnalytics(projectID: string, flowID: string): Promise<FlowHistoryAnalytics>;
+  GetLatestQAAPIIssues(projectID: string): Promise<QAAPIIssue[]>;
   GenerateDBPrompt(req: DBPromptRequest): Promise<DBPromptResult>;
   PreviewAdvancedFieldValue(field: SchemaFieldDef): Promise<string>;
   CopySchemaFieldsToAPI(projectID: string, targetAPIID: string, fields: SchemaFieldDef[]): Promise<APIDefinition>;
@@ -124,6 +135,8 @@ interface WailsAppControllerBinding {
   ListStressRuns(project: string, profile: string, offset: number): Promise<StressRunSummary[]>;
   GetStressRun(project: string, run: string): Promise<StressRunResult>;
   ListStressExchanges(project: string, run: string, offset: number): Promise<StressExchange[]>;
+  ExportStressRunExcelBase64(projectID: string, runID: string): Promise<string>;
+  ExportStressResultExcelBase64(result: StressRunResult): Promise<string>;
   StopStressRun(): Promise<boolean>;
   ParseDevicePool(rawText: string): Promise<Record<string, string>[]>;
   ExportStressJSON(projectID: string, profileID: string): Promise<string>;
@@ -152,7 +165,17 @@ interface WailsAppControllerBinding {
   ReorderProjectVariants(projectID: string, orderedIDs: string[]): Promise<Project>;
   SaveVariablePool(projectID: string, pool: VariablePool): Promise<Project>;
   DeleteVariablePool(projectID: string, poolID: string): Promise<Project>;
+  RestoreVariablePool(projectID: string, poolID: string): Promise<Project>;
+  ReorderFlows(projectID: string, orderedIDs: string[]): Promise<FlowSummary[]>;
   PropagateVariablePool(projectID: string, poolID: string, activeValue: string): Promise<PoolPropagationResult>;
+  AutoBindVariablePool(
+    projectID: string,
+    poolID: string,
+    fieldNamesRaw: string,
+    applyActiveValue: boolean,
+    dryRun: boolean,
+  ): Promise<PoolAutoBindResult>;
+  ClearAuthTokenCache(): Promise<boolean>;
   DeleteExecutionHistoryByScope(projectID: string, apiID: string, variantID: string): Promise<void>;
   CreateAPIInVariant(
     projectID: string,
@@ -230,8 +253,12 @@ export const wailsBridge = {
   deleteEnvironment: (projectID: string, envID: string): Promise<Project> =>
     requireBinding().DeleteEnvironment(projectID, envID),
   exportProjectJSON: (projectID: string): Promise<string> => requireBinding().ExportProjectJSON(projectID),
+  exportProjectJSONWithOptions: (projectID: string, scrubSecrets: boolean): Promise<string> =>
+    requireBinding().ExportProjectJSONWithOptions(projectID, scrubSecrets),
   importProjectJSON: (rawJSON: string, mode: ImportMode): Promise<ImportResult> =>
     requireBinding().ImportProjectJSON(rawJSON, mode),
+  injectProjectJSON: (targetProjectID: string, rawJSON: string): Promise<ProjectMergeResult> =>
+    requireBinding().InjectProjectJSON(targetProjectID, rawJSON),
 
   listAPIs: (projectID: string): Promise<APISummary[]> => requireBinding().ListAPIs(projectID),
   getAPI: (projectID: string, apiID: string): Promise<APIDefinition> => requireBinding().GetAPI(projectID, apiID),
@@ -328,6 +355,18 @@ export const wailsBridge = {
   listStressRuns: (project: string, profile: string, offset = 0) => requireBinding().ListStressRuns(project, profile, offset),
   getStressRun: (project: string, run: string) => requireBinding().GetStressRun(project, run),
   listStressExchanges: (project: string, run: string, offset = 0) => requireBinding().ListStressExchanges(project, run, offset),
+  exportStressRunExcelBase64: (projectID: string, runID: string): Promise<string> =>
+    requireBinding().ExportStressRunExcelBase64(projectID, runID),
+  exportStressResultExcelBase64: (result: StressRunResult): Promise<string> =>
+    requireBinding().ExportStressResultExcelBase64(result),
+  listFlowRuns: (projectID: string, flowID = '', limit = 50): Promise<FlowRunSummary[]> =>
+    requireBinding().ListFlowRuns(projectID, flowID, limit),
+  getFlowRun: (projectID: string, runID: string): Promise<FlowRunResult> =>
+    requireBinding().GetFlowRun(projectID, runID),
+  getFlowAnalytics: (projectID: string, flowID = ''): Promise<FlowHistoryAnalytics> =>
+    requireBinding().GetFlowAnalytics(projectID, flowID),
+  getLatestQAAPIIssues: (projectID: string): Promise<QAAPIIssue[]> =>
+    requireBinding().GetLatestQAAPIIssues(projectID),
   executeStress: (profile: StressProfile): Promise<StressRunResult> => requireBinding().ExecuteStress(profile),
   stopStressRun: (): Promise<boolean> => requireBinding().StopStressRun(),
   parseDevicePool: (rawText: string): Promise<Record<string, string>[]> =>
@@ -401,8 +440,21 @@ export const wailsBridge = {
     requireBinding().SaveVariablePool(projectID, pool),
   deleteVariablePool: (projectID: string, poolID: string): Promise<Project> =>
     requireBinding().DeleteVariablePool(projectID, poolID),
+  restoreVariablePool: (projectID: string, poolID: string): Promise<Project> =>
+    requireBinding().RestoreVariablePool(projectID, poolID),
+  reorderFlows: (projectID: string, orderedIDs: string[]): Promise<FlowSummary[]> =>
+    requireBinding().ReorderFlows(projectID, orderedIDs),
   propagateVariablePool: (projectID: string, poolID: string, activeValue: string): Promise<PoolPropagationResult> =>
     requireBinding().PropagateVariablePool(projectID, poolID, activeValue),
+  autoBindVariablePool: (
+    projectID: string,
+    poolID: string,
+    fieldNamesRaw: string,
+    applyActiveValue: boolean,
+    dryRun: boolean,
+  ): Promise<PoolAutoBindResult> =>
+    requireBinding().AutoBindVariablePool(projectID, poolID, fieldNamesRaw, applyActiveValue, dryRun),
+  clearAuthTokenCache: (): Promise<boolean> => requireBinding().ClearAuthTokenCache(),
   deleteExecutionHistoryByScope: (projectID: string, apiID: string, variantID: string): Promise<void> =>
     requireBinding().DeleteExecutionHistoryByScope(projectID, apiID, variantID),
   createAPIInVariant: (

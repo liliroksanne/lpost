@@ -27,15 +27,15 @@ func NewFlowRepository(db *sql.DB) *FlowRepository {
 	return &FlowRepository{db: db}
 }
 
-// ListFlowSummaries returns lightweight workflow headers strictly for projectID.
+// ListFlowSummaries returns lightweight workflow headers strictly for projectID ordered by user sort_order then name.
 // Owner: Liliana Roksanne Diaz Maldonado
 // Modified: 2026-12-01
 func (r *FlowRepository) ListFlowSummaries(projectID string) ([]models.FlowSummary, error) {
 	rows, err := r.db.Query(`
-		SELECT id, project_id, variant, name, blocks_json, updated_at
+		SELECT id, project_id, variant, name, description, blocks_json, sort_order, updated_at
 		FROM flows
 		WHERE project_id = ? AND deleted_at IS NULL
-		ORDER BY name ASC
+		ORDER BY sort_order ASC, name ASC
 	`, projectID)
 	if err != nil {
 		return nil, fmt.Errorf("list flows for %q: %w", projectID, err)
@@ -46,7 +46,7 @@ func (r *FlowRepository) ListFlowSummaries(projectID string) ([]models.FlowSumma
 	for rows.Next() {
 		var s models.FlowSummary
 		var blocksJSON string
-		if err := rows.Scan(&s.ID, &s.ProjectID, &s.Variant, &s.Name, &blocksJSON, &s.UpdatedAt); err != nil {
+		if err := rows.Scan(&s.ID, &s.ProjectID, &s.Variant, &s.Name, &s.Description, &blocksJSON, &s.SortOrder, &s.UpdatedAt); err != nil {
 			return nil, fmt.Errorf("scan flow summary: %w", err)
 		}
 		var blocks []models.FlowBlock
@@ -54,7 +54,54 @@ func (r *FlowRepository) ListFlowSummaries(projectID string) ([]models.FlowSumma
 		s.BlockCount = len(blocks)
 		out = append(out, s)
 	}
-	return out, rows.Err()
+	if err := rows.Err(); err != nil {
+		return nil, err
+	}
+	r.attachLastRunToSummaries(projectID, out)
+	return out, nil
+}
+
+// NextFlowSortOrder computes the next sequential sort_order for a new workflow inside projectID.
+// Owner: Liliana Roksanne Diaz Maldonado
+// Modified: 2026-12-01
+func (r *FlowRepository) NextFlowSortOrder(projectID string) (int, error) {
+	var maxOrder sql.NullInt64
+	err := r.db.QueryRow(`
+		SELECT MAX(sort_order) FROM flows WHERE project_id = ? AND deleted_at IS NULL
+	`, projectID).Scan(&maxOrder)
+	if err != nil {
+		return 0, err
+	}
+	if !maxOrder.Valid {
+		return 0, nil
+	}
+	return int(maxOrder.Int64) + 1, nil
+}
+
+// ReorderFlows updates sort_order across active workflows in projectID matching orderedIDs.
+// Owner: Liliana Roksanne Diaz Maldonado
+// Modified: 2026-12-01
+func (r *FlowRepository) ReorderFlows(projectID string, orderedIDs []string) error {
+	tx, err := r.db.Begin()
+	if err != nil {
+		return err
+	}
+	defer func() { _ = tx.Rollback() }()
+
+	now := nowUTC()
+	for idx, id := range orderedIDs {
+		cleanID := strings.TrimSpace(id)
+		if cleanID == "" {
+			continue
+		}
+		if _, err := tx.Exec(`
+			UPDATE flows SET sort_order = ?, updated_at = ?, pending_sync = 1
+			WHERE project_id = ? AND id = ? AND deleted_at IS NULL
+		`, idx, now, projectID, cleanID); err != nil {
+			return fmt.Errorf("reorder flow %q: %w", cleanID, err)
+		}
+	}
+	return tx.Commit()
 }
 
 // ListAllFlows hydrates every active workflow inside projectID for full project bundle export.
@@ -81,7 +128,7 @@ func (r *FlowRepository) ListAllFlows(projectID string) ([]models.FlowDefinition
 // Modified: 2026-12-01
 func (r *FlowRepository) GetFlow(projectID, flowID string) (*models.FlowDefinition, error) {
 	row := r.db.QueryRow(`
-		SELECT id, project_id, variant, name, description, input_params_json, blocks_json, batch_scenarios_json,
+		SELECT id, project_id, variant, name, description, sort_order, input_params_json, blocks_json, batch_scenarios_json,
 		       created_at, updated_at, deleted_at, pending_sync
 		FROM flows
 		WHERE project_id = ? AND id = ? AND deleted_at IS NULL
@@ -93,7 +140,7 @@ func (r *FlowRepository) GetFlow(projectID, flowID string) (*models.FlowDefiniti
 	var pendingSync int
 
 	err := row.Scan(
-		&f.ID, &f.ProjectID, &f.Variant, &f.Name, &f.Description, &paramsJSON, &blocksJSON, &batchJSON,
+		&f.ID, &f.ProjectID, &f.Variant, &f.Name, &f.Description, &f.SortOrder, &paramsJSON, &blocksJSON, &batchJSON,
 		&f.CreatedAt, &f.UpdatedAt, &deletedAt, &pendingSync,
 	)
 	if errors.Is(err, sql.ErrNoRows) {
@@ -150,9 +197,9 @@ func (r *FlowRepository) UpsertFlow(f *models.FlowDefinition) error {
 
 	_, err := r.db.Exec(`
 		INSERT INTO flows (
-			project_id, id, variant, name, description, input_params_json, blocks_json, batch_scenarios_json,
+			project_id, id, variant, name, description, sort_order, input_params_json, blocks_json, batch_scenarios_json,
 			created_at, updated_at, deleted_at, pending_sync
-		) VALUES (?, ?, ?, ?, ?, ?, ?, ?, ?, ?, NULL, 1)
+		) VALUES (?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, NULL, 1)
 		ON CONFLICT(project_id, id) DO UPDATE SET
 			variant = excluded.variant,
 			name = excluded.name,
@@ -163,7 +210,7 @@ func (r *FlowRepository) UpsertFlow(f *models.FlowDefinition) error {
 			updated_at = excluded.updated_at,
 			deleted_at = NULL,
 			pending_sync = 1
-	`, f.ProjectID, f.ID, strings.TrimSpace(f.Variant), f.Name, f.Description,
+	`, f.ProjectID, f.ID, strings.TrimSpace(f.Variant), f.Name, f.Description, f.SortOrder,
 		mustMarshalJSON(f.InputParams, "[]"),
 		mustMarshalJSON(f.Blocks, "[]"),
 		mustMarshalJSON(f.BatchScenarios, "[]"),

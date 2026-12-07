@@ -43,15 +43,19 @@ type KeyValueItem struct {
 	Enabled bool   `json:"enabled"`
 }
 
-// SchemaFieldAdvanced configures dynamic generation (random, timestamp RRN, sequential, device model, device serial) or enum constraints.
+// SchemaFieldAdvanced configures dynamic generation (random, timestamp RRN, date, sequential, EMV TLV, JS script, device model/serial) or enum constraints.
 // Owner: Liliana Roksanne Diaz Maldonado
 // Modified: 2026-12-01
 type SchemaFieldAdvanced struct {
-	Mode           string   `json:"mode,omitempty"`   // none | random_numeric | random_alphanumeric | timestamp_rrn | sequential | enum | device_model | device_serial | pool
+	Mode           string   `json:"mode,omitempty"`   // none | random_numeric | random_alphanumeric | timestamp_rrn | date_formatted | sequential | enum | device_model | device_serial | emv_tlv | js_script | pool
 	PoolID         string   `json:"poolId,omitempty"` // linked VariablePool.ID when mode == "pool"
 	Length         int      `json:"length,omitempty"`
+	MinLength      int      `json:"minLength,omitempty"`
+	MaxLength      int      `json:"maxLength,omitempty"`
 	MaxDigits      int      `json:"maxDigits,omitempty"`
 	Prefix         string   `json:"prefix,omitempty"`
+	DateFormat     string   `json:"dateFormat,omitempty"` // e.g. YYYY-MM-DD, YYYYMMDD, YYYY-MM-DDTHH:mm:ssZ, YYMMDDHHmmss, UNIX, UNIX_MS
+	UseUTC         bool     `json:"useUtc,omitempty"`
 	SeqStart       int64    `json:"seqStart,omitempty"`
 	SeqCurrent     int64    `json:"seqCurrent,omitempty"`
 	AutoGenerate   bool     `json:"autoGenerate,omitempty"`
@@ -60,6 +64,14 @@ type SchemaFieldAdvanced struct {
 	IncludeHyphens bool     `json:"includeHyphens,omitempty"` // true -> XXXX-XXXX, false -> XXXXXXXX
 	GroupSize      int      `json:"groupSize,omitempty"`      // segment length when IncludeHyphens is true (default 4)
 	Charset        string   `json:"charset,omitempty"`        // alphanumeric | hex | numeric
+	// EMV TLV approved-sale generator parameters (mode == "emv_tlv").
+	EMVAmount   string `json:"emvAmount,omitempty"`   // e.g. "100.00" -> 9F02 BCD 000000010000
+	EMVCurrency string `json:"emvCurrency,omitempty"` // ISO 4217 numeric, default "0484" (MXN)
+	EMVCountry  string `json:"emvCountry,omitempty"`  // ISO 3166 numeric, default "0484" (MX)
+	EMVAID      string `json:"emvAid,omitempty"`      // Application Identifier hex, default "A0000000031010" (Visa)
+	EMVCVM      string `json:"emvCvm,omitempty"`      // Tag 9F34 CVM Results hex, default "420300"
+	// Programmable JavaScript generator source code (mode == "js_script").
+	Script string `json:"script,omitempty"`
 }
 
 // SchemaFieldDef drives Form View rendering, validation, dynamic generators, and enums from JSON Definition View.
@@ -112,6 +124,9 @@ type AuthConfig struct {
 	APIKeyName     string `json:"apiKeyName,omitempty"`
 	APIKeyValue    string `json:"apiKeyValue,omitempty"`
 	APIKeyLocation string `json:"apiKeyLocation,omitempty"` // header | query
+
+	// Optional explicit token cache lifetime in seconds (0 = auto-detect from expires_in / JWT exp, default 3600s / 1h).
+	TokenTTLSeconds int64 `json:"tokenTtlSeconds,omitempty"`
 }
 
 // AssertionRule defines an expected HTTP status or JSON response validation rule.

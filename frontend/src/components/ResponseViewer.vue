@@ -977,6 +977,15 @@ function formatBytes(n: number): string {
       >
         <span>{{ t('resp.tabHistory') }}</span> ({{ scopedHistory.length }})
       </button>
+      <button
+        type="button"
+        class="mode-tab lp-mono resp-find-trigger"
+        :title="t('find.panel') + ' (Ctrl+F)'"
+        :aria-label="t('find.panel')"
+        @click="responseFind?.show()"
+      >
+        🔍
+      </button>
     </div>
 
     <div v-if="extractorNotice" class="lp-badge lp-badge-success" role="status">{{ extractorNotice }}</div>
@@ -1603,6 +1612,11 @@ function formatBytes(n: number): string {
   background: var(--lp-accent);
   border-color: var(--lp-accent);
   color: #FFFFFF;
+}
+
+.resp-find-trigger {
+  margin-left: auto;
+  padding: 4px 7px;
 }
 
 .resp-body {

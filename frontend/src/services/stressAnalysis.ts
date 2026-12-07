@@ -36,7 +36,7 @@ export function analyzeStress(run: StressRunResult) {
 
   const floor = windows.length ? Math.min(...windows.map((window) => window.rate)) : 0;
   const ceiling = windows.length ? Math.max(...windows.map((window) => window.rate)) : 0;
-  const stable = run.targetType === 'api' && !run.cancelled && run.errorCount === 0 &&
+  const stable = (run.targetType === 'api' || run.targetType === 'flow') && !run.cancelled && run.errorCount === 0 &&
     !localPressure && cpu.length >= 3 && ram.length >= 3 && windows.length >= 5 && floor > 0 && floor >= ceiling * 0.8;
   return {
     peakCPU, peakRam, ramTotal, localPressure, remoteHTTP,

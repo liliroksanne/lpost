@@ -72,6 +72,15 @@ func (s *APIService) SetHTTPClient(client *http.Client) {
 	}
 }
 
+// ClearAuthTokenCache invalidates all cached OAuth2 and JWT tokens held by the underlying AuthService.
+// Owner: Liliana Roksanne Diaz Maldonado
+// Modified: 2026-12-01
+func (s *APIService) ClearAuthTokenCache() {
+	if s.authSvc != nil {
+		s.authSvc.ClearTokenCache()
+	}
+}
+
 // SetHTTPWireLogCallback registers a real-time listener receiving outbound HTTP wire details and server responses.
 // Owner: Liliana Roksanne Diaz Maldonado
 // Modified: 2026-12-01
@@ -483,8 +492,28 @@ func (s *APIService) executeDefinition(
 	ApplyVariablePools(api, project.Pools)
 
 	// Apply any schema-level auto-generated fields (random numeric, RRN timestamp, sequential) and persist seq counters.
+	// When running inside a QA flow (flowResponses != nil), never overwrite saved API body/overrides with temporary flow values.
 	if seqMutated := ApplyAdvancedFieldGenerators(api, false); seqMutated && api.ID != "" {
-		_ = s.apiRepo.UpsertAPI(api)
+		if flowResponses != nil {
+			if stored, gErr := s.apiRepo.GetAPI(project.ID, api.ID); gErr == nil && stored != nil {
+				seqByPath := make(map[string]int64, len(api.Schema))
+				for _, sf := range api.Schema {
+					if sf.Advanced != nil && strings.EqualFold(strings.TrimSpace(sf.Advanced.Mode), "sequential") {
+						seqByPath[sf.Path] = sf.Advanced.SeqCurrent
+					}
+				}
+				for i := range stored.Schema {
+					if stored.Schema[i].Advanced != nil {
+						if nextSeq, ok := seqByPath[stored.Schema[i].Path]; ok {
+							stored.Schema[i].Advanced.SeqCurrent = nextSeq
+						}
+					}
+				}
+				_ = s.apiRepo.UpsertAPI(stored)
+			}
+		} else {
+			_ = s.apiRepo.UpsertAPI(api)
+		}
 	}
 
 	resolvedEnvID, resolvedBaseURL, mergedVars := s.resolveRuntimeEnv(project, envOverride, baseURLOverride)
@@ -541,7 +570,8 @@ func (s *APIService) executeDefinition(
 
 	q := parsedURL.Query()
 	effectiveAuth := api.Auth
-	scopeKey := fmt.Sprintf("%s:%s:%s", project.ID, resolvedBaseURL, api.ID)
+	// Share token cache across APIs within the same project and environment base URL when credentials match.
+	scopeKey := fmt.Sprintf("%s:%s", project.ID, resolvedBaseURL)
 	apiAuthType := strings.ToLower(strings.TrimSpace(api.Auth.Type))
 	globalAuthType := strings.ToLower(strings.TrimSpace(project.GlobalAuth.Type))
 	if apiAuthType == "no_auth" {
@@ -551,9 +581,10 @@ func (s *APIService) executeDefinition(
 		effectiveAuth = project.GlobalAuth
 		scopeKey = fmt.Sprintf("%s:%s:__global__", project.ID, resolvedBaseURL)
 	}
-	if err := s.authSvc.ApplyAuth(effectiveAuth, scopeKey, mergedVars, reqHeaders, q); err != nil {
-		rec, rErr := s.recordFailedRun(project.ID, api, resolvedEnvID, resolvedBaseURL, targetURL, reqHeaders, "", err)
-		emitWire(buildWireLog(rec, effectiveAuth.Type, reqHeaders, "", []string{"Error al resolver autenticación (" + effectiveAuth.Type + "): " + err.Error()}))
+	authCacheKey, authFromCache, authWarnings, authErr := s.authSvc.ApplyAuthDetailed(effectiveAuth, scopeKey, mergedVars, reqHeaders, q)
+	if authErr != nil {
+		rec, rErr := s.recordFailedRun(project.ID, api, resolvedEnvID, resolvedBaseURL, targetURL, reqHeaders, "", authErr)
+		emitWire(buildWireLog(rec, effectiveAuth.Type, reqHeaders, "", []string{"Error al resolver autenticación (" + effectiveAuth.Type + "): " + authErr.Error()}))
 		return rec, rErr
 	}
 	parsedURL.RawQuery = q.Encode()
@@ -565,7 +596,7 @@ func (s *APIService) executeDefinition(
 	}
 
 	reqBody := strings.TrimPrefix(InterpolateTemplate(api.RawBody, mergedVars), "\uFEFF")
-	warnings := make([]string, 0, 4)
+	warnings := append([]string(nil), authWarnings...)
 
 	// Postman-parity default headers so JSON endpoints never fail due to missing or blank Content-Type / Accept.
 	trimmedBody := strings.TrimSpace(reqBody)
@@ -627,6 +658,48 @@ func (s *APIService) executeDefinition(
 		rec, rErr := s.recordFailedRun(project.ID, api, resolvedEnvID, resolvedBaseURL, finalURL, reqHeaders, reqBody, err)
 		emitWire(buildWireLog(rec, effectiveAuth.Type, reqHeaders, reqBody, warnings))
 		return rec, rErr
+	}
+
+	// If a cached token was rejected early with HTTP 401, invalidate it, refresh once, and retry transparently.
+	if resp.StatusCode == http.StatusUnauthorized && authFromCache && authCacheKey != "" {
+		_, _ = io.Copy(io.Discard, resp.Body)
+		_ = resp.Body.Close()
+
+		s.authSvc.InvalidateKey(authCacheKey)
+		retryQ := parsedURL.Query()
+		if _, _, retryWarn, retryAuthErr := s.authSvc.ApplyAuthDetailed(effectiveAuth, scopeKey, mergedVars, reqHeaders, retryQ); retryAuthErr == nil {
+			warnings = append(warnings, retryWarn...)
+			warnings = append(warnings, "Token en caché rechazado con HTTP 401; se renovó automáticamente y se reintentó la petición.")
+			parsedURL.RawQuery = retryQ.Encode()
+			finalURL = parsedURL.String()
+
+			var retryBody io.Reader
+			if len(bodyBytes) > 0 {
+				retryBody = bytes.NewReader(bodyBytes)
+			}
+			if retryReq, reqErr := http.NewRequest(method, finalURL, retryBody); reqErr == nil {
+				if customHost != "" {
+					retryReq.Host = customHost
+				}
+				if len(bodyBytes) > 0 {
+					retryReq.ContentLength = int64(len(bodyBytes))
+				}
+				for k, v := range reqHeaders {
+					if !strings.EqualFold(k, "Content-Length") {
+						retryReq.Header.Set(k, v)
+					}
+				}
+				started = time.Now()
+				retryResp, doErr := s.httpClient.Do(retryReq)
+				latency = time.Since(started).Milliseconds()
+				if doErr != nil {
+					rec, rErr := s.recordFailedRun(project.ID, api, resolvedEnvID, resolvedBaseURL, finalURL, reqHeaders, reqBody, doErr)
+					emitWire(buildWireLog(rec, effectiveAuth.Type, reqHeaders, reqBody, warnings))
+					return rec, rErr
+				}
+				resp = retryResp
+			}
+		}
 	}
 	defer resp.Body.Close()
 

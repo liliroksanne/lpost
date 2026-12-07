@@ -40,7 +40,8 @@ type StressProfile struct {
 	TotalIterations    int                 `json:"totalIterations"`    // used when mode == iterations
 	DurationSeconds    int                 `json:"durationSeconds"`    // used when mode == duration
 	AllocationStrategy string              `json:"allocationStrategy"` // round_robin | random | unique
-	DevicePool         []map[string]string `json:"devicePool"`         // dynamic dataset rows (e.g. deviceId, terminalId)
+	DevicePool         []map[string]string `json:"devicePool"`         // legacy dynamic dataset rows
+	PoolUpdates        []PoolUpdateEntry   `json:"poolUpdates"`        // per-VU isolated variable pool & flow variable propagation rules
 	CreatedAt          string              `json:"createdAt"`
 	UpdatedAt          string              `json:"updatedAt"`
 	DeletedAt          *string             `json:"deletedAt,omitempty"`

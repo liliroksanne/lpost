@@ -503,13 +503,22 @@ func (a *AppController) ExecuteFlowBatch(
 	return a.flowService.ExecuteBatch(saved.ProjectID, saved.ID, envOverride, baseURLOverride, saved.BatchScenarios)
 }
 
-// TestFlowBlock runs a single API block with the current draft variables and overrides.
-// It leaves the saved flow and its other blocks untouched.
+// TestFlowBlock runs a single API block with the current draft variables, overrides, and any preceding pool_update blocks.
+// It leaves the saved flow, saved APIs, and project pools untouched.
+// Owner: Liliana Roksanne Diaz Maldonado
+// Modified: 2026-12-01
 func (a *AppController) TestFlowBlock(flow models.FlowDefinition, blockID, envOverride, baseURLOverride string,
 	varOverrides map[string]string,
 ) (*models.FlowRunResult, error) {
+	precedingPools := make([]models.FlowBlock, 0)
 	for _, block := range flow.Blocks {
-		if block.ID != blockID || block.Type != "api" {
+		if block.ID != blockID {
+			if block.Enabled && block.Type == "pool_update" {
+				precedingPools = append(precedingPools, block)
+			}
+			continue
+		}
+		if block.Type != "api" {
 			continue
 		}
 		project, err := a.projectService.LoadProject(flow.ProjectID)
@@ -517,8 +526,19 @@ func (a *AppController) TestFlowBlock(flow models.FlowDefinition, blockID, envOv
 			return nil, err
 		}
 		block.Enabled = true
-		flow.Blocks = []models.FlowBlock{block}
-		return a.flowService.ExecuteFlowDefinition(project, &flow, envOverride, baseURLOverride, varOverrides, "")
+		flow.Blocks = append(precedingPools, block)
+		res, err := a.flowService.ExecuteFlowDefinition(project, &flow, envOverride, baseURLOverride, varOverrides, "")
+		if err != nil || res == nil {
+			return res, err
+		}
+		// Keep TestFlowBlock focused on the target API step so callers reading Steps[0] always see the tested API.
+		for _, st := range res.Steps {
+			if st.BlockID == blockID {
+				res.Steps = []models.FlowStepTrace{st}
+				break
+			}
+		}
+		return res, nil
 	}
 	return nil, fmt.Errorf("API block %q not found", blockID)
 }
@@ -665,6 +685,48 @@ func (a *AppController) ListStressExchanges(projectID, runID string, offset int)
 	return a.stressService.ListStressExchanges(projectID, runID, offset)
 }
 
+// ExportStressRunExcelBase64 exports a persisted stress run as a native .xlsx workbook (with embedded charts) encoded in base64.
+// Owner: Liliana Roksanne Diaz Maldonado
+// Modified: 2026-12-01
+func (a *AppController) ExportStressRunExcelBase64(projectID, runID string) (string, error) {
+	return a.stressService.ExportStressRunExcelBase64(projectID, runID)
+}
+
+// ExportStressResultExcelBase64 exports a StressRunResult as a native .xlsx workbook (with embedded charts) encoded in base64.
+// Owner: Liliana Roksanne Diaz Maldonado
+// Modified: 2026-12-01
+func (a *AppController) ExportStressResultExcelBase64(result models.StressRunResult) (string, error) {
+	return a.stressService.ExportStressResultExcelBase64(result)
+}
+
+// ListFlowRuns returns recent persisted QA workflow run summaries for projectID (optional flowID filter).
+// Owner: Liliana Roksanne Diaz Maldonado
+// Modified: 2026-12-01
+func (a *AppController) ListFlowRuns(projectID, flowID string, limit int) ([]models.FlowRunSummary, error) {
+	return a.flowService.ListFlowRuns(projectID, flowID, limit)
+}
+
+// GetFlowRun hydrates a complete persisted QA workflow run by runID.
+// Owner: Liliana Roksanne Diaz Maldonado
+// Modified: 2026-12-01
+func (a *AppController) GetFlowRun(projectID, runID string) (*models.FlowRunResult, error) {
+	return a.flowService.GetFlowRun(projectID, runID)
+}
+
+// GetFlowAnalytics returns QA workflow history KPIs and most-failing API rankings.
+// Owner: Liliana Roksanne Diaz Maldonado
+// Modified: 2026-12-01
+func (a *AppController) GetFlowAnalytics(projectID, flowID string) (*models.FlowHistoryAnalytics, error) {
+	return a.flowService.GetFlowAnalytics(projectID, flowID)
+}
+
+// GetLatestQAAPIIssues returns APIs that failed in the latest persisted QA run of any active flow in projectID.
+// Owner: Liliana Roksanne Diaz Maldonado
+// Modified: 2026-12-01
+func (a *AppController) GetLatestQAAPIIssues(projectID string) ([]models.QAAPIIssue, error) {
+	return a.flowService.GetLatestQAAPIIssues(projectID)
+}
+
 // StopStressRun cancels an in-progress stress test cleanly.
 // Owner: Liliana Roksanne Diaz Maldonado
 // Modified: 2026-12-01
@@ -700,11 +762,25 @@ func (a *AppController) ExportProjectJSON(projectID string) (string, error) {
 	return a.projectService.ExportProjectJSON(projectID)
 }
 
+// ExportProjectJSONWithOptions serializes a complete project/solution bundle into one JSON with optional secret scrubbing.
+// Owner: Liliana Roksanne Diaz Maldonado
+// Modified: 2026-12-01
+func (a *AppController) ExportProjectJSONWithOptions(projectID string, scrubSecrets bool) (string, error) {
+	return a.projectService.ExportProjectJSONWithOptions(projectID, scrubSecrets)
+}
+
 // ImportProjectJSON imports an lpost.project v1 bundle using either "upsert" (default) or "copy".
 // Owner: Liliana Roksanne Diaz Maldonado
 // Modified: 2026-12-01
 func (a *AppController) ImportProjectJSON(rawJSON, mode string) (*models.ImportResult, error) {
 	return a.projectService.ImportProjectJSON(rawJSON, models.ImportMode(mode))
+}
+
+// InjectProjectJSON smart-merges an lpost.project v1 solution bundle into targetProjectID without deleting existing teammate items.
+// Owner: Liliana Roksanne Diaz Maldonado
+// Modified: 2026-12-01
+func (a *AppController) InjectProjectJSON(targetProjectID, rawJSON string) (*models.ProjectMergeResult, error) {
+	return a.projectService.InjectProjectJSON(targetProjectID, rawJSON)
 }
 
 // WindowMinimize minimizes the frameless desktop window to the OS taskbar.
@@ -897,11 +973,25 @@ func (a *AppController) SaveVariablePool(projectID string, pool models.VariableP
 	return a.projectService.SaveVariablePool(projectID, pool)
 }
 
-// DeleteVariablePool removes a VariablePool from projectID.
+// DeleteVariablePool soft-deletes a VariablePool from projectID without breaking APIs or QA flows.
 // Owner: Liliana Roksanne Diaz Maldonado
 // Modified: 2026-12-01
 func (a *AppController) DeleteVariablePool(projectID, poolID string) (*models.Project, error) {
 	return a.projectService.DeleteVariablePool(projectID, poolID)
+}
+
+// RestoreVariablePool restores a soft-deleted VariablePool in projectID.
+// Owner: Liliana Roksanne Diaz Maldonado
+// Modified: 2026-12-01
+func (a *AppController) RestoreVariablePool(projectID, poolID string) (*models.Project, error) {
+	return a.projectService.RestoreVariablePool(projectID, poolID)
+}
+
+// ReorderFlows updates the display order of QA workflows in projectID.
+// Owner: Liliana Roksanne Diaz Maldonado
+// Modified: 2026-12-01
+func (a *AppController) ReorderFlows(projectID string, orderedIDs []string) ([]models.FlowSummary, error) {
+	return a.flowService.ReorderFlows(projectID, orderedIDs)
 }
 
 // PropagateVariablePool updates a VariablePool's active value and writes it across all consuming APIs.
@@ -909,6 +999,24 @@ func (a *AppController) DeleteVariablePool(projectID, poolID string) (*models.Pr
 // Modified: 2026-12-01
 func (a *AppController) PropagateVariablePool(projectID, poolID, activeValue string) (*models.PoolPropagationResult, error) {
 	return a.projectService.PropagateVariablePool(projectID, poolID, activeValue)
+}
+
+// AutoBindVariablePool converts all matching JSON/schema fields across in-scope APIs to read from poolID.
+// Owner: Liliana Roksanne Diaz Maldonado
+// Modified: 2026-12-01
+func (a *AppController) AutoBindVariablePool(projectID, poolID, fieldNamesRaw string, applyActiveValue, dryRun bool) (*models.PoolAutoBindResult, error) {
+	return a.projectService.AutoBindVariablePool(projectID, poolID, fieldNamesRaw, applyActiveValue, dryRun)
+}
+
+// ClearAuthTokenCache invalidates all cached OAuth2 and JWT tokens so the next request fetches a fresh token.
+// Owner: Liliana Roksanne Diaz Maldonado
+// Modified: 2026-12-01
+func (a *AppController) ClearAuthTokenCache() bool {
+	if a.apiService != nil {
+		a.apiService.ClearAuthTokenCache()
+		return true
+	}
+	return false
 }
 
 // DeleteExecutionHistoryByScope clears execution history strictly for one API or one Variant without affecting other variants.

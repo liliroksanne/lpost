@@ -5,7 +5,7 @@
 -->
 <script setup lang="ts">
 import { computed, nextTick, onBeforeUnmount, onMounted, ref, watch } from 'vue';
-import type { APIOrderItem, APISummary } from '@/models/workspace';
+import type { APIOrderItem, APISummary, QAAPIIssue } from '@/models/workspace';
 import { useWorkspaceStore } from '@/controllers/workspaceStore';
 import { useI18n } from '@/services/i18nService';
 import { midiSound } from '@/services/midiSoundService';
@@ -501,6 +501,76 @@ function closeContextMenu(): void {
   }
 }
 
+// QA Failure Diagnostic Pop-up state for failing APIs and folders containing failing APIs.
+const qaIssueModal = ref<{
+  open: boolean;
+  title: string;
+  subtitle: string;
+  issues: QAAPIIssue[];
+}>({
+  open: false,
+  title: '',
+  subtitle: '',
+  issues: [],
+});
+
+function getApiQaIssue(apiId: string): QAAPIIssue | undefined {
+  return store.qaApiIssuesById[apiId];
+}
+
+function getFolderQaIssues(items: APISummary[]): QAAPIIssue[] {
+  const out: QAAPIIssue[] = [];
+  for (const api of items) {
+    const issue = store.qaApiIssuesById[api.id];
+    if (issue) out.push(issue);
+  }
+  return out;
+}
+
+function openApiQaIssuePopup(api: APISummary): void {
+  const issue = getApiQaIssue(api.id);
+  if (!issue) return;
+  midiSound.play('click');
+  qaIssueModal.value = {
+    open: true,
+    title: api.name,
+    subtitle: `${api.method} ${api.path}`,
+    issues: [issue],
+  };
+}
+
+function openFolderQaIssuePopup(folder: string, items: APISummary[]): void {
+  const issues = getFolderQaIssues(items);
+  if (issues.length === 0) return;
+  midiSound.play('click');
+  qaIssueModal.value = {
+    open: true,
+    title: folder || t('sidebar.ungrouped'),
+    subtitle: t('qaIssue.folderSubtitle', { count: issues.length }),
+    issues,
+  };
+}
+
+function formatQaIssueDate(iso?: string): string {
+  if (!iso) return '—';
+  const d = new Date(iso);
+  return Number.isNaN(d.getTime()) ? iso : d.toLocaleString();
+}
+
+async function jumpToApiFromIssue(apiId: string): Promise<void> {
+  qaIssueModal.value.open = false;
+  if (!apiId) return;
+  await store.selectApi(apiId);
+  await store.setActiveSection('apis');
+}
+
+async function jumpToFlowFromIssue(flowId: string): Promise<void> {
+  qaIssueModal.value.open = false;
+  if (!flowId) return;
+  await store.selectFlow(flowId);
+  await store.setActiveSection('flows');
+}
+
 // ctxDeleteApi closes the context menu and prompts for API deletion confirmation.
 // Owner: Liliana Roksanne Diaz Maldonado
 // Modified: 2026-12-01
@@ -515,6 +585,16 @@ function ctxDeleteApi(api: APISummary): void {
 function ctxDeleteSelectedApis(): void {
   closeContextMenu();
   void confirmDeleteSelectedApis();
+}
+
+// ctxSendFolderToFlow creates or updates a QA Flow with all APIs in folder plus a top global Pool block.
+// Owner: Liliana Roksanne Diaz Maldonado
+// Modified: 2026-12-01
+function ctxSendFolderToFlow(folder: string): void {
+  closeContextMenu();
+  const group = groupedApis.value.find(([f]) => f === folder);
+  if (!group) return;
+  void store.sendFolderToQaFlow(folder, group[1]);
 }
 
 // ctxDeleteFolder closes the context menu and prompts for folder deletion confirmation.
@@ -996,7 +1076,28 @@ async function applyApiMove(sourceApiId: string, targetFolder: string, beforeApi
             </span>
           </span>
           <span class="folder-right">
+            <button
+              v-if="getFolderQaIssues(items).length > 0"
+              type="button"
+              class="qa-warn-btn folder-warn-btn lp-mono"
+              :title="t('qaIssue.folderBadgeTitle', { count: getFolderQaIssues(items).length })"
+              @click.stop="openFolderQaIssuePopup(folder, items)"
+              @mousedown.stop
+            >
+              ⚠️<span v-if="getFolderQaIssues(items).length > 1">{{ getFolderQaIssues(items).length }}</span>
+            </button>
             <span class="folder-count">{{ items.length }}</span>
+            <button
+              v-if="folder"
+              type="button"
+              class="folder-flow-btn"
+              :title="t('sidebar.sendFolderToFlowTitle')"
+              :aria-label="t('sidebar.sendFolderToFlow')"
+              @click.stop="store.sendFolderToQaFlow(folder, items)"
+              @mousedown.stop
+            >
+              🔀
+            </button>
             <button
               v-if="folder"
               type="button"
@@ -1074,6 +1175,17 @@ async function applyApiMove(sourceApiId: string, targetFolder: string, beforeApi
                   <div class="api-path lp-mono" :title="api.path">{{ api.path }}</div>
                 </template>
               </div>
+
+              <button
+                v-if="getApiQaIssue(api.id)"
+                type="button"
+                class="qa-warn-btn api-warn-btn"
+                :title="t('qaIssue.apiBadgeTitle')"
+                @click.stop="openApiQaIssuePopup(api)"
+                @mousedown.stop
+              >
+                ⚠️
+              </button>
 
               <button
                 type="button"
@@ -1206,6 +1318,9 @@ async function applyApiMove(sourceApiId: string, targetFolder: string, beforeApi
 
         <template v-else-if="ctxMenu.kind === 'folder'">
           <div class="ctx-head">📁 {{ ctxMenu.folder }}</div>
+          <button type="button" class="ctx-item" @click="ctxSendFolderToFlow(ctxMenu.folder)">
+            🔀 {{ t('sidebar.sendFolderToFlow') }}
+          </button>
           <button type="button" class="ctx-item" @click="startRenameFolder(ctxMenu.folder)">
             ✎ {{ t('sidebar.renameFolder') }}
           </button>
@@ -1266,6 +1381,80 @@ async function applyApiMove(sourceApiId: string, targetFolder: string, beforeApi
                   : t('sidebar.assignVariantActionMove')
               }}
               ({{ variantAssignModal.apiIds.length }})
+            </button>
+          </div>
+        </div>
+      </div>
+
+      <!-- QA Failure Diagnostic Pop-up (LPost config vs API provider vs Network) -->
+      <div
+        v-if="qaIssueModal.open"
+        class="lp-modal-backdrop"
+        @click.self="qaIssueModal.open = false"
+      >
+        <div class="lp-modal qa-issue-modal" role="dialog" aria-modal="true">
+          <div class="assign-var-head">
+            <div class="qa-issue-head-meta">
+              <span class="lp-section-header">⚠️ {{ t('qaIssue.modalTitle') }} · {{ qaIssueModal.title }}</span>
+              <span class="qa-issue-sub lp-mono">{{ qaIssueModal.subtitle }}</span>
+            </div>
+            <button type="button" class="lp-btn mini-btn" @click="qaIssueModal.open = false">✕</button>
+          </div>
+
+          <div class="qa-issue-list">
+            <div v-for="issue in qaIssueModal.issues" :key="issue.apiId + issue.runId" class="qa-issue-card lp-card-muted">
+              <div class="qa-issue-card-top">
+                <strong class="lp-mono">{{ issue.apiLabel }}</strong>
+                <span
+                  class="lp-badge lp-mono"
+                  :class="
+                    issue.source === 'provider'
+                      ? 'lp-badge-error'
+                      : issue.source === 'network'
+                        ? 'lp-badge-warning'
+                        : 'qa-badge-lpost'
+                  "
+                >
+                  {{ t(`qaIssue.source.${issue.source}`) }}
+                </span>
+                <span v-if="issue.httpStatus" class="lp-badge lp-mono">HTTP {{ issue.httpStatus }}</span>
+              </div>
+
+              <div class="qa-issue-meta lp-mono">
+                <span>{{ t('qaIssue.flowLabel') }}: <strong>{{ issue.flowName }}</strong></span>
+                <span>· {{ formatQaIssueDate(issue.executedAt) }}</span>
+              </div>
+
+              <div class="qa-issue-diag">
+                <div class="qa-diag-block">
+                  <span class="lp-label">{{ t('qaIssue.whatHappenedLabel') }}</span>
+                  <p class="qa-diag-txt">{{ t(`qaIssue.reason.${issue.reasonCode}.what`) }}</p>
+                </div>
+                <div class="qa-diag-block qa-diag-fix">
+                  <span class="lp-label">{{ t('qaIssue.howToFixLabel') }}</span>
+                  <p class="qa-diag-txt">{{ t(`qaIssue.reason.${issue.reasonCode}.fix`) }}</p>
+                </div>
+              </div>
+
+              <div v-if="issue.error" class="qa-issue-err lp-mono">
+                {{ t('qaIssue.rawErrorLabel') }}: {{ issue.error }}
+              </div>
+              <pre v-if="issue.responseSnippet" class="qa-issue-snippet lp-mono">{{ issue.responseSnippet }}</pre>
+
+              <div class="qa-issue-acts">
+                <button type="button" class="lp-btn mini-btn lp-btn-primary" @click="jumpToApiFromIssue(issue.apiId)">
+                  ⚡ {{ t('qaIssue.openApiBtn') }}
+                </button>
+                <button type="button" class="lp-btn mini-btn" @click="jumpToFlowFromIssue(issue.flowId)">
+                  🔀 {{ t('qaIssue.openFlowBtn') }}
+                </button>
+              </div>
+            </div>
+          </div>
+
+          <div class="assign-var-actions">
+            <button type="button" class="lp-btn mini-btn" @click="qaIssueModal.open = false">
+              {{ t('portability.close') }}
             </button>
           </div>
         </div>
@@ -1507,6 +1696,22 @@ async function applyApiMove(sourceApiId: string, targetFolder: string, beforeApi
   align-items: center;
   gap: 4px;
   flex-shrink: 0;
+}
+
+.folder-flow-btn {
+  border: none;
+  background: transparent;
+  color: var(--lp-text-muted);
+  cursor: pointer;
+  padding: 0 3px;
+  font-size: 11px;
+  line-height: 1;
+  border-radius: 4px;
+}
+
+.folder-flow-btn:hover {
+  background: var(--lp-accent-soft);
+  color: var(--lp-accent);
 }
 
 .folder-del-btn {
@@ -1856,5 +2061,140 @@ async function applyApiMove(sourceApiId: string, targetFolder: string, beforeApi
   background: rgba(214, 54, 92, 0.14);
   border-color: var(--lp-error);
   color: var(--lp-error);
+}
+
+.qa-warn-btn {
+  display: inline-flex;
+  align-items: center;
+  gap: 2px;
+  border: 1px solid color-mix(in srgb, var(--lp-warning, #d97706) 65%, var(--lp-border));
+  background: color-mix(in srgb, var(--lp-warning, #d97706) 16%, var(--lp-surface));
+  color: var(--lp-warning, #d97706);
+  border-radius: 999px;
+  padding: 1px 5px;
+  font-size: 10px;
+  font-weight: 800;
+  line-height: 1.2;
+  cursor: pointer;
+  flex-shrink: 0;
+}
+
+.qa-warn-btn:hover {
+  background: color-mix(in srgb, var(--lp-error) 20%, var(--lp-surface));
+  border-color: var(--lp-error);
+  transform: scale(1.06);
+}
+
+.api-warn-btn {
+  margin-right: 2px;
+}
+
+.qa-issue-modal {
+  max-width: 600px;
+  width: min(600px, calc(100vw - 28px));
+  max-height: 82vh;
+  display: flex;
+  flex-direction: column;
+  gap: 10px;
+}
+
+.qa-issue-head-meta {
+  display: flex;
+  flex-direction: column;
+  gap: 2px;
+  min-width: 0;
+}
+
+.qa-issue-sub {
+  font-size: 11px;
+  color: var(--lp-text-muted);
+}
+
+.qa-issue-list {
+  display: flex;
+  flex-direction: column;
+  gap: 10px;
+  overflow-y: auto;
+  max-height: 60vh;
+  padding-right: 2px;
+}
+
+.qa-issue-card {
+  display: flex;
+  flex-direction: column;
+  gap: 8px;
+  padding: 10px;
+  border: 1px solid color-mix(in srgb, var(--lp-error) 40%, var(--lp-border));
+}
+
+.qa-issue-card-top {
+  display: flex;
+  align-items: center;
+  gap: 6px;
+  flex-wrap: wrap;
+}
+
+.qa-badge-lpost {
+  border-color: var(--lp-accent);
+  background: var(--lp-accent-soft);
+  color: var(--lp-accent-hover);
+}
+
+.qa-issue-meta {
+  display: flex;
+  gap: 6px;
+  flex-wrap: wrap;
+  font-size: 11px;
+  color: var(--lp-text-muted);
+}
+
+.qa-issue-diag {
+  display: grid;
+  grid-template-columns: repeat(auto-fit, minmax(210px, 1fr));
+  gap: 8px;
+}
+
+.qa-diag-block {
+  padding: 7px 9px;
+  border-radius: var(--lp-radius-sm);
+  background: var(--lp-surface);
+  border: 1px solid var(--lp-border);
+}
+
+.qa-diag-fix {
+  border-left: 3px solid var(--lp-accent);
+}
+
+.qa-diag-txt {
+  margin: 3px 0 0;
+  font-size: 11.5px;
+  color: var(--lp-text);
+  line-height: 1.4;
+}
+
+.qa-issue-err {
+  font-size: 11px;
+  color: var(--lp-error);
+  font-weight: 700;
+  word-break: break-word;
+}
+
+.qa-issue-snippet {
+  margin: 0;
+  padding: 7px 8px;
+  border-radius: var(--lp-radius-sm);
+  background: var(--lp-canvas);
+  border: 1px solid var(--lp-border);
+  font-size: 10.5px;
+  max-height: 110px;
+  overflow: auto;
+  white-space: pre-wrap;
+  word-break: break-word;
+}
+
+.qa-issue-acts {
+  display: flex;
+  gap: 6px;
+  flex-wrap: wrap;
 }
 </style>

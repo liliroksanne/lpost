@@ -24,12 +24,28 @@ const { t } = useI18n();
 
 const availablePools = computed(() => store.availablePoolsForVariant(store.activeApi?.variant ?? ''));
 
+const dateFormatPresets = [
+  'YYYY-MM-DD',
+  'YYYYMMDD',
+  'YYYY-MM-DDTHH:mm:ssZ',
+  'YYYY-MM-DD HH:mm:ss',
+  'YYMMDDHHmmss',
+  'DD/MM/YYYY',
+  'HHmmss',
+  'UNIX',
+  'UNIX_MS',
+];
+
 const draft = reactive<SchemaFieldAdvanced>({
   mode: props.field.advanced?.mode || 'none',
   poolId: props.field.advanced?.poolId ?? '',
   length: props.field.advanced?.length ?? 12,
+  minLength: props.field.advanced?.minLength ?? props.field.advanced?.length ?? 12,
+  maxLength: props.field.advanced?.maxLength ?? props.field.advanced?.maxDigits ?? props.field.advanced?.length ?? 12,
   maxDigits: props.field.advanced?.maxDigits ?? 12,
   prefix: props.field.advanced?.prefix ?? '',
+  dateFormat: props.field.advanced?.dateFormat ?? 'YYYY-MM-DDTHH:mm:ssZ',
+  useUtc: props.field.advanced?.useUtc ?? false,
   seqStart: props.field.advanced?.seqStart ?? 1,
   seqCurrent: props.field.advanced?.seqCurrent ?? 0,
   autoGenerate: props.field.advanced?.autoGenerate ?? true,
@@ -86,12 +102,18 @@ async function runPreview(): Promise<void> {
 // Owner: Liliana Roksanne Diaz Maldonado
 // Modified: 2026-12-01
 function handleSave(): void {
+  const minL = Number(draft.minLength) || 0;
+  const maxL = Number(draft.maxLength) || 0;
   emit('save', {
     mode: draft.mode || 'none',
     poolId: draft.mode === 'pool' ? draft.poolId || '' : '',
-    length: Number(draft.length) || 12,
-    maxDigits: Number(draft.maxDigits) || 12,
+    length: maxL || Number(draft.length) || 12,
+    minLength: minL,
+    maxLength: maxL,
+    maxDigits: maxL || Number(draft.maxDigits) || 12,
     prefix: draft.prefix ?? '',
+    dateFormat: draft.dateFormat ?? 'YYYY-MM-DDTHH:mm:ssZ',
+    useUtc: Boolean(draft.useUtc),
     seqStart: Number(draft.seqStart) || 1,
     seqCurrent: Number(draft.seqCurrent) || 0,
     autoGenerate: Boolean(draft.autoGenerate),
@@ -123,6 +145,7 @@ function handleSave(): void {
             <option value="random_numeric">{{ t('adv.modeRandomNumeric') }}</option>
             <option value="random_alphanumeric">{{ t('adv.modeRandomAlpha') }}</option>
             <option value="timestamp_rrn">{{ t('adv.modeTimestampRrn') }}</option>
+            <option value="date_formatted">{{ t('adv.modeDateFormatted') }}</option>
             <option value="sequential">{{ t('adv.modeSequential') }}</option>
             <option value="device_model">{{ t('adv.modeDeviceModel') }}</option>
             <option value="device_serial">{{ t('adv.modeDeviceSerial') }}</option>
@@ -222,6 +245,39 @@ function handleSave(): void {
           </label>
         </template>
 
+        <!-- Formatted Date / Time Options -->
+        <template v-if="draft.mode === 'date_formatted'">
+          <div>
+            <label class="lp-label">{{ t('adv.dateFormatLabel') }}</label>
+            <input v-model="draft.dateFormat" class="lp-input lp-mono" placeholder="YYYY-MM-DDTHH:mm:ssZ" />
+          </div>
+          <div class="enum-chips">
+            <button
+              v-for="fmt in dateFormatPresets"
+              :key="fmt"
+              type="button"
+              class="lp-btn lp-mono"
+              :class="{ 'lp-btn-selected': draft.dateFormat === fmt }"
+              style="padding: 3px 7px; font-size: 10.5px;"
+              @click="draft.dateFormat = fmt"
+            >
+              {{ fmt }}
+            </button>
+          </div>
+          <div>
+            <label class="lp-label">{{ t('adv.prefixLabel') }}</label>
+            <input v-model="draft.prefix" class="lp-input" placeholder="Opcional" />
+          </div>
+          <label class="chk-row lp-mono">
+            <input v-model="draft.useUtc" type="checkbox" />
+            <span>{{ t('adv.useUtcLabel') }}</span>
+          </label>
+          <label class="chk-row lp-mono">
+            <input v-model="draft.autoGenerate" type="checkbox" />
+            <span>{{ t('adv.autoGenLabel') }}</span>
+          </label>
+        </template>
+
         <!-- Dynamic Generator Options -->
         <template
           v-if="
@@ -233,12 +289,12 @@ function handleSave(): void {
         >
           <div class="two-col">
             <div>
-              <label class="lp-label">{{ t('adv.lengthLabel') }}</label>
-              <input v-model.number="draft.length" type="number" min="1" max="64" class="lp-input" />
+              <label class="lp-label">{{ t('adv.minLengthLabel') }}</label>
+              <input v-model.number="draft.minLength" type="number" min="1" max="64" class="lp-input" />
             </div>
             <div>
-              <label class="lp-label">{{ t('adv.maxDigitsLabel') }}</label>
-              <input v-model.number="draft.maxDigits" type="number" min="1" max="64" class="lp-input" />
+              <label class="lp-label">{{ t('adv.maxLengthLabel') }}</label>
+              <input v-model.number="draft.maxLength" type="number" min="1" max="64" class="lp-input" />
             </div>
           </div>
 

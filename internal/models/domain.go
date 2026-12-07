@@ -111,18 +111,39 @@ type ProjectVariant struct {
 	UpdatedAt string `json:"updatedAt,omitempty"`
 }
 
-// VariablePool defines a reusable named pool of candidate values (e.g. Terminal Serial Numbers, Merchant IDs) that can be global to the project or local to a Variant, bound to schema fields, and propagated across all consuming APIs.
+// VariablePool defines a reusable named pool of candidate values (e.g. Terminal Serial Numbers, Merchant IDs) or generative rules (RRN, random, sequential, device serial) that can be global to the project or local to a Variant, bound to schema fields, and propagated across consuming APIs or QA Flows.
 // Owner: Liliana Roksanne Diaz Maldonado
 // Modified: 2026-12-01
 type VariablePool struct {
-	ID          string   `json:"id"`
-	Name        string   `json:"name"`
-	Scope       string   `json:"scope"`               // "global" | "variant"
-	VariantID   string   `json:"variantId,omitempty"` // non-empty when scope == "variant"
-	Values      []string `json:"values"`
-	ActiveValue string   `json:"activeValue"`
-	Description string   `json:"description,omitempty"`
-	UpdatedAt   string   `json:"updatedAt,omitempty"`
+	ID           string               `json:"id"`
+	Name         string               `json:"name"`
+	VariableName string               `json:"variableName,omitempty"` // JSON field name(s) used for bulk auto-binding (e.g. "terminalSerialNumber")
+	PoolType     string               `json:"poolType,omitempty"`     // "list" (default) | "generator"
+	Generator    *SchemaFieldAdvanced `json:"generator,omitempty"`    // generative rule when poolType == "generator"
+	Scope        string               `json:"scope"`                  // "global" | "variant"
+	VariantID    string               `json:"variantId,omitempty"`    // non-empty when scope == "variant"
+	Values       []string             `json:"values"`
+	ActiveValue  string               `json:"activeValue"`
+	Description  string               `json:"description,omitempty"`
+	UpdatedAt    string               `json:"updatedAt,omitempty"`
+	DeletedAt    *string              `json:"deletedAt,omitempty"`
+}
+
+// PoolUpdateEntry defines one downstream variable pool or flow-variable update rule used by QA Flow blocks and Stress Profiles.
+// Owner: Liliana Roksanne Diaz Maldonado
+// Modified: 2026-12-01
+type PoolUpdateEntry struct {
+	ID           string               `json:"id,omitempty"`
+	TargetType   string               `json:"targetType,omitempty"`   // "pool" (default) | "variable"
+	PoolID       string               `json:"poolId,omitempty"`       // target VariablePool ID when targetType == "pool"
+	VariableName string               `json:"variableName,omitempty"` // target flow variable name when targetType == "variable"
+	Mode         string               `json:"mode,omitempty"`         // fixed | pool_sequential | counter | pool_generate | random_numeric | random_alphanumeric | timestamp_rrn | device_serial | device_model
+	Value        string               `json:"value,omitempty"`        // literal or {{var}} template when mode == "fixed"
+	SeqPrefix    string               `json:"seqPrefix,omitempty"`
+	SeqStart     int64                `json:"seqStart,omitempty"`
+	SeqCurrent   int64                `json:"seqCurrent,omitempty"`
+	SeqDigits    int                  `json:"seqDigits,omitempty"`
+	Generator    *SchemaFieldAdvanced `json:"generator,omitempty"` // optional generator settings (length, prefix, charset, platform, etc.)
 }
 
 // PoolPropagationResult reports how many APIs were updated after propagating a VariablePool's active value.
@@ -134,6 +155,20 @@ type PoolPropagationResult struct {
 	UpdatedAPICount int      `json:"updatedApiCount"`
 	UpdatedAPIIDs   []string `json:"updatedApiIds"`
 	Project         Project  `json:"project"`
+}
+
+// PoolAutoBindResult reports all APIs and fields matched and bound to a VariablePool by variable/field name.
+// Owner: Liliana Roksanne Diaz Maldonado
+// Modified: 2026-12-01
+type PoolAutoBindResult struct {
+	PoolID            string   `json:"poolId"`
+	FieldNames        []string `json:"fieldNames"`
+	DryRun            bool     `json:"dryRun"`
+	MatchedAPICount   int      `json:"matchedApiCount"`
+	MatchedFieldCount int      `json:"matchedFieldCount"`
+	UpdatedAPIIDs     []string `json:"updatedApiIds"`
+	UpdatedAPINames   []string `json:"updatedApiNames"`
+	Project           Project  `json:"project"`
 }
 
 // Project represents a fully hydrated active project loaded lazily from SQLite.
@@ -209,6 +244,8 @@ const (
 	ImportModeUpsert ImportMode = "upsert"
 	// ImportModeCopy creates a new entity suffixed with -copy when name-ID collides.
 	ImportModeCopy ImportMode = "copy"
+	// ImportModeMerge injects bundle contents into the active project, replacing matching items and adding missing ones without deleting existing data.
+	ImportModeMerge ImportMode = "merge"
 )
 
 // ImportResult reports the outcome of a name-based JSON import operation.
@@ -218,6 +255,31 @@ type ImportResult struct {
 	Action    string  `json:"action"`
 	ProjectID string  `json:"projectId"`
 	Project   Project `json:"project"`
+}
+
+// ProjectMergeResult reports granular add/update counters when injecting a full solution bundle into an active project.
+// Owner: Liliana Roksanne Diaz Maldonado
+// Modified: 2026-12-01
+type ProjectMergeResult struct {
+	Action              string  `json:"action"`
+	ProjectID           string  `json:"projectId"`
+	ProjectName         string  `json:"projectName"`
+	EnvironmentsAdded   int     `json:"environmentsAdded"`
+	EnvironmentsUpdated int     `json:"environmentsUpdated"`
+	VariantsAdded       int     `json:"variantsAdded"`
+	VariantsUpdated     int     `json:"variantsUpdated"`
+	PoolsAdded          int     `json:"poolsAdded"`
+	PoolsUpdated        int     `json:"poolsUpdated"`
+	VariablesAdded      int     `json:"variablesAdded"`
+	VariablesUpdated    int     `json:"variablesUpdated"`
+	GlobalAuthUpdated   bool    `json:"globalAuthUpdated"`
+	APIsAdded           int     `json:"apisAdded"`
+	APIsUpdated         int     `json:"apisUpdated"`
+	FlowsAdded          int     `json:"flowsAdded"`
+	FlowsUpdated        int     `json:"flowsUpdated"`
+	StressAdded         int     `json:"stressAdded"`
+	StressUpdated       int     `json:"stressUpdated"`
+	Project             Project `json:"project"`
 }
 
 // LocalConfig stores AES-encrypted bootstrap settings for desktop and local server phases.
