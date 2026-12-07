@@ -64,6 +64,16 @@ func TestResponseReferencesReadLatestSourceInEnvironment(t *testing.T) {
 		t.Fatal("request should require a source response")
 	}
 	run(source)
+	project.CustomBaseURL = baseURL
+	preview, err := service.PreviewResponseBody(project, target.ID, target.RawBody)
+	if err != nil || preview != `{"message":"first","id":1}` || len(sent) != 0 {
+		t.Fatalf("preview = %q, error = %v, requests sent = %d", preview, err, len(sent))
+	}
+	project.CustomBaseURL = "https://other.invalid"
+	if _, err := service.PreviewResponseBody(project, target.ID, target.RawBody); err == nil {
+		t.Fatal("preview should require a response in the active environment")
+	}
+	project.CustomBaseURL = baseURL
 	run(target)
 	if _, err := service.ExecuteDefinition(project, target, "", "https://other.invalid"); err == nil {
 		t.Fatal("request should not reuse responses from another base URL")

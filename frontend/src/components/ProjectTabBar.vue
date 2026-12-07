@@ -136,9 +136,7 @@ async function openSettingsFromMenu(): Promise<void> {
           />
         </template>
         <template v-else>
-          <span class="tab-name lp-mono" @dblclick.stop="startRename(tab.id, tab.name)">
-            {{ tab.name }}
-          </span>
+          <span class="tab-name lp-mono" @dblclick.stop="startRename(tab.id, tab.name)">{{ tab.name }}</span>
           <button
             class="tab-icon-btn"
             :title="t('tabs.rename')"

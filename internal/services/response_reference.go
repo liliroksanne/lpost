@@ -17,7 +17,7 @@ var responseReference = regexp.MustCompile(`\{\{response:(_self|[a-z0-9-]+):([^{
 
 // resolveResponseReferences builds the request values from the latest source responses.
 // It works on a copy so saved templates retain their reference expressions.
-func (s *APIService) resolveResponseReferences(api *models.APIDefinition, envID, baseURL string) (*models.APIDefinition, error) {
+func (s *APIService) resolveResponseReferences(api *models.APIDefinition, envID, baseURL string, flowResponses map[string]string) (*models.APIDefinition, error) {
 	request := *api
 	request.Headers = slices.Clone(api.Headers)
 	request.QueryParams = slices.Clone(api.QueryParams)
@@ -44,10 +44,13 @@ func (s *APIService) resolveResponseReferences(api *models.APIDefinition, envID,
 		}
 		data, loaded := sources[source]
 		if !loaded {
-			body, err := s.apiRepo.LatestResponseBody(api.ProjectID, source, envID, baseURL)
-			if err != nil {
-				resolveErr = fmt.Errorf("response reference: run source API %q in this environment first: %w", source, err)
-				return nil
+			body, fromFlow := flowResponses[source]
+			if !fromFlow {
+				body, err = s.apiRepo.LatestResponseBody(api.ProjectID, source, envID, baseURL)
+				if err != nil {
+					resolveErr = fmt.Errorf("response reference: run source API %q in this environment first: %w", source, err)
+					return nil
+				}
 			}
 			if !json.Valid([]byte(body)) {
 				resolveErr = fmt.Errorf("response reference: latest response from API %q is not JSON", source)
@@ -88,7 +91,7 @@ func (s *APIService) resolveResponseReferences(api *models.APIDefinition, envID,
 	if method := strings.ToUpper(strings.TrimSpace(api.Method)); method != "GET" && method != "HEAD" && method != "" {
 		body := strings.TrimSpace(strings.TrimPrefix(api.RawBody, "\uFEFF"))
 		if strings.HasPrefix(body, "{") || strings.HasPrefix(body, "[") {
-			request.RawBody = replaceResponseJSON(api.RawBody, resolve)
+			request.RawBody = replaceResponseJSON(api.RawBody, func(ref string, _ bool) any { return resolve(ref) })
 		} else {
 			request.RawBody = replaceText(api.RawBody)
 		}
@@ -97,6 +100,17 @@ func (s *APIService) resolveResponseReferences(api *models.APIDefinition, envID,
 	request.Auth.Token = replaceText(api.Auth.Token)
 	request.Auth.APIKeyValue = replaceText(api.Auth.APIKeyValue)
 	return &request, resolveErr
+}
+
+// PreviewResponseBody resolves a draft using the local execution history.
+func (s *APIService) PreviewResponseBody(project *models.Project, apiID, rawBody string) (string, error) {
+	envID, baseURL, vars := s.resolveRuntimeEnv(project, "", "")
+	api := &models.APIDefinition{ProjectID: project.ID, ID: apiID, Method: "POST", RawBody: rawBody}
+	resolved, err := s.resolveResponseReferences(api, envID, baseURL, nil)
+	if err != nil {
+		return "", err
+	}
+	return strings.TrimPrefix(InterpolateTemplate(resolved.RawBody, vars), "\uFEFF"), nil
 }
 
 func lookupResponsePointer(data any, pointer string) (any, bool) {
@@ -129,7 +143,7 @@ func lookupResponsePointer(data any, pointer string) (any, bool) {
 }
 
 // Inside JSON strings, escape content; outside strings, insert a typed JSON value.
-func replaceResponseJSON(body string, resolve func(string) any) string {
+func replaceResponseJSON(body string, resolve func(string, bool) any) string {
 	var out bytes.Buffer
 	cursor := 0
 	quoted, escaped := false, false
@@ -146,7 +160,7 @@ func replaceResponseJSON(body string, resolve func(string) any) string {
 				quoted = !quoted
 			}
 		}
-		value := resolve(body[match[0]:match[1]])
+		value := resolve(body[match[0]:match[1]], quoted)
 		if quoted {
 			encoded, _ := json.Marshal(stringifyJSONValue(value))
 			out.Write(encoded[1 : len(encoded)-1])

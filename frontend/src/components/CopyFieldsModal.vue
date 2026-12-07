@@ -4,6 +4,7 @@
   Modified: 2026-12-01
 -->
 <script setup lang="ts">
+import ApiCombobox from '@/components/ApiCombobox.vue';
 import { computed, ref } from 'vue';
 import type { SchemaFieldDef } from '@/models/workspace';
 import { useWorkspaceStore } from '@/controllers/workspaceStore';
@@ -71,11 +72,7 @@ async function handleCopy(): Promise<void> {
       <div v-else class="form-stack">
         <div>
           <label class="lp-label">{{ t('copyFields.targetApiLabel') }}</label>
-          <select v-model="targetApiId" class="lp-select">
-            <option v-for="api in otherApis" :key="api.id" :value="api.id">
-              [{{ api.method }}] {{ api.name }} ({{ api.path }})
-            </option>
-          </select>
+          <ApiCombobox v-model="targetApiId" :apis="otherApis" :label="t('copyFields.targetApiLabel')" />
         </div>
 
         <div class="fields-box lp-card-muted">

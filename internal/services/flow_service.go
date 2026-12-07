@@ -245,6 +245,7 @@ func (s *FlowService) ExecuteFlowDefinition(
 	steps := make([]models.FlowStepTrace, 0, len(flow.Blocks))
 	lastHTTPStatus := 0
 	lastRespBody := ""
+	flowResponses := make(map[string]string)
 	flowSuccess := true
 	flowErr := ""
 
@@ -275,7 +276,7 @@ func (s *FlowService) ExecuteFlowDefinition(
 
 		switch strings.ToLower(strings.TrimSpace(blk.Type)) {
 		case "api":
-			step, rec, err := s.executeAPIBlock(project, blk, envOverride, baseURLOverride, vars)
+			step, rec, err := s.executeAPIBlock(project, blk, envOverride, baseURLOverride, vars, flowResponses)
 			steps = append(steps, step)
 			if err != nil {
 				flowSuccess = false
@@ -285,6 +286,7 @@ func (s *FlowService) ExecuteFlowDefinition(
 			}
 			lastHTTPStatus = rec.StatusCode
 			lastRespBody = rec.ResponseBody
+			flowResponses[rec.APIID] = rec.ResponseBody
 			vars["lastStatus"] = strconv.Itoa(lastHTTPStatus)
 			for k, v := range step.ExtractedVariables {
 				vars[k] = v
@@ -371,6 +373,7 @@ func (s *FlowService) executeAPIBlock(
 	envOverride string,
 	baseURLOverride string,
 	vars map[string]string,
+	flowResponses map[string]string,
 ) (models.FlowStepTrace, *models.ExecutionRecord, error) {
 	trace := models.FlowStepTrace{
 		BlockID:            blk.ID,
@@ -409,11 +412,11 @@ func (s *FlowService) executeAPIBlock(
 
 	interpolatedBody := InterpolateTemplate(execAPI.RawBody, vars)
 	if len(blk.BodyOverrides) > 0 {
-		interpolatedBody = applyJSONOverrides(interpolatedBody, blk.BodyOverrides, vars)
+		interpolatedBody = applyFlowBodyOverrides(interpolatedBody, blk.BodyOverrides, vars)
 	}
 	execAPI.RawBody = interpolatedBody
 
-	rec, err := s.apiSvc.ExecuteDefinition(project, &execAPI, envOverride, baseURLOverride)
+	rec, err := s.apiSvc.executeDefinition(project, &execAPI, envOverride, baseURLOverride, flowResponses)
 	if err != nil {
 		trace.Status = "failed"
 		trace.Error = err.Error()
@@ -834,6 +837,39 @@ func evaluateConditionOp(left, op, right string) bool {
 	default:
 		return false
 	}
+}
+
+// applyFlowBodyOverrides keeps bare response references intact while editing JSON.
+func applyFlowBodyOverrides(rawBody string, overrides, vars map[string]string) string {
+	if !responseReference.MatchString(rawBody) {
+		return applyJSONOverrides(rawBody, overrides, vars)
+	}
+
+	type placeholder struct {
+		token     string
+		reference string
+		quoted    bool
+	}
+	prefix := fmt.Sprintf("__lpost_response_%d_", atomic.AddUint64(&executionIDSeq, 1))
+	for strings.Contains(rawBody, prefix) {
+		prefix += "_"
+	}
+	references := make([]placeholder, 0)
+	editable := replaceResponseJSON(rawBody, func(ref string, quoted bool) any {
+		token := fmt.Sprintf("%s%d__", prefix, len(references))
+		references = append(references, placeholder{token, ref, quoted})
+		return token
+	})
+
+	updated := applyJSONOverrides(editable, overrides, vars)
+	for _, ref := range references {
+		if ref.quoted {
+			updated = strings.ReplaceAll(updated, ref.token, ref.reference)
+		} else {
+			updated = strings.ReplaceAll(updated, strconv.Quote(ref.token), ref.reference)
+		}
+	}
+	return updated
 }
 
 // applyJSONOverrides sets dot-path JSON fields in rawJSON using interpolated block override values.

@@ -350,6 +350,15 @@ func (a *AppController) ExecuteAPI(api models.APIDefinition, envOverride, baseUR
 	return a.apiService.ExecuteDefinition(proj, saved, envOverride, baseURLOverride)
 }
 
+// PreviewResponseBody resolves the draft body without sending a request.
+func (a *AppController) PreviewResponseBody(projectID, apiID, rawBody string) (string, error) {
+	project, err := a.projectService.LoadProject(projectID)
+	if err != nil {
+		return "", err
+	}
+	return a.apiService.PreviewResponseBody(project, apiID, rawBody)
+}
+
 // ListExecutionHistory returns recent execution runs for a project (optionally filtered by apiID).
 // Owner: Liliana Roksanne Diaz Maldonado
 // Modified: 2026-12-01

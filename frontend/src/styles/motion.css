@@ -29,19 +29,6 @@
   to { transform: translateY(0); }
 }
 
-.lp-section-motion {
-  animation: lp-fade-in var(--lp-motion-view) var(--lp-motion-ease);
-}
-
-@keyframes lp-tab-in {
-  from { opacity: 0.3; transform: translateY(var(--lp-motion-tab-distance)); }
-  to { opacity: 1; transform: translateY(0); }
-}
-
-.lp-tab-motion {
-  animation: lp-tab-in var(--lp-motion-tab) var(--lp-motion-ease);
-}
-
 .lp-modal-backdrop {
   animation: lp-fade-in var(--lp-motion-dialog) var(--lp-motion-ease);
 }
@@ -83,6 +70,37 @@
 
   :root :is(.boot-cursor, .term-cursor, .lpost-logo .cursor-blink) {
     animation: none;
+  }
+}
+
+
+::highlight(lp-section-decode) {
+  color: transparent;
+}
+
+.lp-section-decode {
+  position: fixed;
+  inset: 0;
+  z-index: 85;
+  pointer-events: none;
+  overflow: hidden;
+}
+
+.lp-section-decode > span {
+  position: absolute;
+  opacity: 0.8;
+  overflow: hidden;
+  text-align: center;
+  font-family: var(--lp-font-mono);
+}
+
+@media (prefers-reduced-motion: reduce) {
+  ::highlight(lp-section-decode) {
+    color: currentColor;
+  }
+
+  .lp-section-decode {
+    display: none;
   }
 }
 

@@ -4,6 +4,7 @@
   Modified: 2026-12-01
 -->
 <script setup lang="ts">
+import { filterApis } from '@/services/apiSearch';
 import { computed, onMounted, ref } from 'vue';
 import type { APIDefinition } from '@/models/workspace';
 import { useWorkspaceStore } from '@/controllers/workspaceStore';
@@ -18,6 +19,9 @@ const emit = defineEmits<{
 
 const store = useWorkspaceStore();
 const { t } = useI18n();
+const apiSearch = ref('');
+const matchingApis = computed(() => filterApis(availableApis.value, apiSearch.value,
+  (id) => store.getVariantById(id)?.name ?? id));
 
 const selectedApiIds = ref<string[]>([]);
 const scenarioGoal = ref('');
@@ -274,8 +278,11 @@ onMounted(() => {
             {{ allSelected ? t('flows.aiPromptClearAll') : t('dbPrompt.selectAll') }}
           </button>
         </div>
+        <input v-model="apiSearch" type="search" class="lp-input api-search"
+          :aria-label="t('apiSearch.placeholder')" :placeholder="t('apiSearch.placeholder')" />
         <div class="api-chips">
-          <label v-for="api in availableApis" :key="api.id" class="api-chip lp-mono">
+          <span v-if="apiSearch.trim() && !matchingApis.length" class="lp-mono" role="status">{{ t('apiSearch.empty') }}</span>
+          <label v-for="api in matchingApis" :key="api.id" class="api-chip lp-mono">
             <input v-model="selectedApiIds" type="checkbox" :value="api.id" />
             <span>[{{ api.method }}] {{ api.name }}</span>
           </label>
@@ -390,6 +397,10 @@ onMounted(() => {
   align-items: center;
   justify-content: space-between;
   gap: 8px;
+}
+
+.api-search {
+  margin: 6px 0;
 }
 
 .api-chips {

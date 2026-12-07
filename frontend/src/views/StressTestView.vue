@@ -4,6 +4,7 @@
   Modified: 2026-12-01
 -->
 <script setup lang="ts">
+import ApiCombobox from '@/components/ApiCombobox.vue';
 import { computed, ref } from 'vue';
 import type { StressProfileSummary } from '@/models/workspace';
 import { useWorkspaceStore } from '@/controllers/workspaceStore';
@@ -28,17 +29,9 @@ const effectiveStressVariant = computed<string>(() => {
   return '';
 });
 
-const variantScopedApis = computed(() => {
-  const v = effectiveStressVariant.value;
-  if (!v) return store.apiSummaries;
-  return store.apiSummaries.filter((a) => (a.variant ?? '').trim() === v);
-});
 
-const otherVariantApis = computed(() => {
-  const v = effectiveStressVariant.value;
-  if (!v) return [];
-  return store.apiSummaries.filter((a) => (a.variant ?? '').trim() !== v);
-});
+
+
 
 const variantScopedFlows = computed(() => {
   const v = effectiveStressVariant.value;
@@ -294,9 +287,8 @@ async function copyReportJSON(): Promise<void> {
             </div>
             <div>
               <label class="lp-label">{{ t('stress.targetSelectLabel') }}</label>
-              <select v-model="store.activeStress.targetId" class="lp-select">
+              <select v-if="store.activeStress.targetType === 'flow'" v-model="store.activeStress.targetId" class="lp-select">
                 <option value="">--</option>
-                <template v-if="store.activeStress.targetType === 'flow'">
                   <template v-if="effectiveStressVariant && otherVariantFlows.length > 0">
                     <optgroup
                       :label="
@@ -320,33 +312,16 @@ async function copyReportJSON(): Promise<void> {
                       {{ fl.name }} ({{ fl.id }})
                     </option>
                   </template>
-                </template>
-                <template v-else>
-                  <template v-if="effectiveStressVariant && otherVariantApis.length > 0">
-                    <optgroup
-                      :label="
-                        t('variants.activeVariantGroup', {
-                          name: store.getVariantById(effectiveStressVariant)?.name || effectiveStressVariant,
-                        })
-                      "
-                    >
-                      <option v-for="api in variantScopedApis" :key="api.id" :value="api.id">
-                        [{{ api.method }}] {{ api.name }} ({{ api.path }})
-                      </option>
-                    </optgroup>
-                    <optgroup :label="t('variants.otherVariantsGroup')">
-                      <option v-for="api in otherVariantApis" :key="api.id" :value="api.id">
-                        [{{ api.method }}] {{ api.name }}{{ api.variant ? ` · ${store.getVariantById(api.variant)?.name || api.variant}` : '' }} ({{ api.path }})
-                      </option>
-                    </optgroup>
-                  </template>
-                  <template v-else>
-                    <option v-for="api in variantScopedApis" :key="api.id" :value="api.id">
-                      [{{ api.method }}] {{ api.name }} ({{ api.path }})
-                    </option>
-                  </template>
-                </template>
+
               </select>
+              <ApiCombobox
+                v-else
+                v-model="store.activeStress.targetId"
+                :apis="store.apiSummaries"
+                :label="t('stress.targetSelectLabel')"
+                :empty-label="t('apiSearch.none')"
+                :primary-variant="effectiveStressVariant"
+              />
             </div>
           </div>
 

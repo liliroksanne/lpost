@@ -71,6 +71,7 @@ interface WailsAppControllerBinding {
   RenameAPI(projectID: string, oldID: string, newName: string): Promise<APIDefinition>;
   DeleteAPI(projectID: string, apiID: string): Promise<void>;
   ExecuteAPI(api: APIDefinition, envOverride: string, baseURLOverride: string): Promise<ExecutionRecord>;
+  PreviewResponseBody(projectID: string, apiID: string, rawBody: string): Promise<string>;
   ListExecutionHistory(projectID: string, apiID: string, limit: number): Promise<ExecutionRecord[]>;
   DeleteExecutionHistory(projectID: string, recordID: string): Promise<void>;
   ExportAPIJSON(projectID: string, apiID: string, scrubSecrets: boolean): Promise<string>;
@@ -232,6 +233,8 @@ export const wailsBridge = {
   deleteAPI: (projectID: string, apiID: string): Promise<void> => requireBinding().DeleteAPI(projectID, apiID),
   executeAPI: (api: APIDefinition, envOverride = '', baseURLOverride = ''): Promise<ExecutionRecord> =>
     requireBinding().ExecuteAPI(api, envOverride, baseURLOverride),
+  previewResponseBody: (projectID: string, apiID: string, rawBody: string): Promise<string> =>
+    requireBinding().PreviewResponseBody(projectID, apiID, rawBody),
   listExecutionHistory: (projectID: string, apiID = '', limit = 50): Promise<ExecutionRecord[]> =>
     requireBinding().ListExecutionHistory(projectID, apiID, limit),
   deleteExecutionHistory: (projectID: string, recordID = ''): Promise<void> =>

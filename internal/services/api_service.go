@@ -469,6 +469,12 @@ func (s *APIService) ExecuteDefinition(
 	envOverride string,
 	baseURLOverride string,
 ) (*models.ExecutionRecord, error) {
+	return s.executeDefinition(project, api, envOverride, baseURLOverride, nil)
+}
+
+func (s *APIService) executeDefinition(
+	project *models.Project, api *models.APIDefinition, envOverride, baseURLOverride string, flowResponses map[string]string,
+) (*models.ExecutionRecord, error) {
 	if project == nil || api == nil {
 		return nil, errors.New("project and api definition are required")
 	}
@@ -486,7 +492,7 @@ func (s *APIService) ExecuteDefinition(
 	if responseReference.MatchString(api.Path) || responseReference.MatchString(api.RawBody) ||
 		responseReference.MatchString(api.Auth.Token) || responseReference.MatchString(api.Auth.APIKeyValue) ||
 		hasResponseReference(api.Headers) || hasResponseReference(api.QueryParams) {
-		resolvedAPI, err := s.resolveResponseReferences(api, resolvedEnvID, resolvedBaseURL)
+		resolvedAPI, err := s.resolveResponseReferences(api, resolvedEnvID, resolvedBaseURL, flowResponses)
 		if err != nil {
 			return nil, err
 		}

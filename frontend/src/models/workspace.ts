@@ -230,6 +230,21 @@ export interface ExecutionRecord {
   executedAt: string;
 }
 
+export interface ExtractorDiagnostic {
+  kind: 'extractor';
+  id: string;
+  timestamp: string;
+  sourceApi: string;
+  sourcePath: string;
+  targetApi: string;
+  targetField: string;
+  location: string;
+  code: string;
+  message: string;
+}
+
+export type WorkspaceLog = HTTPWireLog | ExtractorDiagnostic;
+
 export interface HTTPWireLog {
   id: string;
   timestamp: string;

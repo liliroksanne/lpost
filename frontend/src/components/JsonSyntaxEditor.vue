@@ -11,6 +11,9 @@ const props = defineProps<{
   modelValue: string;
   placeholder?: string;
   searchQuery?: string;
+  extractorTarget?: boolean;
+  readOnly?: boolean;
+  markedValues?: { start: number; end: number; title?: string }[];
 }>();
 
 const emit = defineEmits<{
@@ -19,6 +22,19 @@ const emit = defineEmits<{
 
 const preRef = ref<HTMLPreElement | null>(null);
 const textareaRef = ref<HTMLTextAreaElement | null>(null);
+const hoverSource = ref('');
+
+function showSourceUnderPointer(event: PointerEvent): void {
+  let title = '';
+  for (const span of preRef.value?.querySelectorAll<HTMLElement>('.syn-extracted') ?? []) {
+    if (Array.from(span.getClientRects()).some((box) =>
+      event.clientX >= box.left && event.clientX <= box.right && event.clientY >= box.top && event.clientY <= box.bottom)) {
+      title = span.title;
+      break;
+    }
+  }
+  hoverSource.value = title;
+}
 
 // escapeHtml escapes special characters to match highlighted HTML text segments safely.
 // Owner: Liliana Roksanne Diaz Maldonado
@@ -55,8 +71,18 @@ function applySearchHighlight(html: string, query: string): string {
 
 const highlighted = computed(() => {
   const src = props.modelValue || '';
-  const baseHtml = highlightJsonHtml(src) + (src.endsWith('\n') ? ' ' : '');
-  return applySearchHighlight(baseHtml, props.searchQuery || '');
+  let cursor = 0;
+  let html = '';
+  const marks = [...(props.markedValues ?? [])].sort((a, b) => a.start - b.start);
+  for (const mark of marks) {
+    if (mark.start < cursor) continue;
+    html += highlightJsonHtml(src.slice(cursor, mark.start));
+    html += '<span class="syn-extracted" title="' + escapeHtml(mark.title ?? '') + '">' +
+      highlightJsonHtml(src.slice(mark.start, mark.end)) + '</span>';
+    cursor = mark.end;
+  }
+  html += highlightJsonHtml(src.slice(cursor)) + (src.endsWith('\n') ? ' ' : '');
+  return applySearchHighlight(html, props.searchQuery || '');
 });
 
 // scrollToRange scrolls the Raw JSON editor smoothly to the target character offset and highlights the selection.
@@ -106,6 +132,7 @@ function onInput(event: Event): void {
     <pre
       ref="preRef"
       class="syn-backdrop lp-mono"
+      :data-matrix-json="extractorTarget ? 'request' : undefined"
       aria-hidden="true"
       v-html="highlighted"
     />
@@ -113,16 +140,27 @@ function onInput(event: Event): void {
       ref="textareaRef"
       :value="modelValue"
       class="syn-textarea lp-mono"
+      :data-extractor-field="extractorTarget ? 'body' : undefined"
       :placeholder="placeholder"
+      :readonly="readOnly"
       spellcheck="false"
       autocomplete="off"
       @input="onInput"
       @scroll="syncScroll"
+      :title="hoverSource || undefined"
+      @pointermove="showSourceUnderPointer"
+      @pointerleave="hoverSource = ''"
     />
   </div>
 </template>
 
 <style scoped>
+.syn-backdrop :deep(.syn-extracted),
+.syn-backdrop :deep(.syn-extracted span) {
+  background: var(--lp-success-soft);
+  color: var(--lp-success);
+}
+
 .syn-editor-wrap {
   position: relative;
   width: 100%;

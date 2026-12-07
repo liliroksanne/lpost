@@ -4,7 +4,8 @@
   Modified: 2026-12-01
 -->
 <script setup lang="ts">
-import { computed, onBeforeUnmount, onMounted, ref } from 'vue';
+import { decodeSectionText, snapshotMatrixText } from '@/services/sectionDecode';
+import { computed, onBeforeUnmount, onMounted, nextTick, ref, watch } from 'vue';
 import { useWorkspaceStore } from '@/controllers/workspaceStore';
 import { useI18n } from '@/services/i18nService';
 import { wailsBridge } from '@/services/wailsBridge';
@@ -36,6 +37,47 @@ const { t } = useI18n();
 const isMaximized = ref(false);
 const booting = ref(true);
 const bootStep = ref(1);
+const workspaceRef = ref<HTMLElement | null>(null);
+
+watch(
+  () => ({
+    project: store.activeProject?.id,
+    settings: store.showSettingsTab,
+    section: store.uiState.activeSection,
+    variant: store.activeVariantId,
+    api: store.activeApi?.id,
+    flow: store.activeFlow?.id,
+    stress: store.activeStress?.id,
+    requestTab: store.uiState.requestTab,
+    responseTab: store.uiState.responseTab,
+  }),
+  async (current, previous, onCleanup) => {
+    const before = workspaceRef.value;
+    if (booting.value || !before || window.matchMedia('(prefers-reduced-motion: reduce)').matches) return;
+
+    const apiChange = current.project === previous.project && !current.settings && !previous.settings &&
+      current.section === 'apis' && previous.section === 'apis' && current.api !== previous.api;
+    const oldText = snapshotMatrixText(before);
+    let currentNavigation = true;
+    let stop: (() => void) | undefined;
+    onCleanup(() => {
+      currentNavigation = false;
+      stop?.();
+    });
+
+    await nextTick();
+    const workspace = workspaceRef.value;
+    if (!currentNavigation || !workspace) return;
+
+    const sameApiSection = current.project === previous.project && !current.settings && !previous.settings &&
+      current.section === 'apis' && previous.section === 'apis' && !apiChange && current.variant === previous.variant;
+    const onePane = sameApiSection && current.requestTab !== previous.requestTab
+      ? '.editor-body'
+      : sameApiSection && current.responseTab !== previous.responseTab ? '.resp-body' : '';
+    const pane = onePane ? workspace.querySelector<HTMLElement>(onePane) : workspace;
+    if (pane) stop = decodeSectionText(pane, oldText, apiChange ? 'json' : 'all');
+  },
+);
 
 // Interactive draggable panel splitter state (Sidebar <-> RequestEditor <-> ResponseViewer).
 const workbenchRef = ref<HTMLElement | null>(null);
@@ -154,10 +196,33 @@ function isTypingTarget(target: EventTarget | null): boolean {
 // onGlobalKeyDown intercepts Ctrl+S / Cmd+S (save with multi-API prompt) and Ctrl+Z / Cmd+Z (per-section Undo).
 // Owner: Liliana Roksanne Diaz Maldonado
 // Modified: 2026-12-01
+let lastFindPanel = 'request';
+
+function rememberFindPanel(event: PointerEvent): void {
+  const element = event.target;
+  if (!(element instanceof Element)) return;
+  const panel = element.closest<HTMLElement>('[data-find-panel]')?.dataset.findPanel;
+  if (panel) lastFindPanel = panel;
+}
+
 function onGlobalKeyDown(event: KeyboardEvent): void {
   const mod = event.ctrlKey || event.metaKey;
   if (!mod) return;
   const key = event.key.toLowerCase();
+  if (key === 'f' && !event.altKey && !event.shiftKey && !store.dialog.open && !document.querySelector('.lp-modal-backdrop')) {
+    const workspace = workspaceRef.value;
+    if (!workspace) return;
+    const focused = document.activeElement?.closest<HTMLElement>('[data-find-panel]');
+    const panel = focused && workspace.contains(focused)
+      ? focused
+      : workspace.querySelector<HTMLElement>(`[data-find-panel="${lastFindPanel}"]`) ??
+        workspace.querySelector<HTMLElement>('[data-find-panel]');
+    if (panel) {
+      event.preventDefault();
+      panel.dispatchEvent(new Event('find-panel'));
+    }
+    return;
+  }
   if (key === 's') {
     event.preventDefault();
     void store.handleSaveShortcut(
@@ -290,8 +355,8 @@ onBeforeUnmount(() => {
     <!-- Single Unified Project Bar (includes pinned ⚙ Settings/License tab + compact ☰ expandable menu) -->
     <ProjectTabBar />
 
-    <main class="workspace-main">
-      <SettingsHubView v-if="store.showSettingsTab" class="lp-section-motion" />
+    <main ref="workspaceRef" class="workspace-main" @pointerdown.capture="rememberFindPanel">
+      <SettingsHubView v-if="store.showSettingsTab" />
 
       <template v-else-if="store.activeProject">
         <!-- Prominent, left-aligned, vertically centered Project Section Tabs -->
@@ -379,7 +444,7 @@ onBeforeUnmount(() => {
         <div
           v-if="store.uiState.activeSection === 'apis'"
           ref="workbenchRef"
-          class="workbench-grid lp-section-motion"
+          class="workbench-grid"
           :key="store.activeProject.id"
           :class="{
             'sidebar-collapsed': store.sidebarCollapsed,
@@ -408,13 +473,13 @@ onBeforeUnmount(() => {
           <ResponseViewer v-if="!store.editorExpanded" />
         </div>
 
-        <DashboardView :key="store.activeProject.id" class="lp-section-motion" v-else-if="store.uiState.activeSection === 'dashboard'" />
+        <DashboardView :key="store.activeProject.id" v-else-if="store.uiState.activeSection === 'dashboard'" />
 
-        <FlowBuilderView :key="store.activeProject.id" class="lp-section-motion" v-else-if="store.uiState.activeSection === 'flows'" />
+        <FlowBuilderView :key="store.activeProject.id" v-else-if="store.uiState.activeSection === 'flows'" />
 
-        <StressTestView :key="store.activeProject.id" class="lp-section-motion" v-else-if="store.uiState.activeSection === 'stress'" />
+        <StressTestView :key="store.activeProject.id" v-else-if="store.uiState.activeSection === 'stress'" />
 
-        <DbPromptView :key="store.activeProject.id" class="lp-section-motion" v-else />
+        <DbPromptView :key="store.activeProject.id" v-else />
       </template>
 
       <section v-else class="lp-card empty-state">

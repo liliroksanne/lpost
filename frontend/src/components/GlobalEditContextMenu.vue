@@ -5,10 +5,14 @@
 -->
 <script setup lang="ts">
 import { onBeforeUnmount, onMounted, ref } from 'vue';
+import { useWorkspaceStore } from '@/controllers/workspaceStore';
+import { pinCandidate, requestPin, type RequestPin } from '@/services/requestPin';
 import { useI18n } from '@/services/i18nService';
 import { midiSound } from '@/services/midiSoundService';
 
 const { t } = useI18n();
+const store = useWorkspaceStore();
+const availablePin = ref<RequestPin | null>(null);
 
 type EditableEl = HTMLInputElement | HTMLTextAreaElement;
 
@@ -91,7 +95,10 @@ function onContextMenu(event: MouseEvent): void {
     savedEnd = end;
     savedWindowText = '';
 
-    const { x, y } = clampPos(event.clientX, event.clientY, 215, 250);
+    availablePin.value = store.activeApi && !el.readOnly
+      ? pinCandidate(store.activeApi, el, start, end)
+      : null;
+    const { x, y } = clampPos(event.clientX, event.clientY, 255, availablePin.value ? 286 : 250);
     midiSound.play('click');
     menu.value = {
       open: true,
@@ -124,6 +131,11 @@ function onContextMenu(event: MouseEvent): void {
     return;
   }
 
+  closeMenu();
+}
+
+function setRequestPin(): void {
+  requestPin.value = availablePin.value;
   closeMenu();
 }
 
@@ -281,6 +293,12 @@ onBeforeUnmount(() => {
       @contextmenu.prevent
     >
       <template v-if="menu.mode === 'editable'">
+        <template v-if="availablePin">
+          <button type="button" class="ctx-item edit-row" @click="setRequestPin">
+            <span>📌 {{ t('extract.pinAction') }}</span>
+          </button>
+          <div class="ctx-sep" />
+        </template>
         <button type="button" class="ctx-item edit-row" :disabled="menu.readOnly" @click="doUndo">
           <span>↶ {{ t('editMenu.undo') }}</span>
           <span class="edit-kbd">Ctrl+Z</span>

@@ -4,6 +4,10 @@
   Modified: 2026-12-01
 -->
 <script setup lang="ts">
+import { applyRequestPin, pinLocation, requestPin, responseReference } from '@/services/requestPin';
+import { readTicketValue, ticketPathParts } from '@/services/ticketPath';
+import PanelFind from '@/components/PanelFind.vue';
+import ApiCombobox from '@/components/ApiCombobox.vue';
 import { computed, nextTick, ref, watch } from 'vue';
 import type {
   ExecutionRecord,
@@ -27,6 +31,8 @@ const activeTab = computed<ResponseViewerTab>({
   },
 });
 
+const responseFind = ref<InstanceType<typeof PanelFind> | null>(null);
+const responseFindTarget = ref<HTMLElement | null>(null);
 const copiedNotice = ref(false);
 const copiedTicketNotice = ref(false);
 const restoredNotice = ref(false);
@@ -35,6 +41,13 @@ const restoredNotice = ref(false);
 const ticketMode = ref<'view' | 'design'>('view');
 const ticketSearch = ref('');
 const showTicketModal = ref(false);
+const ticketSelection = ref<{ index: number; added: boolean } | null>(null);
+const highlightedTicketRow = ref<number | null>(null);
+const ticketDesignerRef = ref<HTMLElement | null>(null);
+watch(() => [store.activeApi?.projectId, store.activeApi?.id], () => {
+  ticketSelection.value = null;
+  highlightedTicketRow.value = null;
+});
 const collapsedSections = ref<Record<string, boolean>>({});
 
 const ticketColorPalette = [
@@ -60,21 +73,19 @@ const formattedBody = computed(() => {
   }
 });
 
-const parsedResponseObj = computed<Record<string, unknown> | null>(() => {
+const parsedTicketResponse = computed<unknown>(() => {
   const raw = store.lastRun?.responseBody?.trim() ?? '';
-  if (!raw) return null;
   try {
-    const parsed = JSON.parse(raw);
-    if (parsed && typeof parsed === 'object' && !Array.isArray(parsed)) {
-      return parsed as Record<string, unknown>;
-    }
-    if (Array.isArray(parsed)) {
-      return { items: parsed };
-    }
-    return null;
+    return JSON.parse(raw);
   } catch {
-    return null;
+    return undefined;
   }
+});
+
+const parsedResponseObj = computed<Record<string, unknown> | null>(() => {
+  const parsed = parsedTicketResponse.value;
+  if (Array.isArray(parsed)) return { items: parsed };
+  return parsed && typeof parsed === 'object' ? parsed as Record<string, unknown> : null;
 });
 
 const highlightedBodyHtml = computed(() => highlightJsonHtml(formattedBody.value));
@@ -86,25 +97,6 @@ const statusBadgeClass = computed(() => {
   if (rec.statusCode >= 400) return 'lp-badge-warning';
   return 'lp-badge-success';
 });
-
-// getNestedResponseValue resolves a dot-delimited or $.path value from the parsed JSON response.
-// Owner: Liliana Roksanne Diaz Maldonado
-// Modified: 2026-12-01
-function getNestedResponseValue(obj: Record<string, unknown> | null, rawPath: string): unknown {
-  if (!obj) return undefined;
-  const clean = rawPath.trim().replace(/^\$\.?/, '');
-  if (!clean) return undefined;
-  const parts = clean.split('.').filter(Boolean);
-  let curr: unknown = obj;
-  for (const part of parts) {
-    if (curr && typeof curr === 'object' && part in (curr as Record<string, unknown>)) {
-      curr = (curr as Record<string, unknown>)[part];
-    } else {
-      return undefined;
-    }
-  }
-  return curr;
-}
 
 // flattenObjectToResponseFields auto-generates read-only ticket fields when no custom definition exists yet.
 // Owner: Liliana Roksanne Diaz Maldonado
@@ -210,7 +202,7 @@ const groupedTicketSections = computed(() => {
   const order: string[] = [];
 
   for (const field of effectiveTicketView.value.fields) {
-    const rawVal = getNestedResponseValue(parsedResponseObj.value, field.path);
+    const rawVal = readTicketValue(parsedTicketResponse.value, field.path);
     const displayVal = formatTicketValue(rawVal, field.format);
     if (q) {
       const hay = `${field.label} ${field.path} ${field.section || ''} ${displayVal}`.toLowerCase();
@@ -503,6 +495,8 @@ const responseFields = computed(() => {
 
 const responseMenu = ref<{ x: number; y: number; field: ResponseField } | null>(null);
 const responseMenuRef = ref<HTMLElement | null>(null);
+const ticketOwnsResponse = computed(() => Boolean(store.activeApi && store.lastRun &&
+  store.activeApi.id === store.lastRun.apiId && store.activeApi.projectId === store.lastRun.projectId));
 const extractor = ref<{
   projectId: string;
   sourceId: string;
@@ -513,13 +507,13 @@ const extractor = ref<{
   name: string;
 } | null>(null);
 const extractorBusy = ref(false);
+const pinnedTarget = computed(() => requestPin.value?.projectId === store.activeProject?.id ? requestPin.value : null);
 const extractorError = ref('');
 const extractorNotice = ref('');
 const extractorExpression = computed(() => {
   const draft = extractor.value;
   if (!draft) return '';
-  const source = draft.targetId === draft.sourceId ? '_self' : draft.sourceId;
-  return `{{response:${source}:${encodeURIComponent(draft.pointer)}}}`;
+  return responseReference(draft.sourceId, draft.targetId, draft.pointer);
 });
 
 watch([activeTab, () => store.activeApi?.id, () => store.lastRun?.id], () => {
@@ -557,10 +551,64 @@ function openResponseMenu(event: MouseEvent): void {
   const y = event.clientY || bounds.top + 8;
   responseMenu.value = {
     x: Math.max(8, Math.min(x, window.innerWidth - Math.min(272, window.innerWidth - 8) - 8)),
-    y: Math.max(8, Math.min(y, window.innerHeight - 152)),
+    y: Math.max(8, Math.min(y, window.innerHeight - (pinnedTarget.value ? 196 : 152) - (ticketOwnsResponse.value ? 37 : 0))),
     field,
   };
   void nextTick(() => responseMenuRef.value?.querySelector('button')?.focus());
+}
+
+function addResponseFieldToTicket(): void {
+  const field = responseMenu.value?.field;
+  const api = store.activeApi;
+  responseMenu.value = null;
+  if (!field || !api || !ticketOwnsResponse.value) return;
+
+  if (!api.responseView) {
+    api.responseView = {
+      title: api.name || t('ticket.defaultTitle'),
+      subtitle: t('ticket.defaultSubtitle'),
+      fields: [],
+    };
+  }
+  const fields = api.responseView.fields;
+  const parts = ticketPathParts(field.path) ?? [];
+  const aliases = Array.isArray(parsedTicketResponse.value)
+    ? [parts, ['items', ...parts]]
+    : [parts];
+  const existing = fields.findIndex((item) => {
+    const current = ticketPathParts(item.path);
+    return current && aliases.some((path) =>
+      path.length === current.length && path.every((part, index) => part === current[index]));
+  });
+  if (existing !== -1) {
+    ticketSelection.value = { index: existing, added: false };
+    return;
+  }
+
+  const raw = readTicketValue(parsedTicketResponse.value, field.path);
+  const label = parts.at(-1) ?? t('ticket.rootField');
+  const inferred = flattenObjectToResponseFields({ [label]: raw })[0];
+  fields.push({
+    path: field.path,
+    label,
+    section: t('ticket.defaultSection'),
+    format: raw !== null && typeof raw === 'object' ? 'mono' : inferred?.format ?? 'text',
+    highlight: inferred?.highlight ?? false,
+    collapsible: false,
+  });
+  ticketSelection.value = { index: fields.length - 1, added: true };
+  midiSound.play('save');
+}
+
+async function editAddedTicketField(): Promise<void> {
+  if (!ticketSelection.value) return;
+  highlightedTicketRow.value = ticketSelection.value.index;
+  ticketMode.value = 'design';
+  await store.setResponseTab('ticket');
+  await nextTick();
+  const row = ticketDesignerRef.value?.querySelector<HTMLElement>('.ticket-row-selected');
+  row?.scrollIntoView({ block: 'nearest' });
+  row?.querySelector<HTMLInputElement>('.ticket-field-label')?.focus({ preventScroll: true });
 }
 
 function openExtractor(): void {
@@ -581,6 +629,64 @@ function openExtractor(): void {
   };
 }
 
+async function selectExtractorTarget(projectId: string, apiId: string): Promise<void> {
+  if (store.activeProject?.id !== projectId) throw new Error(t('extract.targetUnavailable'));
+  if (!store.filteredApiSummaries.some((api) => api.id === apiId)) {
+    const summary = store.apiSummaries.find((api) => api.id === apiId);
+    if (summary) await store.selectVariant(summary.variant || '__general__');
+  }
+  if (store.activeApi?.id !== apiId) await store.selectApi(apiId);
+  if (store.activeApi?.id !== apiId || store.activeApi.projectId !== projectId) {
+    throw new Error(t('extract.targetUnavailable'));
+  }
+}
+
+async function sendToPin(): Promise<void> {
+  const pin = pinnedTarget.value;
+  const field = responseMenu.value?.field;
+  const run = store.lastRun;
+  responseMenu.value = null;
+  if (!pin || !field || !run || run.projectId !== pin.projectId || extractorBusy.value) return;
+
+  extractorBusy.value = true;
+  let stage = 'targetUnavailable';
+  function report(code: string): void {
+    const message = t('extract.pin.' + code);
+    store.logExtractorError({
+      sourceApi: run!.apiId,
+      sourcePath: field!.path,
+      targetApi: pin!.apiId,
+      targetField: pin!.field + (pin!.key ? ' · ' + pin!.key : ''),
+      location: pinLocation(pin!),
+      code,
+      message,
+    });
+    store.showError(t('extract.pinAction'), message + '\n\n' + t('extract.pin.logHint'));
+  }
+  try {
+    await selectExtractorTarget(pin.projectId, pin.apiId);
+    stage = 'applyFailed';
+    if (!store.activeApi) return;
+    const expression = responseReference(run.apiId, pin.apiId, field.pointer);
+    const result = applyRequestPin(store.activeApi, pin, expression);
+    if (result !== 'ok') {
+      report(result);
+      return;
+    }
+    stage = 'saveFailed';
+    await store.saveActiveApi();
+    if (requestPin.value === pin) requestPin.value = null;
+    if (pin.field === 'body') await store.setRequestTab('raw');
+    else if (pin.field === 'token' || pin.field === 'apiKey') await store.setRequestTab('auth');
+    else await store.setRequestTab('form');
+    extractorNotice.value = t('extract.pinSaved', { api: pin.apiName });
+  } catch (error) {
+    report(stage);
+  } finally {
+    extractorBusy.value = false;
+  }
+}
+
 async function applyExtractor(): Promise<void> {
   const draft = extractor.value;
   if (!draft || extractorBusy.value || store.activeProject?.id !== draft.projectId) return;
@@ -598,18 +704,9 @@ async function applyExtractor(): Promise<void> {
     if (draft.placement === 'copy') {
       await navigator.clipboard.writeText(reference);
     }
-    if (!store.filteredApiSummaries.some((api) => api.id === draft.targetId)) {
-      const summary = store.apiSummaries.find((api) => api.id === draft.targetId);
-      if (summary) await store.selectVariant(summary.variant || '__general__');
-    }
-    if (store.activeApi?.id !== draft.targetId) {
-      await store.selectApi(draft.targetId);
-    }
+    await selectExtractorTarget(draft.projectId, draft.targetId);
     const target = store.activeApi;
-    if (!target || target.id !== draft.targetId || target.projectId !== draft.projectId) {
-      extractorError.value = t('extract.targetUnavailable');
-      return;
-    }
+    if (!target) return;
 
     if (draft.placement !== 'copy') {
       const isHeader = draft.placement === 'header';
@@ -825,7 +922,7 @@ function formatBytes(n: number): string {
 </script>
 
 <template>
-  <section class="resp-panel lp-card">
+  <section class="resp-panel lp-card" data-find-panel="response" @find-panel="responseFind?.show()">
     <div class="resp-header">
       <span class="lp-section-header">{{ t('resp.section') }}</span>
 
@@ -854,36 +951,37 @@ function formatBytes(n: number): string {
 
     <div class="resp-tabs">
       <button class="mode-tab lp-mono" :class="{ active: activeTab === 'body' }" @click="activeTab = 'body'">
-        {{ t('resp.tabBody') }}
+        <span>{{ t('resp.tabBody') }}</span>
       </button>
       <button class="mode-tab lp-mono" :class="{ active: activeTab === 'ticket' }" @click="activeTab = 'ticket'">
-        🧾 {{ t('resp.tabTicket') }}
+        🧾 <span>{{ t('resp.tabTicket') }}</span>
       </button>
       <button
         class="mode-tab lp-mono"
         :class="{ active: activeTab === 'assertions' }"
         @click="activeTab = 'assertions'"
       >
-        {{ t('resp.tabAssertions') }} ({{ store.lastRun?.assertions.length ?? 0 }})
+        <span>{{ t('resp.tabAssertions') }}</span> ({{ store.lastRun?.assertions.length ?? 0 }})
       </button>
       <button
         class="mode-tab lp-mono"
         :class="{ active: activeTab === 'headers' }"
         @click="activeTab = 'headers'"
       >
-        {{ t('resp.tabHeaders') }}
+        <span>{{ t('resp.tabHeaders') }}</span>
       </button>
       <button
         class="mode-tab lp-mono"
         :class="{ active: activeTab === 'history' }"
         @click="activeTab = 'history'"
       >
-        {{ t('resp.tabHistory') }} ({{ scopedHistory.length }})
+        <span>{{ t('resp.tabHistory') }}</span> ({{ scopedHistory.length }})
       </button>
     </div>
 
     <div v-if="extractorNotice" class="lp-badge lp-badge-success" role="status">{{ extractorNotice }}</div>
-    <div :key="`${store.activeApi?.projectId}:${store.activeApi?.id}:${activeTab}`" class="resp-body lp-tab-motion">
+    <PanelFind ref="responseFind" :target="responseFindTarget" />
+    <div :key="activeTab" ref="responseFindTarget" class="resp-body">
       <!-- BODY TAB -->
       <template v-if="activeTab === 'body'">
         <div v-if="!store.lastRun" class="empty-resp lp-mono">
@@ -896,6 +994,12 @@ function formatBytes(n: number): string {
           <div class="body-toolbar">
             <span class="lp-mono resolved-mini">{{ store.lastRun.method }} {{ store.lastRun.resolvedUrl }}</span>
             <div class="body-toolbar-acts">
+              <span v-if="ticketSelection" class="lp-badge lp-badge-success" role="status">
+                {{ t(ticketSelection.added ? 'ticket.fieldAdded' : 'ticket.fieldAlreadyAdded') }}
+              </span>
+              <button v-if="ticketSelection" type="button" class="lp-btn tiny-btn" @click="editAddedTicketField">
+                {{ t('ticket.editAddedField') }}
+              </button>
               <span v-if="assertionAddedFlash" class="lp-badge lp-badge-success">
                 ✓ {{ t('smartAssert.addedFlash') }}
               </span>
@@ -917,6 +1021,7 @@ function formatBytes(n: number): string {
           <pre
             ref="bodyPreRef"
             class="code-out lp-mono"
+            data-matrix-json="response"
             @mouseup="captureBodySelection"
             @keyup="captureBodySelection"
             @contextmenu="openResponseMenu"
@@ -1082,17 +1187,18 @@ function formatBytes(n: number): string {
                 </button>
               </div>
 
-              <div class="designer-rows">
+              <div ref="ticketDesignerRef" class="designer-rows">
                 <div
                   v-for="(f, fIdx) in store.activeApi.responseView.fields"
                   :key="fIdx"
                   class="design-row lp-card"
+                  :class="{ 'ticket-row-selected': fIdx === highlightedTicketRow }"
                 >
                   <div class="design-grid-top">
                     <input v-model="f.path" class="lp-input" :placeholder="t('req.schemaPath')" />
                     <input
                       v-model="f.label"
-                      class="lp-input"
+                      class="lp-input ticket-field-label"
                       :style="f.labelColor ? { color: f.labelColor, borderLeft: `3px solid ${f.labelColor}` } : undefined"
                       :placeholder="t('req.schemaLabel')"
                     />
@@ -1250,6 +1356,12 @@ function formatBytes(n: number): string {
         @contextmenu.self.prevent="responseMenu = null" @keydown.esc.stop="responseMenu = null">
         <div ref="responseMenuRef" class="ctx-menu response-menu lp-card"
           :style="{ left: responseMenu.x + 'px', top: responseMenu.y + 'px' }">
+          <button v-if="pinnedTarget" type="button" class="lp-btn lp-btn-primary" :disabled="extractorBusy" @click="sendToPin">
+            📌 {{ t('extract.sendToPin') }}
+          </button>
+          <button v-if="ticketOwnsResponse" type="button" class="lp-btn" @click="addResponseFieldToTicket">
+            {{ t('ticket.addFromResponse') }}
+          </button>
           <button type="button" class="lp-btn" @click="openExtractor">{{ t('extract.action') }}</button>
           <button type="button" class="lp-btn" @click="responseMenu = null; openSmartAssertionModal()">
             {{ t('smartAssert.quickBtn') }}
@@ -1273,14 +1385,16 @@ function formatBytes(n: number): string {
                 <option v-for="field in responseFields" :key="field.pointer" :value="field.pointer">{{ field.path }}</option>
               </select>
             </label>
-            <label class="sa-field">
+            <div class="sa-field">
               <span class="lp-label">{{ t('extract.target') }}</span>
-              <select v-model="extractor.targetId" class="lp-select" :disabled="extractorBusy">
-                <option v-for="api in store.apiSummaries" :key="api.id" :value="api.id">
-                  {{ api.name }}{{ api.id === extractor.sourceId ? ' (' + t('extract.sameApi') + ')' : '' }}
-                </option>
-              </select>
-            </label>
+              <ApiCombobox
+                v-model="extractor.targetId"
+                :apis="store.apiSummaries"
+                :label="t('extract.target')"
+                :same-api-id="extractor.sourceId"
+                :disabled="extractorBusy"
+              />
+            </div>
             <label class="sa-field">
               <span class="lp-label">{{ t('extract.placement') }}</span>
               <select v-model="extractor.placement" class="lp-select" :disabled="extractorBusy">
@@ -1400,6 +1514,10 @@ function formatBytes(n: number): string {
 </template>
 
 <style scoped>
+.ticket-row-selected {
+  border-color: var(--lp-accent);
+}
+
 .response-menu-cover {
   position: fixed;
   inset: 0;

@@ -4,7 +4,9 @@
   Modified: 2026-12-01
 -->
 <script setup lang="ts">
-import { computed, reactive, ref } from 'vue';
+import { FlowDependencyError, planFlowDependencies, precedingApiBlocks } from '@/services/flowDependencies';
+import ApiCombobox from '@/components/ApiCombobox.vue';
+import { computed, reactive, ref, watch } from 'vue';
 import type { FlowBlock, FlowStepTrace, FlowSummary } from '@/models/workspace';
 import { useWorkspaceStore } from '@/controllers/workspaceStore';
 import { useI18n } from '@/services/i18nService';
@@ -25,6 +27,9 @@ const renamingId = ref<string | null>(null);
 const renameDraft = ref('');
 const savedFlash = ref(false);
 const copiedTrace = ref(false);
+const dependenciesBusy = ref(false);
+const dependencyNotice = ref('');
+watch(() => [store.activeFlow?.projectId, store.activeFlow?.id], () => { dependencyNotice.value = ''; });
 
 // Temporary single-run overrides (never mutate saved workflow defaults).
 const runtimeOverrides = reactive<Record<string, string>>({});
@@ -122,35 +127,71 @@ const effectiveFlowVariant = computed<string>(() => {
   return '';
 });
 
-const variantScopedApis = computed(() => {
-  const v = effectiveFlowVariant.value;
-  if (!v) return store.apiSummaries;
-  return store.apiSummaries.filter((a) => (a.variant ?? '').trim() === v);
-});
-
-const otherVariantApis = computed(() => {
-  const v = effectiveFlowVariant.value;
-  if (!v) return [];
-  return store.apiSummaries.filter((a) => (a.variant ?? '').trim() !== v);
-});
-
-// addApiBlock appends a visual API template block linked to the first available API in the active variant.
-// Owner: Liliana Roksanne Diaz Maldonado
-// Modified: 2026-12-01
-function addApiBlock(): void {
-  if (!store.activeFlow) return;
-  const defaultApi = variantScopedApis.value[0] ?? store.apiSummaries[0];
-  store.activeFlow.blocks.push({
-    id: `blk-${Date.now()}`,
+function apiBlock(apiId: string, label: string): FlowBlock {
+  return {
+    id: 'blk-' + crypto.randomUUID(),
     type: 'api',
-    label: defaultApi ? defaultApi.name : 'API Step',
+    label,
     enabled: true,
-    apiId: defaultApi?.id ?? '',
+    apiId,
     bodyOverrides: {},
     headerOverrides: {},
     queryOverrides: {},
     extractors: [],
-  });
+  };
+}
+
+async function prepareDependencies(block: FlowBlock, chosen = block.apiId, review = false): Promise<void> {
+  const flow = store.activeFlow;
+  if (!flow || dependenciesBusy.value) return;
+  const label = (id: string) => store.apiSummaries.find((api) => api.id === id)?.name ?? id;
+  if (!block.label || block.label === (block.apiId ? label(block.apiId) : 'API Step')) {
+    block.label = chosen ? label(chosen) : 'API Step';
+  }
+  block.apiId = chosen;
+  dependencyNotice.value = '';
+  if (!chosen || !block.enabled) return;
+
+  dependenciesBusy.value = true;
+  try {
+    const before = precedingApiBlocks(flow.blocks, block.id);
+    const found = await planFlowDependencies(block, before, (id) => wailsBridge.getAPI(flow.projectId, id));
+    if (store.activeFlow !== flow || block.apiId !== chosen || !block.enabled) return;
+    const index = flow.blocks.findIndex((item) => item.id === block.id);
+    if (index < 0) return;
+    if (!found.length) {
+      if (review) dependencyNotice.value = t('flows.dependenciesReady', { target: label(chosen) });
+      return;
+    }
+
+    const additions = found.map((api) => apiBlock(api.id, api.name));
+    const first = additions[0].id;
+    for (const item of flow.blocks) {
+      if (!item.condition) continue;
+      if (item.condition.onTrue === 'jump:' + block.id) item.condition.onTrue = 'jump:' + first;
+      if (item.condition.onFalse === 'jump:' + block.id) item.condition.onFalse = 'jump:' + first;
+    }
+    flow.blocks.splice(index, 0, ...additions);
+    dependencyNotice.value = t('flows.dependenciesAdded', {
+      target: label(chosen),
+      sources: additions.map((item) => item.label).join(' → '),
+    });
+  } catch (error) {
+    if (store.activeFlow !== flow || block.apiId !== chosen) return;
+    if (error instanceof FlowDependencyError) {
+      store.showError(t('flows.dependenciesTitle'),
+        t('flows.dependency.' + error.kind, { path: error.path.map(label).join(' → ') }));
+    } else {
+      store.showError(t('flows.dependenciesTitle'), error instanceof Error ? error.message : String(error));
+    }
+  } finally {
+    dependenciesBusy.value = false;
+  }
+}
+
+function addApiBlock(): void {
+  if (!store.activeFlow || dependenciesBusy.value) return;
+  store.activeFlow.blocks.push(apiBlock('', 'API Step'));
 }
 
 // addConditionBlock appends a visual If / Else conditional branching block.
@@ -178,7 +219,7 @@ function addConditionBlock(): void {
 // Modified: 2026-12-01
 function moveBlock(index: number, delta: number): void {
   const blocks = store.activeFlow?.blocks;
-  if (!blocks) return;
+  if (!blocks || dependenciesBusy.value) return;
   const target = index + delta;
   if (target < 0 || target >= blocks.length) return;
   const [item] = blocks.splice(index, 1);
@@ -249,6 +290,7 @@ async function parseBatchText(): Promise<void> {
 // Owner: Liliana Roksanne Diaz Maldonado
 // Modified: 2026-12-01
 async function handleSave(): Promise<void> {
+  if (dependenciesBusy.value) return;
   await store.saveActiveFlow();
   savedFlash.value = true;
   setTimeout(() => {
@@ -260,6 +302,7 @@ async function handleSave(): Promise<void> {
 // Owner: Liliana Roksanne Diaz Maldonado
 // Modified: 2026-12-01
 async function handleRunFlow(): Promise<void> {
+  if (dependenciesBusy.value) return;
   if (!store.activeFlow) return;
   if (store.activeFlow.blocks.length === 0) {
     store.showError(t('dialog.validationTitle'), t('dialog.flowEmptyBlocks'));
@@ -278,6 +321,7 @@ async function handleRunFlow(): Promise<void> {
 // Owner: Liliana Roksanne Diaz Maldonado
 // Modified: 2026-12-01
 async function handleRunBatch(): Promise<void> {
+  if (dependenciesBusy.value) return;
   if (!store.activeFlow) return;
   if (store.activeFlow.blocks.length === 0) {
     store.showError(t('dialog.validationTitle'), t('dialog.flowEmptyBlocks'));
@@ -483,6 +527,7 @@ async function copyTraceJSON(): Promise<void> {
           </div>
 
           <!-- Visual Block Sequence -->
+          <p v-if="dependencyNotice" class="lp-badge lp-badge-success" role="status">{{ dependencyNotice }}</p>
           <div class="blocks-stack">
             <div v-for="(blk, idx) in store.activeFlow.blocks" :key="blk.id" class="block-wrapper">
               <div
@@ -491,14 +536,15 @@ async function copyTraceJSON(): Promise<void> {
               >
                 <div class="block-head">
                   <div class="block-head-left">
-                    <input v-model="blk.enabled" type="checkbox" />
+                    <input v-model="blk.enabled" type="checkbox" :disabled="dependenciesBusy"
+                      @change="blk.type === 'api' && blk.enabled && prepareDependencies(blk)" />
                     <span class="lp-badge">{{ idx + 1 }} · {{ blk.type.toUpperCase() }}</span>
                     <input v-model="blk.label" class="lp-input block-label-in" />
                   </div>
                   <div class="btn-row">
                     <button class="lp-btn tiny-btn" @click="moveBlock(idx, -1)">↑</button>
                     <button class="lp-btn tiny-btn" @click="moveBlock(idx, 1)">↓</button>
-                    <button class="lp-btn tiny-btn" @click="store.activeFlow.blocks.splice(idx, 1)">
+                    <button class="lp-btn tiny-btn" :disabled="dependenciesBusy" @click="store.activeFlow.blocks.splice(idx, 1)">
                       ×
                     </button>
                   </div>
@@ -511,32 +557,17 @@ async function copyTraceJSON(): Promise<void> {
                       <label class="lp-label">{{ t('flows.blockApiSelect') }}</label>
                       <HelpTipButton title-key="flows.help.apiBlockTitle" body-key="flows.help.apiBlockBody" />
                     </div>
-                    <select v-model="blk.apiId" class="lp-select">
-                      <option value="">--</option>
-                      <template v-if="effectiveFlowVariant && otherVariantApis.length > 0">
-                        <optgroup
-                          :label="
-                            t('variants.activeVariantGroup', {
-                              name: store.getVariantById(effectiveFlowVariant)?.name || effectiveFlowVariant,
-                            })
-                          "
-                        >
-                          <option v-for="a in variantScopedApis" :key="a.id" :value="a.id">
-                            [{{ a.method }}] {{ a.name }} ({{ a.path }})
-                          </option>
-                        </optgroup>
-                        <optgroup :label="t('variants.otherVariantsGroup')">
-                          <option v-for="a in otherVariantApis" :key="a.id" :value="a.id">
-                            [{{ a.method }}] {{ a.name }}{{ a.variant ? ` · ${store.getVariantById(a.variant)?.name || a.variant}` : '' }} ({{ a.path }})
-                          </option>
-                        </optgroup>
-                      </template>
-                      <template v-else>
-                        <option v-for="a in variantScopedApis" :key="a.id" :value="a.id">
-                          [{{ a.method }}] {{ a.name }} ({{ a.path }})
-                        </option>
-                      </template>
-                    </select>
+                    <ApiCombobox
+                      :model-value="blk.apiId"
+                      :disabled="dependenciesBusy"
+                      @update:model-value="prepareDependencies(blk, $event ?? '')"
+                      :apis="store.apiSummaries"
+                      :label="t('flows.blockApiSelect')"
+                      :empty-label="t('apiSearch.none')"
+                      :primary-variant="effectiveFlowVariant"
+                    />
+                    <button type="button" class="lp-btn tiny-btn" :disabled="dependenciesBusy || !blk.apiId || !blk.enabled"
+                      @click="prepareDependencies(blk, blk.apiId, true)">{{ t('flows.dependenciesTitle') }}</button>
                   </div>
 
                   <div class="block-section">

@@ -4,6 +4,9 @@
   Modified: 2026-12-01
 -->
 <script setup lang="ts">
+import { formatRequestJson, requestValueRanges } from '@/services/requestJsonLayout';
+import { linkedBodyFields } from '@/services/linkedBodyFields';
+import { parseRequestJson, requestPin } from '@/services/requestPin';
 import { computed, nextTick, ref, watch } from 'vue';
 import type { RequestEditorTab, SchemaFieldAdvanced, SchemaFieldDef } from '@/models/workspace';
 import { useWorkspaceStore } from '@/controllers/workspaceStore';
@@ -13,6 +16,7 @@ import { midiSound } from '@/services/midiSoundService';
 import AdvancedFieldModal from '@/components/AdvancedFieldModal.vue';
 import CopyFieldsModal from '@/components/CopyFieldsModal.vue';
 import TerminalSpinnerOverlay from '@/components/TerminalSpinnerOverlay.vue';
+import PanelFind from '@/components/PanelFind.vue';
 import JsonSyntaxEditor from '@/components/JsonSyntaxEditor.vue';
 
 const store = useWorkspaceStore();
@@ -84,6 +88,12 @@ async function commitInlineApiRename(): Promise<void> {
 // Parameter search state for Form View, Raw JSON, and JSON Definition.
 const formSearchOpen = ref(false);
 const formSearchQuery = ref('');
+const linksOutsideSchema = computed(() => {
+  const paths = new Set(store.activeApi?.schema?.map((field) => field.path) ?? []);
+  const term = formSearchQuery.value.trim().toLowerCase();
+  return bodyLinks.value.filter((field) => !paths.has(field.path) &&
+    (!term || [field.path, field.value, linkLabel(field.path)].join(' ').toLowerCase().includes(term)));
+});
 const formSearchInputRef = ref<HTMLInputElement | null>(null);
 
 const rawSearchOpen = ref(false);
@@ -91,7 +101,113 @@ const rawSearchQuery = ref('');
 const rawSearchMatchIdx = ref(0);
 const rawSearchInputRef = ref<HTMLInputElement | null>(null);
 const rawEditorRef = ref<InstanceType<typeof JsonSyntaxEditor> | null>(null);
+const bodyPreviewOpen = ref(true);
+const requestFind = ref<InstanceType<typeof PanelFind> | null>(null);
+const requestFindTarget = ref<HTMLElement | null>(null);
+const bodyPreviewLoading = ref(false);
+const bodyPreview = ref('');
+const bodyPreviewError = ref('');
+const bodyPreviewInput = computed(() => {
+  const api = store.activeApi;
+  return api && /\{\{response:(?:_self|[a-z0-9-]+):[^{}]*\}\}/.test(api.rawBody)
+    ? [api.projectId, api.id, api.rawBody] as const
+    : null;
+});
 
+watch(() => [store.activeApi?.projectId, store.activeApi?.id, activeTab.value], () => {
+  bodyPreviewOpen.value = true;
+});
+
+watch(
+  [bodyPreviewOpen, bodyPreviewInput, activeTab, () => store.activeProject?.activeEnvId, () => store.activeProject?.customBaseUrl,
+    () => store.executionHistory],
+  async ([open, input, tab], _, onCleanup) => {
+    bodyPreview.value = '';
+    bodyPreviewError.value = '';
+    bodyPreviewLoading.value = false;
+    if (!input || (tab !== 'form' && (tab !== 'raw' || !open))) return;
+
+    let current = true;
+    onCleanup(() => { current = false; });
+    bodyPreviewLoading.value = true;
+    try {
+      const preview = await wailsBridge.previewResponseBody(...input);
+      if (current) bodyPreview.value = preview;
+    } catch (error) {
+      if (current) bodyPreviewError.value = error instanceof Error ? error.message : String(error);
+    } finally {
+      if (current) bodyPreviewLoading.value = false;
+    }
+  },
+  { immediate: true },
+);
+
+const showResolvedBody = computed(() => bodyPreviewOpen.value && bodyPreviewInput.value !== null);
+const bodyLinks = computed(() => bodyPreviewInput.value
+  ? linkedBodyFields(bodyPreviewInput.value[2], bodyPreview.value, bodyPreviewInput.value[1])
+  : []);
+const markedRawValues = computed(() => {
+  const text = showResolvedBody.value ? bodyPreview.value : store.activeApi?.rawBody ?? '';
+  if (activeTab.value !== 'raw' || !bodyLinks.value.length) return [];
+  const ranges = requestValueRanges(text);
+  return bodyLinks.value.flatMap(({ path }) => {
+    const range = ranges.get(path);
+    return range ? [{ ...range, title: t('extract.linkSource', { source: linkLabel(path) }) }] : [];
+  });
+});
+const templateRanges = computed(() => requestValueRanges(store.activeApi?.rawBody ?? ''));
+const currentLink = ref('');
+const selectedLink = computed(() => bodyLinks.value.find((field) => field.path === currentLink.value));
+watch(() => [activeTab.value, store.activeApi?.id, store.activeApi?.projectId], () => { currentLink.value = ''; });
+const linksByPath = computed(() => new Map(bodyLinks.value.map((field) => [field.path, field])));
+function openLink(path: string): void {
+  currentLink.value = currentLink.value === path ? '' : path;
+}
+
+async function editLinkedValue(path: string): Promise<void> {
+  currentLink.value = '';
+  if (activeTab.value !== 'raw') await store.setRequestTab('raw');
+  await nextTick();
+  bodyPreviewOpen.value = false;
+  await nextTick();
+  const range = templateRanges.value.get(path);
+  if (range) rawEditorRef.value?.scrollToRange(range.start, range.end, true);
+}
+
+async function goToLinkSource(apiId: string): Promise<void> {
+  const project = store.activeProject;
+  const summary = store.apiSummaries.find((api) => api.id === apiId);
+  if (!project || !summary) {
+    store.showError(t('extract.sourceTitle'), t('extract.sourceUnavailable'));
+    return;
+  }
+  currentLink.value = '';
+  try {
+    if (!store.filteredApiSummaries.some((api) => api.id === apiId)) {
+      await store.selectVariant(summary.variant || '__general__');
+    }
+    if (store.activeApi?.id !== apiId) await store.selectApi(apiId);
+    if (store.activeApi?.id !== apiId || store.activeApi.projectId !== project.id) return;
+    const env = project.environments.find((item) => item.id === project.activeEnvId) ?? project.environments[0];
+    const baseUrl = (project.customBaseUrl ?? '').trim() || env?.baseUrl || '';
+    const recent = await wailsBridge.listExecutionHistory(project.id, apiId, 200);
+    if (store.activeApi?.id !== apiId || store.activeProject?.id !== project.id) return;
+    const run = (recent ?? []).find((item) => item.envId === (env?.id ?? project.activeEnvId) && item.baseUrl === baseUrl);
+    if (run) {
+      store.lastRun = run;
+      await store.setResponseTab('body');
+    } else {
+      await store.setRequestTab('raw');
+    }
+  } catch (error) {
+    store.showError(t('extract.sourceTitle'), error instanceof Error ? error.message : String(error));
+  }
+}
+
+function linkLabel(path: string): string {
+  return linksByPath.value.get(path)?.sources.map(({ apiId, pointer }) =>
+    `${store.apiSummaries.find((api) => api.id === apiId)?.name ?? apiId} · ${pointer}`).join(' | ') ?? '';
+}
 const schemaSearchOpen = ref(false);
 const schemaSearchQuery = ref('');
 const schemaSearchInputRef = ref<HTMLInputElement | null>(null);
@@ -120,7 +236,7 @@ const filteredFormFields = computed(() => {
   const q = formSearchQuery.value.trim().toLowerCase();
   if (!q) return all;
   return all.filter((f) => {
-    const currVal = readFormFieldString(f).toLowerCase();
+    const currVal = [readFormFieldString(f), linksByPath.value.get(f.path)?.value, linkLabel(f.path)].join(' ').toLowerCase();
     return (
       (f.label || '').toLowerCase().includes(q) ||
       (f.path || '').toLowerCase().includes(q) ||
@@ -212,7 +328,7 @@ const filteredSchemaRows = computed(() => {
 // Modified: 2026-12-01
 const rawSearchMatches = computed<{ start: number; end: number }[]>(() => {
   const q = rawSearchQuery.value.trim().toLowerCase();
-  const body = store.activeApi?.rawBody ?? '';
+  const body = showResolvedBody.value ? bodyPreview.value : store.activeApi?.rawBody ?? '';
   if (!q || !body) return [];
   const lower = body.toLowerCase();
   const matches: { start: number; end: number }[] = [];
@@ -226,7 +342,7 @@ const rawSearchMatches = computed<{ start: number; end: number }[]>(() => {
   return matches;
 });
 
-watch(rawSearchQuery, () => {
+watch([rawSearchQuery, rawSearchMatches], () => {
   rawSearchMatchIdx.value = 0;
   if (rawSearchMatches.value.length > 0) {
     const m = rawSearchMatches.value[0];
@@ -259,6 +375,28 @@ async function toggleRawSearch(): Promise<void> {
   }
   await nextTick();
   rawSearchInputRef.value?.focus();
+}
+
+async function showRequestFind(): Promise<void> {
+  const tab = activeTab.value;
+  if (tab === 'form') {
+    formSearchOpen.value = true;
+    await nextTick();
+    formSearchInputRef.value?.select();
+    formSearchInputRef.value?.focus();
+  } else if (tab === 'raw') {
+    rawSearchOpen.value = true;
+    await nextTick();
+    rawSearchInputRef.value?.select();
+    rawSearchInputRef.value?.focus();
+  } else if (tab === 'schema') {
+    schemaSearchOpen.value = true;
+    await nextTick();
+    schemaSearchInputRef.value?.select();
+    schemaSearchInputRef.value?.focus();
+  } else {
+    await requestFind.value?.show();
+  }
 }
 
 // jumpRawMatch steps forward or backward through Raw JSON search matches and scrolls directly to the hit.
@@ -377,7 +515,7 @@ const parsedBodyState = computed<{ obj: Record<string, unknown>; valid: boolean 
   const raw = store.activeApi?.rawBody?.trim() ?? '';
   if (!raw) return { obj: {}, valid: true };
   try {
-    const parsed = JSON.parse(raw);
+    const parsed = parseRequestJson(raw);
     if (parsed && typeof parsed === 'object' && !Array.isArray(parsed)) {
       return { obj: parsed as Record<string, unknown>, valid: true };
     }
@@ -567,9 +705,9 @@ async function onFormPoolValuePick(poolId: string, nextValue: string): Promise<v
 function formatRawJson(): void {
   if (!store.activeApi || !store.activeApi.rawBody.trim()) return;
   try {
-    store.activeApi.rawBody = JSON.stringify(JSON.parse(store.activeApi.rawBody), null, 2);
+    store.activeApi.rawBody = formatRequestJson(store.activeApi.rawBody);
   } catch {
-    // Keep invalid text untouched so the user can fix syntax.
+    store.showError(t('dialog.validationTitle'), t('extract.formatInvalid'));
   }
 }
 
@@ -691,7 +829,7 @@ async function handleSend(): Promise<void> {
 </script>
 
 <template>
-  <section class="req-panel lp-card">
+  <section class="req-panel lp-card" data-find-panel="request" @find-panel="showRequestFind">
     <template v-if="store.activeApi">
       <div class="req-header">
         <div class="req-title-group">
@@ -808,6 +946,7 @@ async function handleSend(): Promise<void> {
         <input
           v-model="store.activeApi.path"
           class="lp-input path-input"
+          data-extractor-field="path"
           :placeholder="t('sidebar.pathPlaceholder')"
           @keyup.enter="handleSend"
         />
@@ -818,45 +957,74 @@ async function handleSend(): Promise<void> {
         <span class="resolved-val">{{ resolvedUrlPreview || '—' }}</span>
       </div>
 
+      <div v-if="requestPin?.projectId === store.activeApi.projectId" class="req-pin">
+        <span class="lp-badge lp-badge-warning" role="status">
+          📌 {{ t('extract.pinSummary', { api: requestPin.apiName, field: requestPin.key || t('extract.pin.' + requestPin.field) }) }}
+        </span>
+        <button type="button" class="lp-btn tiny-btn" @click="requestPin = null">{{ t('extract.pinClear') }}</button>
+      </div>
+
       <div class="mode-tabs">
         <button
           class="mode-tab lp-mono"
           :class="{ active: activeTab === 'form' }"
           @click="activeTab = 'form'"
         >
-          {{ t('req.modeForm') }}
+          <span>{{ t('req.modeForm') }}</span>
         </button>
         <button
           class="mode-tab lp-mono"
           :class="{ active: activeTab === 'raw' }"
           @click="activeTab = 'raw'"
         >
-          {{ t('req.modeRaw') }}
+          <span>{{ t('req.modeRaw') }}</span>
         </button>
         <button
           class="mode-tab lp-mono"
           :class="{ active: activeTab === 'schema' }"
           @click="activeTab = 'schema'"
         >
-          {{ t('req.modeSchema') }} ({{ store.activeApi.schema.length }})
+          <span>{{ t('req.modeSchema') }}</span> ({{ store.activeApi.schema.length }})
         </button>
         <button
           class="mode-tab lp-mono"
           :class="{ active: activeTab === 'auth', 'auth-global-tab': isUsingGlobalAuth }"
           @click="activeTab = 'auth'"
         >
-          {{ t('req.modeAuth') }} [{{ effectiveAuthBadge }}]
+          <span>{{ t('req.modeAuth') }}</span> [{{ effectiveAuthBadge }}]
         </button>
         <button
           class="mode-tab lp-mono"
           :class="{ active: activeTab === 'assertions' }"
           @click="activeTab = 'assertions'"
         >
-          {{ t('req.modeAssertions') }} ({{ store.activeApi.assertions.length }})
+          <span>{{ t('req.modeAssertions') }}</span> ({{ store.activeApi.assertions.length }})
         </button>
       </div>
 
-      <div :key="`${store.activeApi.projectId}:${store.activeApi.id}:${activeTab}`" class="editor-body lp-tab-motion">
+      <div v-if="bodyLinks.length && (activeTab === 'raw' || activeTab === 'form')" class="extractor-banner">
+        <strong>{{ t('extract.bodyHasLinks') }}</strong>
+        <div class="extractor-links">
+          <button v-for="field in bodyLinks" :key="field.path" type="button" class="lp-btn extractor-link lp-mono"
+            :title="t('extract.linkSource', { source: linkLabel(field.path) })"
+            :aria-expanded="currentLink === field.path" @click="openLink(field.path)">
+            {{ field.path }}
+          </button>
+        </div>
+        <div v-if="selectedLink" class="extractor-details">
+          <span class="link-source lp-mono">{{ t('extract.linkSource', { source: linkLabel(selectedLink.path) }) }}</span>
+          <button v-for="source in selectedLink.sources" :key="source.apiId + source.pointer" type="button" class="lp-btn tiny-btn"
+            @click="goToLinkSource(source.apiId)">
+            {{ t('extract.goToSource', { api: store.apiSummaries.find((api) => api.id === source.apiId)?.name ?? source.apiId }) }}
+          </button>
+          <button type="button" class="lp-btn tiny-btn" @click="editLinkedValue(selectedLink.path)">
+            {{ t('extract.editReference') }}
+          </button>
+        </div>
+      </div>
+      <PanelFind v-if="activeTab !== 'form' && activeTab !== 'raw' && activeTab !== 'schema'"
+        ref="requestFind" :target="requestFindTarget" />
+      <div :key="activeTab" ref="requestFindTarget" class="editor-body">
         <!-- MODE 1: FORM VIEW -->
         <div v-if="activeTab === 'form'" class="pane-stack">
           <div class="sub-block lp-card-muted">
@@ -924,10 +1092,20 @@ async function handleSend(): Promise<void> {
               </button>
             </div>
 
-            <div v-if="store.activeApi.schema.length === 0" class="hint-text lp-mono">
+            <div v-if="linksOutsideSchema.length" class="linked-fields">
+              <label v-for="field in linksOutsideSchema" :key="field.path" class="linked-field">
+                <span class="lp-label">{{ field.path }}</span>
+                <input class="lp-input extracted-value" readonly :title="linkLabel(field.path)" :value="field.value ?? ''" :placeholder="t('extract.linkUnavailable')" />
+                <span class="link-source lp-mono">{{ t('extract.linkSource', { source: linkLabel(field.path) }) }}</span>
+              </label>
+            </div>
+            <div v-if="bodyPreviewError && bodyLinks.length" class="hint-text lp-mono" role="alert">
+              {{ t('extract.previewError', { message: bodyPreviewError }) }}
+            </div>
+            <div v-if="store.activeApi.schema.length === 0 && !bodyLinks.length" class="hint-text lp-mono">
               {{ t('req.noSchemaHint') }}
             </div>
-            <div v-else-if="filteredFormFields.length === 0" class="hint-text lp-mono">
+            <div v-else-if="filteredFormFields.length === 0 && !linksOutsideSchema.length" class="hint-text lp-mono">
               {{ t('req.searchNoMatches') }}
             </div>
             <div v-else class="nested-groups-stack">
@@ -974,9 +1152,14 @@ async function handleSend(): Promise<void> {
                       </div>
                     </div>
 
+                    <div v-if="linksByPath.has(field.path)" class="linked-field">
+                      <input class="lp-input extracted-value" readonly :title="linkLabel(field.path)" :aria-label="field.label || field.path"
+                        :value="linksByPath.get(field.path)?.value ?? ''" :placeholder="t('extract.linkUnavailable')" />
+                      <span class="link-source lp-mono">{{ t('extract.linkSource', { source: linkLabel(field.path) }) }}</span>
+                    </div>
                     <!-- Variable Pool Combobox (Propagates across consuming APIs) -->
                     <div
-                      v-if="field.advanced?.mode === 'pool' && store.getPoolById(field.advanced.poolId)"
+                      v-else-if="field.advanced?.mode === 'pool' && store.getPoolById(field.advanced.poolId)"
                       class="pool-form-row"
                     >
                       <select
@@ -1075,7 +1258,8 @@ async function handleSend(): Promise<void> {
               <div v-for="(item, idx) in store.activeApi.queryParams" :key="idx" class="kv-row">
                 <input v-model="item.enabled" type="checkbox" />
                 <input v-model="item.key" class="lp-input" :placeholder="t('req.keyPlaceholder')" />
-                <input v-model="item.value" class="lp-input" :placeholder="t('req.valuePlaceholder')" />
+                <input v-model="item.value" class="lp-input" :placeholder="t('req.valuePlaceholder')"
+                  data-extractor-field="query" :data-extractor-index="idx" />
                 <button class="lp-btn tiny-btn" @click="store.activeApi.queryParams.splice(idx, 1)">×</button>
               </div>
             </template>
@@ -1094,7 +1278,8 @@ async function handleSend(): Promise<void> {
               <div v-for="(item, idx) in store.activeApi.headers" :key="idx" class="kv-row">
                 <input v-model="item.enabled" type="checkbox" />
                 <input v-model="item.key" class="lp-input" :placeholder="t('req.keyPlaceholder')" />
-                <input v-model="item.value" class="lp-input" :placeholder="t('req.valuePlaceholder')" />
+                <input v-model="item.value" class="lp-input" :placeholder="t('req.valuePlaceholder')"
+                  data-extractor-field="header" :data-extractor-index="idx" />
                 <button class="lp-btn tiny-btn" @click="store.activeApi.headers.splice(idx, 1)">×</button>
               </div>
             </template>
@@ -1104,11 +1289,16 @@ async function handleSend(): Promise<void> {
         <!-- MODE 2: RAW JSON VIEW -->
         <div v-else-if="activeTab === 'raw'" class="pane-stack pane-fill">
           <div class="sub-header">
-            <span v-if="!parsedBodyState.valid" class="lp-badge lp-badge-error">
+            <span v-if="showResolvedBody" class="lp-badge">{{ t('extract.previewMode') }}</span>
+            <span v-else-if="!parsedBodyState.valid" class="lp-badge lp-badge-error">
               {{ t('req.invalidJson') }}
             </span>
             <span v-else class="lp-badge lp-badge-success">JSON OK</span>
             <div class="sub-actions">
+              <button v-if="bodyPreviewInput" type="button" class="lp-btn lp-btn-primary tiny-btn"
+                :aria-pressed="bodyPreviewOpen" @click="bodyPreviewOpen = !bodyPreviewOpen">
+                {{ t(bodyPreviewOpen ? 'extract.editTemplate' : 'extract.previewBody') }}
+              </button>
               <button
                 type="button"
                 class="lp-btn tiny-btn"
@@ -1118,7 +1308,7 @@ async function handleSend(): Promise<void> {
                 🔍 {{ t('req.searchBtn') }}
               </button>
               <button class="lp-btn tiny-btn" @click="formatRawJson">{{ t('req.formatJson') }}</button>
-              <button class="lp-btn tiny-btn" @click="inferSchema">{{ t('req.inferSchema') }}</button>
+              <button v-if="!showResolvedBody" class="lp-btn tiny-btn" @click="inferSchema">{{ t('req.inferSchema') }}</button>
             </div>
           </div>
 
@@ -1182,9 +1372,19 @@ async function handleSend(): Promise<void> {
             </button>
           </div>
 
-          <JsonSyntaxEditor
+          <template v-if="showResolvedBody">
+            <p v-if="bodyPreviewLoading" class="lp-mono" role="status">{{ t('status.loading') }}</p>
+            <p v-else-if="bodyPreviewError" class="lp-mono" role="alert">
+              {{ t('extract.previewError', { message: bodyPreviewError }) }}
+            </p>
+            <JsonSyntaxEditor v-else ref="rawEditorRef" :model-value="bodyPreview" :marked-values="markedRawValues"
+              :search-query="rawSearchOpen ? rawSearchQuery : ''" read-only />
+          </template>
+          <JsonSyntaxEditor v-else
             ref="rawEditorRef"
             v-model="store.activeApi.rawBody"
+            extractor-target
+            :marked-values="markedRawValues"
             :search-query="rawSearchOpen ? rawSearchQuery : ''"
             placeholder="{}"
           />
@@ -1390,7 +1590,7 @@ async function handleSend(): Promise<void> {
 
           <div v-if="store.activeApi.auth.type === 'bearer'" class="sub-block lp-card-muted">
             <label class="lp-label">{{ t('auth.tokenLabel') }}</label>
-            <input v-model="store.activeApi.auth.token" class="lp-input" type="password" />
+            <input v-model="store.activeApi.auth.token" data-extractor-field="token" class="lp-input" type="password" />
           </div>
 
           <div v-else-if="store.activeApi.auth.type === 'basic'" class="sub-block lp-card-muted auth-grid">
@@ -1411,7 +1611,7 @@ async function handleSend(): Promise<void> {
             </div>
             <div>
               <label class="lp-label">{{ t('auth.apiKeyValue') }}</label>
-              <input v-model="store.activeApi.auth.apiKeyValue" class="lp-input" type="password" />
+              <input v-model="store.activeApi.auth.apiKeyValue" data-extractor-field="apiKey" class="lp-input" type="password" />
             </div>
             <div>
               <label class="lp-label">{{ t('auth.apiKeyLocation') }}</label>
@@ -1596,6 +1796,57 @@ async function handleSend(): Promise<void> {
 </template>
 
 <style scoped>
+.extractor-banner {
+  border: 1px solid var(--lp-success-border);
+  border-radius: var(--lp-radius-sm);
+  background: var(--lp-success-soft);
+  color: var(--lp-text);
+  display: grid;
+  flex-shrink: 0;
+  gap: 6px;
+  padding: 7px 9px;
+  font-size: 11px;
+}
+.extractor-links,
+.extractor-details {
+  display: flex;
+  gap: 5px;
+  flex-wrap: wrap;
+  align-items: center;
+}
+.extractor-links {
+  max-height: 70px;
+  overflow-y: auto;
+}
+.extractor-link,
+.lp-input.extracted-value {
+  color: var(--lp-success);
+  border-color: var(--lp-success-border);
+}
+.extractor-link[aria-expanded="true"],
+.lp-input.extracted-value {
+  background: var(--lp-success-soft);
+}
+
+.linked-fields,
+.linked-field {
+  display: grid;
+  gap: 5px;
+  min-width: 0;
+}
+.link-source {
+  font-size: 11px;
+  color: var(--lp-text-muted);
+  overflow-wrap: anywhere;
+}
+
+.req-pin {
+  display: flex;
+  align-items: center;
+  flex-wrap: wrap;
+  gap: 5px;
+}
+
 .req-panel {
   position: relative;
   display: flex;

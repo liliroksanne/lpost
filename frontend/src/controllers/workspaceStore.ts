@@ -30,7 +30,8 @@ import type {
   FlowImportResult,
   FlowRunResult,
   FlowSummary,
-  HTTPWireLog,
+  ExtractorDiagnostic,
+  WorkspaceLog,
   ImportMode,
   ImportResult,
   LocaleInfo,
@@ -339,7 +340,7 @@ export const useWorkspaceStore = defineStore('workspace', () => {
   let unsubSyncStatus: (() => void) | null = null;
 
   // Real-time bottom HTTP Wire & Error Log console state (newest first, capped at 100 entries).
-  const httpLogs = ref<HTTPWireLog[]>([]);
+  const httpLogs = ref<WorkspaceLog[]>([]);
   const httpLogOpen = ref(false);
   const selectedHttpLogId = ref('');
   let unsubHttpLog: (() => void) | null = null;
@@ -2695,6 +2696,15 @@ export const useWorkspaceStore = defineStore('workspace', () => {
   // clearHttpLogs resets the live bottom HTTP debug console entries.
   // Owner: Liliana Roksanne Diaz Maldonado
   // Modified: 2026-12-01
+  function logExtractorError(details: Omit<ExtractorDiagnostic, 'kind' | 'id' | 'timestamp'>): void {
+    const entry: ExtractorDiagnostic = {
+      ...details, kind: 'extractor', id: 'extractor-' + crypto.randomUUID(), timestamp: new Date().toISOString(),
+    };
+    httpLogs.value = [entry, ...httpLogs.value].slice(0, 100);
+    selectedHttpLogId.value = entry.id;
+    httpLogOpen.value = true;
+  }
+
   function clearHttpLogs(): void {
     httpLogs.value = [];
     selectedHttpLogId.value = '';
@@ -2720,6 +2730,7 @@ export const useWorkspaceStore = defineStore('workspace', () => {
     httpLogOpen,
     selectedHttpLogId,
     clearHttpLogs,
+    logExtractorError,
     dashboardAnalytics,
     loadingAnalytics,
     uiState,

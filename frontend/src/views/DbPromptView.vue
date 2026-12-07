@@ -4,12 +4,16 @@
   Modified: 2026-12-01
 -->
 <script setup lang="ts">
-import { ref, watch } from 'vue';
+import { filterApis } from '@/services/apiSearch';
+import { computed, ref, watch } from 'vue';
 import { useWorkspaceStore } from '@/controllers/workspaceStore';
 import { useI18n } from '@/services/i18nService';
 
 const store = useWorkspaceStore();
 const { t } = useI18n();
+const apiSearch = ref('');
+const matchingApis = computed(() => filterApis(store.apiSummaries, apiSearch.value,
+  (id) => store.getVariantById(id)?.name ?? id));
 
 const selectedApiIds = ref<string[]>([]);
 const dialect = ref(store.uiState.dbPromptDialect || 'sqlite');
@@ -135,8 +139,11 @@ function downloadPrompt(): void {
           <label class="lp-label">{{ t('dbPrompt.selectApis') }}</label>
           <button class="lp-btn tiny-btn" @click="selectAllApis">{{ t('dbPrompt.selectAll') }}</button>
         </div>
+        <input v-model="apiSearch" type="search" class="lp-input api-search"
+          :aria-label="t('apiSearch.placeholder')" :placeholder="t('apiSearch.placeholder')" />
         <div class="api-chips">
-          <label v-for="api in store.apiSummaries" :key="api.id" class="api-chip lp-mono">
+          <span v-if="apiSearch.trim() && !matchingApis.length" class="lp-mono" role="status">{{ t('apiSearch.empty') }}</span>
+          <label v-for="api in matchingApis" :key="api.id" class="api-chip lp-mono">
             <input
               type="checkbox"
               :checked="selectedApiIds.includes(api.id)"
@@ -254,6 +261,10 @@ function downloadPrompt(): void {
   align-items: center;
   justify-content: space-between;
   gap: 8px;
+}
+
+.api-search {
+  margin: 6px 0;
 }
 
 .api-chips {

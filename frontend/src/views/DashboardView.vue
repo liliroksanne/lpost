@@ -4,6 +4,7 @@
   Modified: 2026-12-01
 -->
 <script setup lang="ts">
+import ApiCombobox from '@/components/ApiCombobox.vue';
 import { computed, onMounted, ref, watch } from 'vue';
 import { useWorkspaceStore } from '@/controllers/workspaceStore';
 import { useI18n } from '@/services/i18nService';
@@ -108,12 +109,14 @@ onMounted(() => {
       <span class="lp-section-header">{{ t('dash.title') }}</span>
       <div class="dash-controls">
         <label class="lp-label filter-lbl">{{ t('dash.filterLabel') }}</label>
-        <select v-model="filterApiId" class="lp-select api-filter" @change="refresh">
-          <option value="">{{ t('dash.allApis') }}</option>
-          <option v-for="api in store.apiSummaries" :key="api.id" :value="api.id">
-            [{{ api.method }}] {{ api.name }}
-          </option>
-        </select>
+        <ApiCombobox
+          v-model="filterApiId"
+          :apis="store.apiSummaries"
+          :label="t('dash.filterLabel')"
+          :empty-label="t('dash.allApis')"
+          class="api-filter"
+          @update:model-value="refresh"
+        />
         <button class="lp-btn lp-btn-primary" :disabled="store.loadingAnalytics" @click="refresh">
           {{ t('dash.refresh') }}
         </button>

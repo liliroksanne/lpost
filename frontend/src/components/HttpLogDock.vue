@@ -5,7 +5,7 @@
 -->
 <script setup lang="ts">
 import { computed, onBeforeUnmount, ref } from 'vue';
-import type { HTTPWireLog } from '@/models/workspace';
+import type { ExtractorDiagnostic, WorkspaceLog } from '@/models/workspace';
 import { useWorkspaceStore } from '@/controllers/workspaceStore';
 import { useI18n } from '@/services/i18nService';
 import { midiSound } from '@/services/midiSoundService';
@@ -20,8 +20,12 @@ const draggingHeight = ref(false);
 let dragStartY = 0;
 let dragStartH = 240;
 
-const isErrorEntry = (entry: HTTPWireLog): boolean =>
-  Boolean(entry.error) || entry.statusCode === 0 || entry.statusCode >= 400 || !entry.assertionsPass;
+function isExtractorLog(entry: WorkspaceLog): entry is ExtractorDiagnostic {
+  return 'kind' in entry && entry.kind === 'extractor';
+}
+
+const isErrorEntry = (entry: WorkspaceLog): boolean =>
+  isExtractorLog(entry) || Boolean(entry.error) || entry.statusCode === 0 || entry.statusCode >= 400 || !entry.assertionsPass;
 
 const errorCount = computed(() => store.httpLogs.filter(isErrorEntry).length);
 
@@ -29,13 +33,13 @@ const visibleLogs = computed(() =>
   onlyErrors.value ? store.httpLogs.filter(isErrorEntry) : store.httpLogs,
 );
 
-const selectedLog = computed<HTTPWireLog | null>(() => {
+const selectedLog = computed<WorkspaceLog | null>(() => {
   if (visibleLogs.value.length === 0) return null;
   const found = visibleLogs.value.find((l) => l.id === store.selectedHttpLogId);
   return found ?? visibleLogs.value[0];
 });
 
-const latestLog = computed<HTTPWireLog | null>(() => store.httpLogs[0] ?? null);
+const latestLog = computed<WorkspaceLog | null>(() => store.httpLogs[0] ?? null);
 
 // formatClock extracts HH:MM:SS from an ISO timestamp cleanly.
 // Owner: Liliana Roksanne Diaz Maldonado
@@ -59,8 +63,8 @@ function formatBytes(n: number): string {
 // statusBadgeClass maps HTTP status/errors to semantic badge colors.
 // Owner: Liliana Roksanne Diaz Maldonado
 // Modified: 2026-12-01
-function statusBadgeClass(entry: HTTPWireLog): string {
-  if (entry.error || entry.statusCode === 0 || entry.statusCode >= 500) return 'lp-badge-error';
+function statusBadgeClass(entry: WorkspaceLog): string {
+  if (isExtractorLog(entry) || entry.error || entry.statusCode === 0 || entry.statusCode >= 500) return 'lp-badge-error';
   if (entry.statusCode >= 400 || !entry.assertionsPass) return 'lp-badge-warning';
   return 'lp-badge-success';
 }
@@ -76,7 +80,7 @@ function toggleDock(): void {
 // buildCurlCommand formats the selected wire entry as a reproducible curl command for side-by-side comparison with Postman.
 // Owner: Liliana Roksanne Diaz Maldonado
 // Modified: 2026-12-01
-function buildCurlCommand(entry: HTTPWireLog): string {
+function buildCurlCommand(entry: Exclude<WorkspaceLog, ExtractorDiagnostic>): string {
   const parts: string[] = [`curl -i -X ${entry.method} '${entry.resolvedUrl}'`];
   for (const [k, v] of Object.entries(entry.requestHeaders ?? {})) {
     if (k.toLowerCase() === 'content-length') continue;
@@ -92,7 +96,7 @@ function buildCurlCommand(entry: HTTPWireLog): string {
 // Owner: Liliana Roksanne Diaz Maldonado
 // Modified: 2026-12-01
 async function copyCurl(): Promise<void> {
-  if (!selectedLog.value) return;
+  if (!selectedLog.value || isExtractorLog(selectedLog.value)) return;
   await navigator.clipboard.writeText(buildCurlCommand(selectedLog.value));
   midiSound.play('save');
   copiedKind.value = 'curl';
@@ -104,9 +108,26 @@ async function copyCurl(): Promise<void> {
 // copyFullLog copies the full raw HTTP request + response diagnostic dump to the clipboard.
 // Owner: Liliana Roksanne Diaz Maldonado
 // Modified: 2026-12-01
+function extractorDetails(entry: ExtractorDiagnostic): string {
+  return [
+    t('httpLog.extractorDiagnostic'),
+    entry.timestamp,
+    entry.code + ' · ' + entry.message,
+    t('httpLog.extractorSource') + ': ' + entry.sourceApi + ' · ' + entry.sourcePath,
+    t('httpLog.extractorTarget') + ': ' + entry.targetApi + ' · ' + entry.targetField,
+    entry.location ? t('httpLog.extractorSelection') + ': ' + entry.location : '',
+  ].filter(Boolean).join('\n');
+}
+
 async function copyFullLog(): Promise<void> {
   if (!selectedLog.value) return;
   const e = selectedLog.value;
+  if (isExtractorLog(e)) {
+    await navigator.clipboard.writeText(extractorDetails(e));
+    copiedKind.value = 'log';
+    setTimeout(() => { copiedKind.value = ''; }, 1500);
+    return;
+  }
   const reqHdrs = Object.entries(e.requestHeaders ?? {})
     .map(([k, v]) => `${k}: ${v}`)
     .join('\n');
@@ -191,7 +212,11 @@ onBeforeUnmount(() => {
         <span v-if="errorCount > 0" class="lp-badge lp-badge-error">
           {{ t('httpLog.errorsBadge', { count: errorCount }) }}
         </span>
-        <span v-if="latestLog" class="latest-summary">
+        <span v-if="latestLog && isExtractorLog(latestLog)" class="latest-summary">
+          <span class="lp-badge lp-badge-error">{{ t('httpLog.extractorBadge') }}</span>
+          <span class="latest-url">{{ latestLog.code }}</span>
+        </span>
+        <span v-else-if="latestLog" class="latest-summary">
           <span class="lp-badge" :class="statusBadgeClass(latestLog)">
             {{ latestLog.statusCode || 'ERR' }}
           </span>
@@ -212,7 +237,7 @@ onBeforeUnmount(() => {
           {{ onlyErrors ? t('httpLog.filterErrorsOn') : t('httpLog.filterAll') }}
         </button>
         <button
-          v-if="selectedLog"
+          v-if="selectedLog && !isExtractorLog(selectedLog)"
           type="button"
           class="lp-btn dock-btn"
           @click="copyCurl"
@@ -262,17 +287,25 @@ onBeforeUnmount(() => {
             @click="store.selectedHttpLogId = entry.id"
           >
             <span class="log-time">{{ formatClock(entry.timestamp) }}</span>
-            <span class="lp-badge log-status" :class="statusBadgeClass(entry)">
-              {{ entry.statusCode || 'ERR' }}
-            </span>
-            <span class="log-method">{{ entry.method }}</span>
-            <span class="log-name" :title="entry.resolvedUrl">{{ entry.apiName || entry.resolvedUrl }}</span>
-            <span class="log-ms">{{ entry.latencyMs }}ms</span>
+            <template v-if="isExtractorLog(entry)">
+              <span class="lp-badge lp-badge-error log-status">ERR</span>
+              <span class="log-method">{{ t('httpLog.extractorBadge') }}</span>
+              <span class="log-name" :title="entry.code">{{ entry.targetApi }}</span>
+            </template>
+            <template v-else>
+              <span class="lp-badge log-status" :class="statusBadgeClass(entry)">{{ entry.statusCode || 'ERR' }}</span>
+              <span class="log-method">{{ entry.method }}</span>
+              <span class="log-name" :title="entry.resolvedUrl">{{ entry.apiName || entry.resolvedUrl }}</span>
+              <span class="log-ms">{{ entry.latencyMs }}ms</span>
+            </template>
           </button>
         </aside>
 
         <!-- Right: Side-by-Side Outbound Request & Real Server Response -->
-        <div v-if="selectedLog" class="wire-inspector">
+        <div v-if="selectedLog && isExtractorLog(selectedLog)" class="wire-pane">
+          <pre class="wire-pre lp-mono">{{ extractorDetails(selectedLog) }}</pre>
+        </div>
+        <div v-else-if="selectedLog" class="wire-inspector">
           <!-- Column 1: Exact Outbound HTTP Request -->
           <div class="wire-pane">
             <div class="wire-pane-head lp-mono">
