@@ -1,75 +1,63 @@
 <!--
-  LPost Phase 6 Handover Document
+  LPost Phase 6 Handover Document (Full Desktop Parity Android App + Auto-Sync Drive + Compiled APK)
   Owner: Liliana Roksanne Diaz Maldonado
   Modified: 2026-12-01
 -->
-# LPost — Phase 6 Handover (Responsive Desktop UI & Portrait-First Android Companion at `androidapp/`)
+# LPost — Phase 6 Handover (Full Desktop-Parity Android App at `androidapp/`)
 
-- **Project:** `LPost` (`0.6.0-phase6`)
+- **Project:** `LPost` (`0.6.1-phase6`)
 - **Author & Sole Owner:** **Liliana Roksanne Diaz Maldonado**
 - **Modified:** `2026-12-01`
-- **Status:** **Phases 1–6 Completed**
+- **Status:** **Phase 6 Completed & APK Compiled (`app-debug.apk`)**
 
 ---
 
-## 1. Completed Scope
+## 1. Completed Scope (Desktop Parity on Android)
 
-1. **Desktop Responsive Upgrade (`frontend/` + `main.go`):**
-   - Lowered desktop `MinWidth` to `420px` in `main.go` so the Windows/Linux desktop window resizes smoothly down to narrow/vertical layouts.
-   - Added responsive stacking media queries (`@media (max-width: 1080px)`, `860px`, `720px`, `640px`) across `WorkspaceView.vue`, `BaseUrlCombobox.vue`, `ApiSidebar.vue`, `RequestEditor.vue`, `StressTestView.vue`, and `DashboardView.vue`.
-2. **Android Studio Companion App (`C:\Git\lpost\androidapp/` — Portrait-First Vertical UX):**
-   - Standard Android Studio Gradle Kotlin DSL project (`compileSdk 35`, `minSdk 26`, Kotlin `2.0.21`, Jetpack Compose BOM `2024.10.01`, OkHttp `4.12.0`, AndroidX DocumentFile `1.0.1`).
-   - Clean MVC separation under `com.lpost.android`:
-     - `model/LPostModels.kt` — Wire-compatible `lpost.project` v1 & `lpost-manifest.json` codec, `slugifyName`, `Project`, `ProjectEnvironment`, `AuthConfig` (incl. `globalAuth`), `APIDefinition`, `SchemaFieldDef`, `FlowDefinition`, `ExecutionRecord`, `DashboardStats`.
-     - `service/HttpRunnerService.kt` — OkHttp runner with `{{baseUrl}}` composition, Project Global Auth inheritance (`Bearer`, `Basic`, `API Key`, `JWT`, `OAuth2` token cache), advanced field generators (`random_numeric`, `timestamp_rrn`, `sequential`, `device_model`, `device_serial`, `enum`), status/JSONPath assertions, and sequential QA Automated Flow runner with runtime parameter overrides.
-     - `service/LocalWorkspaceStore.kt` — App-private JSON persistence + Android Storage Access Framework (`DocumentFile`) bidirectional sync against any Google Drive / OneDrive / Dropbox / local folder using the exact Desktop layout (`lpost-manifest.json` + `projects/<id>.lpost.project.json`), plus single `.lpost.project.json` import.
-     - `service/MidiFeedbackService.kt` — Subtle Android `ToneGenerator` MIDI-style feedback tones with 1-tap mute toggle.
-     - `controller/WorkspaceController.kt` — Single `AndroidViewModel` exposing Compose `StateFlow` state.
-     - `view/` — Canonical **Light Cyberpunk Console** Jetpack Compose theme (`LPostTheme.kt`), Light Linux boot splash (`BootSplashScreen.kt`), vertical `ApiWorkbenchScreen.kt`, `DashboardScreen.kt`, `QaFlowScreen.kt`, `CloudSettingsScreen.kt`, and 4-tab bottom navigation (`LPostApp.kt`).
-   - Automatic OS localization via `res/values/strings.xml` (`en`) and `res/values-es/strings.xml` (`es`), plus adaptive pink Linux-console `L` launcher icon (`ic_launcher_foreground.xml`).
-
----
-
-## 2. Files Created / Modified
-
-### Desktop Responsive Updates
-- `main.go` (`MinWidth: 420`, `MinHeight: 540`)
-- `frontend/src/views/WorkspaceView.vue`, `frontend/src/components/BaseUrlCombobox.vue`, `frontend/src/components/ApiSidebar.vue`, `frontend/src/components/RequestEditor.vue`, `frontend/src/views/StressTestView.vue`, `frontend/src/views/DashboardView.vue`
-
-### Android Studio Project (`C:\Git\lpost\androidapp\`)
-- `settings.gradle.kts`, `build.gradle.kts`, `gradle.properties`, `gradle/wrapper/gradle-wrapper.properties`, `README.md`
-- `app/build.gradle.kts`, `app/proguard-rules.pro`, `app/src/main/AndroidManifest.xml`
-- `app/src/main/res/`: `values/strings.xml`, `values-es/strings.xml`, `values/colors.xml`, `values/themes.xml`, `drawable/ic_launcher_foreground.xml`, `mipmap-anydpi-v26/ic_launcher.xml`
-- `app/src/main/java/com/lpost/android/`:
-  - `MainActivity.kt`
-  - `model/LPostModels.kt`
-  - `service/HttpRunnerService.kt`, `service/LocalWorkspaceStore.kt`, `service/MidiFeedbackService.kt`
-  - `controller/WorkspaceController.kt`
-  - `view/LPostApp.kt`, `view/theme/LPostTheme.kt`, `view/components/BootSplashScreen.kt`, `view/screens/ApiWorkbenchScreen.kt`, `view/screens/DashboardScreen.kt`, `view/screens/QaFlowScreen.kt`, `view/screens/CloudSettingsScreen.kt`
+1. **Dynamic Light & Dark Cyberpunk Console Theme (`LPostTheme.kt`, `MainActivity.kt`):**
+   - Full Rosa Polvo / Magenta Ciruela Light Mode (`#E8D9E2` / `#EFE3EA` / `#F8F2F5` / `#A90B6A`) + Dark Mode (`#181016` / `#231720` / `#2E1F2A` / `#C81D82`) persisted across launches with 1-tap `☀ / 🌙` switcher.
+   - Collapsible `LPostGuideBanner` quick-start tutorial embedded in every screen (Dashboard, APIs, Flujos QA, Estrés, Config/Pools).
+2. **Automatic Cloud Drive Sync + 3-Way SHA-256 Conflict Resolution (`LocalWorkspaceStore.kt`, `WorkspaceController.kt`, `LPostApp.kt`):**
+   - Links directly to any Google Drive / OneDrive / local folder via Android SAF (`lpost-manifest.json` + `projects/<id>.lpost.project.json`).
+   - Auto-syncs on app startup and after local edits (debounced 2.5s) when Auto-Sync is enabled, with a live top-bar sync indicator (`☁ ✓`, `☁ ↻`, `☁ ⚠`).
+   - Detects bidirectional conflicts using 3-way SHA-256 hashes (`synced_hashes_json`) and prompts per project (`⬇ NUBE` vs `⬆ LOCAL`) without silently overwriting data.
+   - Includes **Single-JSON Solution Export** and **Smart Merge / Inject into Active Project** (never deletes local teammate extras).
+3. **Full API Workbench Parity (`ApiWorkbenchScreen.kt`, `HttpRunnerService.kt`):**
+   - 5-tab portrait-first navigation with **Dashboard (`Stats`) first** and **APIs** open by default.
+   - Collapsible Folders & APIs tree with instant search, folder deletion confirmation, **`🔀 Send folder to QA Flow`**, expandable `⚙` per-API tools (`Copy`, `Duplicate`, `Rename`, `Delete`), and `📥 Paste API`.
+   - Clickable **`⚠️` QA Failure Warning Badges** on both Folders and APIs opening a diagnostic pop-up distinguishing **LPost config** vs **API Provider (5xx/429)** vs **Network** with 1-tap jump to the API or failing QA Flow.
+   - Project **Variants** strip with notes & color accents, **Variable Pools** (List + Generators including **EMV Data TLV approved sale `9F26`..`5F34`**, RRN, formatted dates, random, device serial/model, auto-bind by name, 1-tap propagate, soft-delete & restore).
+   - Smart Auth TTL caching (1h default / `expires_in` / JWT `exp`) + automatic retry on `HTTP 401`, Postman parity headers, collapsible nested Form sections with `labelColor` + color randomizer, Assertions editor, **Ticket/Voucher** response view, **Wire Log / Share cURL**, and scoped execution history.
+4. **QA Automated Flows (`QaFlowScreen.kt`):**
+   - Persistent top **Last Run status + date/time** banner, **Summary & History** tab with KPIs, **Most-Failing APIs ranking**, and clickable historical run traces.
+   - Downstream-only `pool_update` blocks, `api` blocks with overrides & extractors, `condition` branching (`eq/neq/contains/gt/lt/jump`), JSON `lpost.flow` import, and **AI Agent Prompt** generator.
+5. **Concurrent Stress Testing (`StressTestScreen.kt`):**
+   - Coroutine-based parallel Virtual Users targeting QA Flows with isolated per-VU Pool contexts, 4 quick presets (**Mínimo / Medio / Máximo / Ultra**), live **Stopwatch (`⏱ MM:SS.d`)**, performance grade (`EXCELENTE / BUENO / MALO / PÉSIMO`), persisted history, and **Excel/CSV report sharing**.
+6. **DB Prompt IA (`CloudSettingsScreen.kt`):**
+   - Generates SQL schema + seed data prompts for SQLite, PostgreSQL, SQL Server, and MySQL directly from project APIs.
 
 ---
 
-## 3. Database / JSON Schema Changes
+## 2. Key Files Updated / Added (`C:\Git\lpost\androidapp\`)
 
-- Shared wire-compatible contracts (`lpost.project` v1 and `lpost.sync.manifest` v1) require zero schema migrations on Desktop SQLite; Android reads and writes identical `projects/<project-id>.lpost.project.json` bundles and `lpost-manifest.json` files inside the user's Cloud Drive folder.
-
----
-
-## 4. Verification & Test Results
-
-- **Desktop Frontend Typecheck & Responsive Build:** `npm.cmd run build` (`vue-tsc --noEmit && vite build`) verified cleanly (`0` errors).
-- **Desktop Go Unit Tests:** `go test -v ./internal/...` (**15/15 suites passed**).
-- **Android Project Structure & XML Validation:** Verified all Gradle KTS files, AndroidManifest, `strings.xml` (`en` + `es`), adaptive icon XML, and MVC Kotlin source tree in `C:\Git\lpost\androidapp`. *(Local machine has no Android SDK / `ANDROID_HOME` installed in CLI, so Gradle APK compilation runs directly inside Android Studio upon opening `C:\Git\lpost\androidapp`.)*
-
----
-
-## 5. Known Limitations / Technical Debt
-
-- Android Gradle build requires opening `C:\Git\lpost\androidapp` in **Android Studio** (which automatically fetches the Gradle 8.9 wrapper & Android SDK Platform 35 on first sync).
-- Mobile companion focuses on vertical inspection, single-API runs, Global Auth, QA Automated Flows with quick overrides, Dashboard KPIs, and Cloud folder sync; heavy concurrent load/stress testing remains desktop-focused (`lpost.exe`).
+- `app/build.gradle.kts` (`versionCode = 2`, `versionName = "0.6.1-phase6"`)
+- `app/src/main/java/com/lpost/android/MainActivity.kt`
+- `app/src/main/java/com/lpost/android/model/LPostModels.kt`
+- `app/src/main/java/com/lpost/android/service/LocalWorkspaceStore.kt`
+- `app/src/main/java/com/lpost/android/service/HttpRunnerService.kt`
+- `app/src/main/java/com/lpost/android/controller/WorkspaceController.kt`
+- `app/src/main/java/com/lpost/android/view/LPostApp.kt`
+- `app/src/main/java/com/lpost/android/view/theme/LPostTheme.kt`
+- `app/src/main/java/com/lpost/android/view/screens/DashboardScreen.kt`
+- `app/src/main/java/com/lpost/android/view/screens/ApiWorkbenchScreen.kt`
+- `app/src/main/java/com/lpost/android/view/screens/QaFlowScreen.kt`
+- `app/src/main/java/com/lpost/android/view/screens/StressTestScreen.kt` *(new)*
+- `app/src/main/java/com/lpost/android/view/screens/CloudSettingsScreen.kt`
+- `app/src/main/res/values/strings.xml` & `app/src/main/res/values-es/strings.xml`
 
 ---
 
-## 6. Next-Phase Notes
+## 3. Verification
 
-All 6 planned phases of **LPost** (`Windows`, `Linux`, `Cloud Drive Sync`, and `Android Studio Companion`) are delivered with mandatory sole-owner attribution to **Liliana Roksanne Diaz Maldonado**.
+- Compiled directly with Gradle 8.9 (`assembleDebug --offline --no-daemon`, JDK 21, Android SDK 35) producing `C:\Git\lpost\androidapp\app\build\outputs\apk\debug\app-debug.apk`.
+- Verified wire compatibility of `lpost.project` v1, `lpost.flow` v1, `lpost-manifest.json` (with SHA-256), `variants`, `pools`, `poolUpdates`, `responseView`, and `stressProfiles` between Desktop (`C:\Git\lpost`) and Android (`C:\Git\lpost\androidapp`).

@@ -2,7 +2,7 @@
 import { computed, ref, watch } from 'vue';
 import type { FlowStepTrace, StressExchange, StressRunResult, StressRunSummary } from '@/models/workspace';
 import { renderPayload } from '@/services/httpPayload';
-import { analyzeStress, rateStress } from '@/services/stressAnalysis';
+import { analyzeStress, rateStress, ratingBadgeClass } from '@/services/stressAnalysis';
 import { useI18n } from '@/services/i18nService';
 import { wailsBridge } from '@/services/wailsBridge';
 import FlowStepConsole from '@/components/FlowStepConsole.vue';
@@ -118,8 +118,7 @@ function inspectExchange(row: StressExchange): void {
       <div class="rating-card">
         <div class="bar-top">
           <span class="lp-label">{{ t('stress.ratingTitle') }}</span>
-          <span v-if="rating" class="lp-badge" :class="rating.grade === 'excellent' || rating.grade === 'good'
-            ? 'lp-badge-success' : rating.grade === 'poor' ? 'lp-badge-warning' : 'lp-badge-error'">
+          <span v-if="rating" class="lp-badge" :class="ratingBadgeClass(rating.grade)">
             {{ t('stress.rating.' + rating.grade) }} · {{ rating.score }}/100
           </span>
         </div>
@@ -129,8 +128,9 @@ function inspectExchange(row: StressExchange): void {
             @change="emit('goal', Number(($event.target as HTMLInputElement).value))" />
         </label>
         <template v-if="rating">
-          <p>{{ t('stress.ratingEvidence', { errors: rating.errorRate.toFixed(1), latency: report.p95LatencyMs }) }}</p>
-          <small>{{ t('stress.ratingReason.' + rating.reason) }}</small>
+          <p><strong>{{ t('stress.ratingDetail.' + rating.detailKey, rating.detailParams) }}</strong></p>
+          <p v-if="rating.localSaturated" class="lp-badge lp-badge-warning">{{ t('stress.ratingLocalSat') }}</p>
+          <small>{{ t('stress.ratingEvidence', { errors: rating.errorRate.toFixed(1), latency: report.p95LatencyMs }) }}</small>
           <small v-if="rating.provisional">{{ t('stress.ratingProvisional') }}</small>
         </template>
         <p v-else class="muted">{{ t('stress.ratingUnavailable') }}</p>

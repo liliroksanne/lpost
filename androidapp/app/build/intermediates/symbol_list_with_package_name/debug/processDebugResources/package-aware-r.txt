@@ -262,6 +262,7 @@ string nav_apis
 string nav_dashboard
 string nav_flows
 string nav_settings
+string nav_stress
 string navigation_menu
 string new_api_btn
 string new_project_btn

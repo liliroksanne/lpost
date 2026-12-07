@@ -22,8 +22,9 @@
     <string name="midi_sounds">MIDI Feedback Sounds</string>
     <string name="nav_apis">APIs</string>
     <string name="nav_dashboard">Stats</string>
-    <string name="nav_flows">QA Flow</string>
-    <string name="nav_settings">Settings</string>
+    <string name="nav_flows">QA</string>
+    <string name="nav_settings">Config</string>
+    <string name="nav_stress">Stress</string>
     <string name="new_api_btn">+ API</string>
     <string name="new_project_btn">+ PROJECT</string>
     <string name="owner_credit">Author &amp; Sole Owner: Liliana Roksanne Diaz Maldonado</string>

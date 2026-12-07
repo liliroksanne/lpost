@@ -7,9 +7,10 @@
 <resources>
     <string name="app_name">LPost</string>
     <string name="owner_credit">Autora y Propietaria Única: Liliana Roksanne Diaz Maldonado</string>
-    <string name="nav_apis">APIs</string>
     <string name="nav_dashboard">Stats</string>
-    <string name="nav_flows">Flujo QA</string>
+    <string name="nav_apis">APIs</string>
+    <string name="nav_flows">QA</string>
+    <string name="nav_stress">Estrés</string>
     <string name="nav_settings">Config</string>
     <string name="boot_title">LPOST // BOOT MÓVIL</string>
     <string name="boot_loading">Cargando LPost...</string>

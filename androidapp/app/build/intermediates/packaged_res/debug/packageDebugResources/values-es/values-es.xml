@@ -20,8 +20,9 @@
     <string name="midi_sounds">Sonidos MIDI de Interfaz</string>
     <string name="nav_apis">APIs</string>
     <string name="nav_dashboard">Stats</string>
-    <string name="nav_flows">Flujo QA</string>
+    <string name="nav_flows">QA</string>
     <string name="nav_settings">Config</string>
+    <string name="nav_stress">Estrés</string>
     <string name="new_api_btn">+ API</string>
     <string name="new_project_btn">+ PROYECTO</string>
     <string name="owner_credit">Autora y Propietaria Única: Liliana Roksanne Diaz Maldonado</string>

@@ -5,7 +5,7 @@
 -->
 <script setup lang="ts">
 import StressTimeChart from '@/components/StressTimeChart.vue';
-import { rateStress } from '@/services/stressAnalysis';
+import { rateStress, ratingBadgeClass } from '@/services/stressAnalysis';
 import StressRunInspector from '@/components/StressRunInspector.vue';
 import PoolUpdatesEditor from '@/components/PoolUpdatesEditor.vue';
 import SectionGuideBanner from '@/components/SectionGuideBanner.vue';
@@ -124,7 +124,9 @@ const currentReport = computed(() => store.lastStressResult?.profileId === store
 const displayedReport = computed(() => historyReport.value ?? currentReport.value);
 const activeMetrics = computed(() => store.executingStress ? store.liveStressTick : displayedReport.value);
 const timeline = computed(() => store.executingStress ? store.liveStressTimeline : displayedReport.value?.timeline ?? []);
-const rating = computed(() => displayedReport.value && !store.executingStress ? rateStress(displayedReport.value, goalMs.value) : null);
+const rating = computed(() =>
+  activeMetrics.value ? rateStress(activeMetrics.value, goalMs.value, store.executingStress) : null,
+);
 
 // activeConcurrencyDisplay shows live in-flight count while running or peak concurrent operations on a finished report.
 const activeConcurrencyDisplay = computed<string>(() => {
@@ -226,17 +228,33 @@ function updateProfilePoolUpdates(next: PoolUpdateEntry[]): void {
 }
 
 const presets = {
-  minimum: { concurrency: 2, mode: 'iterations', totalIterations: 10, durationSeconds: 10 },
-  medium: { concurrency: 10, mode: 'iterations', totalIterations: 50, durationSeconds: 30 },
-  maximum: { concurrency: 30, mode: 'duration', totalIterations: 300, durationSeconds: 60 },
-  ultra: { concurrency: 100, mode: 'duration', totalIterations: 1000, durationSeconds: 120 },
+  smoke: { level: 'N1', tier: 'tier-1', concurrency: 1, mode: 'iterations', totalIterations: 5, durationSeconds: 5 },
+  minimum: { level: 'N2', tier: 'tier-2', concurrency: 2, mode: 'iterations', totalIterations: 15, durationSeconds: 10 },
+  light: { level: 'N3', tier: 'tier-3', concurrency: 5, mode: 'iterations', totalIterations: 30, durationSeconds: 20 },
+  medium: { level: 'N4', tier: 'tier-4', concurrency: 10, mode: 'iterations', totalIterations: 60, durationSeconds: 30 },
+  elevated: { level: 'N5', tier: 'tier-5', concurrency: 25, mode: 'duration', totalIterations: 150, durationSeconds: 45 },
+  maximum: { level: 'N6', tier: 'tier-6', concurrency: 50, mode: 'duration', totalIterations: 300, durationSeconds: 60 },
+  ultra: { level: 'N7', tier: 'tier-7', concurrency: 100, mode: 'duration', totalIterations: 1000, durationSeconds: 120 },
+  extreme: { level: 'N8', tier: 'tier-8', concurrency: 250, mode: 'duration', totalIterations: 2500, durationSeconds: 180 },
+  apocalypse: { level: 'N9', tier: 'tier-9', concurrency: 500, mode: 'duration', totalIterations: 5000, durationSeconds: 300 },
 } as const;
 type PresetKey = keyof typeof presets;
-const presetOrder: PresetKey[] = ['minimum', 'medium', 'maximum', 'ultra'];
+const presetOrder: PresetKey[] = [
+  'smoke',
+  'minimum',
+  'light',
+  'medium',
+  'elevated',
+  'maximum',
+  'ultra',
+  'extreme',
+  'apocalypse',
+];
 
 function selectPreset(key: PresetKey): void {
   if (!store.activeStress) return;
-  Object.assign(store.activeStress, presets[key]);
+  const { concurrency, mode, totalIterations, durationSeconds } = presets[key];
+  Object.assign(store.activeStress, { concurrency, mode, totalIterations, durationSeconds });
 }
 
 function isPresetActive(key: PresetKey): boolean {
@@ -487,17 +505,23 @@ async function exportReportExcel(): Promise<void> {
           </div>
 
           <div class="sub-card lp-card-muted">
-            <span class="lp-label">{{ t('stress.presets') }}</span>
+            <div class="bar-top">
+              <span class="lp-label">{{ t('stress.presets') }}</span>
+              <span class="lp-badge">{{ presetOrder.length }}</span>
+            </div>
             <div class="preset-grid">
               <button
                 v-for="key in presetOrder"
                 :key="key"
                 type="button"
                 class="lp-btn preset-btn"
-                :class="{ 'lp-btn-selected': isPresetActive(key) }"
+                :class="[presets[key].tier, { 'lp-btn-selected': isPresetActive(key) }]"
                 @click="selectPreset(key)"
               >
-                <strong>{{ t('stress.preset.' + key + '.title') }}</strong>
+                <div class="preset-head">
+                  <span class="preset-lvl lp-mono">{{ presets[key].level }}</span>
+                  <strong>{{ t('stress.preset.' + key + '.title') }}</strong>
+                </div>
                 <span class="lp-mono preset-sub">{{ t('stress.preset.' + key + '.sub') }}</span>
               </button>
             </div>
@@ -571,8 +595,8 @@ async function exportReportExcel(): Promise<void> {
       <div class="bar-top metrics-header">
         <div class="title-row">
           <span class="lp-section-header">{{ t('stress.metricsTitle') }}</span>
-          <span v-if="rating" class="lp-badge" :class="rating.grade === 'excellent' || rating.grade === 'good'
-            ? 'lp-badge-success' : rating.grade === 'poor' ? 'lp-badge-warning' : 'lp-badge-error'">
+          <span v-if="rating" class="lp-badge" :class="ratingBadgeClass(rating.grade)">
+            <span v-if="store.executingStress" class="live-dot-inline">●</span>
             {{ t('stress.ratingTitle') }} · {{ t('stress.rating.' + rating.grade) }} · {{ rating.score }}/100
           </span>
         </div>
@@ -616,6 +640,35 @@ async function exportReportExcel(): Promise<void> {
       <div id="stress-tab-content" class="scroll-list" role="tabpanel" :aria-labelledby="'stress-tab-' + stressTab">
         <!-- Compact KPI Strip inside Charts & Results tabs only (never overlapping tabs or cluttering History) -->
         <div v-if="(stressTab === 'charts' || stressTab === 'results') && activeMetrics" class="kpi-grid kpi-compact-strip">
+          <div
+            class="kpi-card kpi-card-sm kpi-rating-card lp-card-muted"
+            :class="rating ? 'grade-' + rating.grade : 'grade-idle'"
+            :title="rating ? t('stress.ratingEvidence', { errors: rating.errorRate.toFixed(1), latency: activeMetrics.p95LatencyMs }) : ''"
+          >
+            <div class="rating-kpi-head">
+              <span class="lp-label">{{ t('stress.ratingLiveLabel') }}</span>
+              <span v-if="store.executingStress" class="rating-live-tag lp-mono">{{ t('stress.ratingLivePill') }}</span>
+              <span v-else-if="rating" class="rating-score-mini lp-mono">{{ rating.score }}/100</span>
+            </div>
+            <div class="kpi-val rating-grade-val lp-mono">
+              {{ rating ? t('stress.rating.' + rating.grade) : t('stress.ratingLiveWaiting') }}
+            </div>
+            <div class="rating-pips" aria-hidden="true">
+              <span
+                v-for="pip in 5"
+                :key="pip"
+                class="rating-pip"
+                :class="{ active: !!rating && pip <= rating.level }"
+              />
+              <span v-if="rating && store.executingStress" class="rating-score-live lp-mono">{{ rating.score }}/100</span>
+            </div>
+            <div v-if="rating" class="rating-why-legend">
+              {{ t('stress.ratingDetail.' + rating.detailKey, rating.detailParams) }}
+              <span v-if="rating.localSaturated" class="rating-local-warn lp-mono">
+                · {{ t('stress.ratingLocalSat') }}
+              </span>
+            </div>
+          </div>
           <div class="kpi-card kpi-card-sm lp-card-muted">
             <span class="lp-label">{{ t('stress.sentCount') }}</span>
             <div class="kpi-val lp-mono">{{ activeMetrics.completed }}</div>
@@ -763,7 +816,7 @@ async function exportReportExcel(): Promise<void> {
 }
 .preset-grid {
   display: grid;
-  grid-template-columns: repeat(2, minmax(0, 1fr));
+  grid-template-columns: repeat(3, minmax(0, 1fr));
   gap: 5px;
 }
 .preset-btn {
@@ -771,16 +824,41 @@ async function exportReportExcel(): Promise<void> {
   flex-direction: column;
   align-items: flex-start;
   gap: 2px;
-  padding: 6px 8px;
-  font-size: 11px;
+  padding: 5px 7px;
+  font-size: 10.5px;
   text-align: left;
+  border-left: 3px solid var(--lp-border);
 }
+.preset-head {
+  display: flex;
+  align-items: center;
+  gap: 4px;
+  width: 100%;
+}
+.preset-lvl {
+  font-size: 8.5px;
+  font-weight: 800;
+  padding: 0 4px;
+  border-radius: 3px;
+  background: var(--lp-canvas);
+  border: 1px solid var(--lp-border);
+  color: var(--lp-text-muted);
+}
+.preset-btn.tier-1 { border-left-color: #10b981; }
+.preset-btn.tier-2 { border-left-color: #14b8a6; }
+.preset-btn.tier-3 { border-left-color: #06b6d4; }
+.preset-btn.tier-4 { border-left-color: #3b82f6; }
+.preset-btn.tier-5 { border-left-color: #eab308; }
+.preset-btn.tier-6 { border-left-color: #f97316; }
+.preset-btn.tier-7 { border-left-color: #ef4444; }
+.preset-btn.tier-8 { border-left-color: #dc2626; }
+.preset-btn.tier-9 { border-left-color: #d946ef; }
 .preset-sub {
-  font-size: 9.5px;
+  font-size: 9px;
   color: var(--lp-text-muted);
 }
 .kpi-compact-strip {
-  grid-template-columns: repeat(auto-fit, minmax(84px, 1fr));
+  grid-template-columns: repeat(auto-fit, minmax(92px, 1fr));
   gap: 5px;
   flex-shrink: 0;
 }
@@ -793,6 +871,109 @@ async function exportReportExcel(): Promise<void> {
 }
 .kpi-card-sm .kpi-val {
   font-size: 13px;
+}
+.kpi-rating-card {
+  grid-column: span 3;
+  border-width: 1px;
+  border-left-width: 4px;
+  transition: border-color 0.2s ease, background-color 0.2s ease;
+}
+.rating-why-legend {
+  margin-top: 3px;
+  font-size: 10.5px;
+  line-height: 1.3;
+  color: var(--lp-text-secondary);
+  font-weight: 600;
+}
+.rating-local-warn {
+  color: var(--lp-warning);
+  font-weight: 800;
+}
+.rating-kpi-head {
+  display: flex;
+  align-items: center;
+  justify-content: space-between;
+  gap: 4px;
+}
+.rating-live-tag {
+  font-size: 8.5px;
+  font-weight: 800;
+  padding: 0 4px;
+  border-radius: 3px;
+  background: var(--lp-accent);
+  color: #fff;
+  letter-spacing: 0.3px;
+}
+.rating-score-mini,
+.rating-score-live {
+  font-size: 9.5px;
+  font-weight: 800;
+  color: var(--lp-text-muted);
+}
+.rating-grade-val {
+  font-size: 14px;
+  font-weight: 900;
+  letter-spacing: 0.2px;
+}
+.rating-pips {
+  display: flex;
+  align-items: center;
+  gap: 3px;
+  margin-top: 2px;
+}
+.rating-pip {
+  flex: 1;
+  height: 4px;
+  border-radius: 2px;
+  background: color-mix(in srgb, var(--lp-border) 70%, transparent);
+  transition: background-color 0.2s ease;
+}
+.live-dot-inline {
+  font-size: 9px;
+  margin-right: 3px;
+  animation: lpPulse 1.1s infinite ease-in-out;
+}
+@keyframes lpPulse {
+  0%, 100% { opacity: 1; }
+  50% { opacity: 0.3; }
+}
+.kpi-rating-card.grade-excellent {
+  border-color: #10b981;
+  background: color-mix(in srgb, #10b981 12%, var(--lp-surface-elevated));
+}
+.kpi-rating-card.grade-excellent .rating-grade-val { color: #059669; }
+.kpi-rating-card.grade-excellent .rating-pip.active { background: #10b981; }
+
+.kpi-rating-card.grade-good {
+  border-color: #0ea5e9;
+  background: color-mix(in srgb, #0ea5e9 11%, var(--lp-surface-elevated));
+}
+.kpi-rating-card.grade-good .rating-grade-val { color: #0284c7; }
+.kpi-rating-card.grade-good .rating-pip.active { background: #0ea5e9; }
+
+.kpi-rating-card.grade-medium {
+  border-color: #eab308;
+  background: color-mix(in srgb, #eab308 13%, var(--lp-surface-elevated));
+}
+.kpi-rating-card.grade-medium .rating-grade-val { color: #b45309; }
+.kpi-rating-card.grade-medium .rating-pip.active { background: #eab308; }
+
+.kpi-rating-card.grade-poor {
+  border-color: #f97316;
+  background: color-mix(in srgb, #f97316 13%, var(--lp-surface-elevated));
+}
+.kpi-rating-card.grade-poor .rating-grade-val { color: #c2410c; }
+.kpi-rating-card.grade-poor .rating-pip.active { background: #f97316; }
+
+.kpi-rating-card.grade-very_poor {
+  border-color: #ef4444;
+  background: color-mix(in srgb, #ef4444 13%, var(--lp-surface-elevated));
+}
+.kpi-rating-card.grade-very_poor .rating-grade-val { color: #dc2626; }
+.kpi-rating-card.grade-very_poor .rating-pip.active { background: #ef4444; }
+
+.kpi-rating-card.grade-idle {
+  border-color: var(--lp-border);
 }
 .stress-chart-grid { display: grid; grid-template-columns: repeat(auto-fit, minmax(min(100%, 205px), 1fr)); gap: 7px; }
 

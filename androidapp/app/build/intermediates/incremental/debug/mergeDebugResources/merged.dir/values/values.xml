@@ -196,8 +196,9 @@
     <string name="midi_sounds">MIDI Feedback Sounds</string>
     <string name="nav_apis">APIs</string>
     <string name="nav_dashboard">Stats</string>
-    <string name="nav_flows">QA Flow</string>
-    <string name="nav_settings">Settings</string>
+    <string name="nav_flows">QA</string>
+    <string name="nav_settings">Config</string>
+    <string name="nav_stress">Stress</string>
     <string name="navigation_menu">"Navigation menu"</string>
     <string name="new_api_btn">+ API</string>
     <string name="new_project_btn">+ PROJECT</string>
@@ -292,23 +293,14 @@
         <attr format="reference" name="fontProviderCerts"/>
         
         <attr name="fontProviderFetchStrategy">
-            <!-- The blocking font fetch works as follows.
-              First, check the local cache, then if the requested font is not cached, request the
-              font from the provider and wait until it is finished.  You can change the length of
-              the timeout by modifying fontProviderFetchTimeout.  If the timeout happens, the
-              default typeface will be used instead. -->
+            
             <enum name="blocking" value="0"/>
-            <!-- The async font fetch works as follows.
-              First, check the local cache, then if the requeted font is not cached, trigger a
-              request the font and continue with layout inflation. Once the font fetch succeeds, the
-              target text view will be refreshed with the downloaded font data. The
-              fontProviderFetchTimeout will be ignored if async loading is specified. -->
+            
             <enum name="async" value="1"/>
         </attr>
         
         <attr format="integer" name="fontProviderFetchTimeout">
-            <!-- A special value for the timeout. In this case, the blocking font fetching will not
-              timeout and wait until a reply is received from the font provider. -->
+            
             <enum name="forever" value="-1"/>
         </attr>
         

@@ -1892,6 +1892,53 @@ export const useWorkspaceStore = defineStore('workspace', () => {
     }
   }
 
+  // pruneDeletedApisFromFlows removes any API blocks referencing deletedApiIds across all QA Flows in projId,
+  // clears dangling condition jump targets, and returns pre-edit snapshots for Undo restoration.
+  // Owner: Liliana Roksanne Diaz Maldonado
+  // Modified: 2026-12-01
+  async function pruneDeletedApisFromFlows(projId: string, deletedApiIds: Set<string>): Promise<FlowDefinition[]> {
+    if (deletedApiIds.size === 0) return [];
+    const preEditSnapshots: FlowDefinition[] = [];
+    const summaries = await wailsBridge.listFlows(projId);
+    for (const summary of summaries) {
+      let flow: FlowDefinition;
+      try {
+        flow = await wailsBridge.getFlow(projId, summary.id);
+      } catch {
+        continue;
+      }
+      const blocks = flow.blocks ?? [];
+      const removedBlockIds = new Set<string>();
+      for (const blk of blocks) {
+        if (blk.type === 'api' && blk.apiId && deletedApiIds.has(blk.apiId)) {
+          removedBlockIds.add(blk.id);
+        }
+      }
+      if (removedBlockIds.size === 0) continue;
+
+      preEditSnapshots.push(JSON.parse(JSON.stringify(flow)) as FlowDefinition);
+      flow.blocks = blocks.filter((blk) => !removedBlockIds.has(blk.id));
+      for (const blk of flow.blocks) {
+        if (blk.condition) {
+          if (blk.condition.onTrue?.startsWith('jump:') && removedBlockIds.has(blk.condition.onTrue.slice(5))) {
+            blk.condition.onTrue = 'continue';
+          }
+          if (blk.condition.onFalse?.startsWith('jump:') && removedBlockIds.has(blk.condition.onFalse.slice(5))) {
+            blk.condition.onFalse = 'continue';
+          }
+        }
+      }
+      const saved = await wailsBridge.saveFlow(flow);
+      if (activeFlow.value?.id === saved.id) {
+        activeFlow.value = saved;
+      }
+    }
+    if (preEditSnapshots.length > 0) {
+      flowSummaries.value = await wailsBridge.listFlows(projId);
+    }
+    return preEditSnapshots;
+  }
+
   // sendFolderToQaFlow creates or updates a QA Flow containing every API in folderName plus a top global Pool block with all active pools.
   // Owner: Liliana Roksanne Diaz Maldonado
   // Modified: 2026-12-01
@@ -1899,12 +1946,31 @@ export const useWorkspaceStore = defineStore('workspace', () => {
     if (!activeProject.value || !folderName.trim()) return;
     const projId = activeProject.value.id;
     const cleanFolder = folderName.trim();
-    if (folderApis.length === 0) return;
+
+    // Always resolve the full live APIs of this folder in the current variant so a sidebar search filter never drops APIs.
+    const liveFolderApis = filteredApiSummaries.value.filter((a) => a.folder.trim() === cleanFolder);
+    const liveById = new Map(liveFolderApis.map((a) => [a.id, a]));
+    const orderedFolderApis: APISummary[] = [];
+    const seenIds = new Set<string>();
+    for (const api of folderApis) {
+      const live = liveById.get(api.id);
+      if (live && !seenIds.has(live.id)) {
+        orderedFolderApis.push(live);
+        seenIds.add(live.id);
+      }
+    }
+    for (const live of liveFolderApis) {
+      if (!seenIds.has(live.id)) {
+        orderedFolderApis.push(live);
+        seenIds.add(live.id);
+      }
+    }
+    if (orderedFolderApis.length === 0) return;
 
     const effectiveVariant =
       activeVariantId.value && activeVariantId.value !== '__general__'
         ? activeVariantId.value
-        : (folderApis[0]?.variant ?? '').trim();
+        : (orderedFolderApis[0]?.variant ?? '').trim();
 
     const activePools = availablePoolsForVariant(effectiveVariant);
     const buildPoolEntry = (pool: VariablePool): PoolUpdateEntry => {
@@ -1923,14 +1989,23 @@ export const useWorkspaceStore = defineStore('workspace', () => {
     };
 
     try {
-      // Find an existing QA Flow for this folder name inside the same variant.
+      // Refresh flow summaries and find an existing QA Flow for this folder name inside the same variant.
+      flowSummaries.value = await wailsBridge.listFlows(projId);
       const lowerFolder = cleanFolder.toLowerCase();
-      const existingSummary = flowSummaries.value.find(
-        (f) => f.name.trim().toLowerCase() === lowerFolder && (f.variant ?? '').trim() === effectiveVariant,
-      );
+      const lowerPrefixed = `qa · ${lowerFolder}`;
+      const matchesName = (f: FlowSummary): boolean => {
+        const n = f.name.trim().toLowerCase();
+        return n === lowerFolder || n === lowerPrefixed;
+      };
+      const existingSummary =
+        flowSummaries.value.find((f) => matchesName(f) && (f.variant ?? '').trim() === effectiveVariant) ??
+        (!activeVariantId.value
+          ? flowSummaries.value.find((f) => matchesName(f) && !(f.variant ?? '').trim())
+          : undefined);
 
       let flow: FlowDefinition;
       let addedApiCount = 0;
+      let removedApiCount = 0;
       let addedPoolCount = 0;
       let createdNew = false;
 
@@ -1940,7 +2015,7 @@ export const useWorkspaceStore = defineStore('workspace', () => {
         flow = await wailsBridge.createFlowInVariant(
           projId,
           cleanFolder,
-          `Flujo QA generado desde la carpeta "${cleanFolder}" (${folderApis.length} APIs)`,
+          `Flujo QA generado desde la carpeta "${cleanFolder}" (${orderedFolderApis.length} APIs)`,
           effectiveVariant,
         );
         createdNew = true;
@@ -1948,40 +2023,70 @@ export const useWorkspaceStore = defineStore('workspace', () => {
 
       if (!flow.blocks) flow.blocks = [];
 
-      // Ensure Block #1 at the very top is a pool_update block holding all active pools.
-      if (activePools.length > 0) {
-        const firstBlk = flow.blocks[0];
-        if (firstBlk && firstBlk.type === 'pool_update') {
-          if (!firstBlk.poolUpdates) firstBlk.poolUpdates = [];
-          const existingPoolIds = new Set(
-            firstBlk.poolUpdates
-              .filter((e) => (e.targetType || 'pool') === 'pool' && e.poolId)
-              .map((e) => e.poolId),
-          );
-          for (const pool of activePools) {
-            if (!existingPoolIds.has(pool.id)) {
-              firstBlk.poolUpdates.push(buildPoolEntry(pool));
-              addedPoolCount++;
+      // Ensure Block #1 at the very top is a pool_update block holding all active pools (and pruning deleted pools).
+      const activePoolIdSet = new Set(activePools.map((p) => p.id));
+      const firstBlk = flow.blocks[0];
+      if (firstBlk && firstBlk.type === 'pool_update') {
+        firstBlk.poolUpdates = (firstBlk.poolUpdates ?? []).filter(
+          (e) => (e.targetType || 'pool') !== 'pool' || !e.poolId || activePoolIdSet.has(e.poolId),
+        );
+        const existingPoolIds = new Set(
+          firstBlk.poolUpdates
+            .filter((e) => (e.targetType || 'pool') === 'pool' && e.poolId)
+            .map((e) => e.poolId),
+        );
+        for (const pool of activePools) {
+          if (!existingPoolIds.has(pool.id)) {
+            firstBlk.poolUpdates.push(buildPoolEntry(pool));
+            addedPoolCount++;
+          }
+        }
+      } else if (activePools.length > 0) {
+        const topPoolBlock: FlowBlock = {
+          id: 'pool-' + crypto.randomUUID(),
+          type: 'pool_update',
+          label: 'Pools globales / iniciales',
+          enabled: true,
+          poolUpdates: activePools.map(buildPoolEntry),
+        };
+        flow.blocks.unshift(topPoolBlock);
+        addedPoolCount = activePools.length;
+      }
+
+      // Sync API blocks with the folder's current APIs:
+      // 1. Remove any API blocks whose apiId was deleted or removed from this folder.
+      // 2. Keep existing matching API blocks (preserving overrides/extractors/conditions) and refresh labels.
+      // 3. Append any newly added folder APIs.
+      const folderApiById = new Map(orderedFolderApis.map((a) => [a.id, a]));
+      const removedBlockIds = new Set<string>();
+      flow.blocks = flow.blocks.filter((blk) => {
+        if (blk.type !== 'api') return true;
+        const matched = blk.apiId ? folderApiById.get(blk.apiId) : undefined;
+        if (!matched) {
+          removedBlockIds.add(blk.id);
+          removedApiCount++;
+          return false;
+        }
+        blk.label = matched.name;
+        return true;
+      });
+      if (removedBlockIds.size > 0) {
+        for (const blk of flow.blocks) {
+          if (blk.condition) {
+            if (blk.condition.onTrue?.startsWith('jump:') && removedBlockIds.has(blk.condition.onTrue.slice(5))) {
+              blk.condition.onTrue = 'continue';
+            }
+            if (blk.condition.onFalse?.startsWith('jump:') && removedBlockIds.has(blk.condition.onFalse.slice(5))) {
+              blk.condition.onFalse = 'continue';
             }
           }
-        } else {
-          const topPoolBlock: FlowBlock = {
-            id: 'pool-' + crypto.randomUUID(),
-            type: 'pool_update',
-            label: 'Pools globales / iniciales',
-            enabled: true,
-            poolUpdates: activePools.map(buildPoolEntry),
-          };
-          flow.blocks.unshift(topPoolBlock);
-          addedPoolCount = activePools.length;
         }
       }
 
-      // Append any folder APIs not yet present in the flow (preserving user's existing blocks/conditions/extractors).
       const existingApiIds = new Set(
         flow.blocks.filter((b) => b.type === 'api' && b.apiId).map((b) => b.apiId),
       );
-      for (const api of folderApis) {
+      for (const api of orderedFolderApis) {
         if (existingApiIds.has(api.id)) continue;
         flow.blocks.push({
           id: 'blk-' + crypto.randomUUID(),
@@ -2003,11 +2108,16 @@ export const useWorkspaceStore = defineStore('workspace', () => {
       uiState.value.selectedFlowByProject[projId] = saved.id;
       await setActiveSection('flows');
       midiSound.play('success');
+      const deltaParts: string[] = [];
+      if (addedApiCount > 0) deltaParts.push(`+${addedApiCount} API(s)`);
+      if (removedApiCount > 0) deltaParts.push(`-${removedApiCount} eliminada(s)`);
+      if (addedPoolCount > 0) deltaParts.push(`+${addedPoolCount} pool(s)`);
+      const deltaText = deltaParts.length > 0 ? deltaParts.join(', ') : 'sin cambios';
       showPoolSyncNotice(
         'flow',
         createdNew
           ? `🔀 Flujo QA '${saved.name}' creado con ${addedPoolCount} pool(s) arriba y ${addedApiCount} API(s).`
-          : `🔀 Flujo QA '${saved.name}' actualizado (+${addedApiCount} API(s), +${addedPoolCount} pool(s)).`,
+          : `🔀 Flujo QA '${saved.name}' actualizado (${deltaText}).`,
       );
     } catch (err) {
       showError('LPOST // ERROR', err instanceof Error ? err.message : String(err));
@@ -2284,6 +2394,7 @@ export const useWorkspaceStore = defineStore('workspace', () => {
         await wailsBridge.deleteAPI(projId, id);
         delete dirtyApiDrafts.value[dirtyApiKey(projId, id)];
       }
+      const affectedFlowSnapshots = await pruneDeletedApisFromFlows(projId, new Set(uniqueIds));
       const deletedActive = !!activeApi.value && uniqueIds.includes(activeApi.value.id);
       const nextKeep = deletedActive ? undefined : activeApi.value?.id;
       await refreshActiveProjectEntities(nextKeep, activeFlow.value?.id);
@@ -2300,6 +2411,9 @@ export const useWorkspaceStore = defineStore('workspace', () => {
           async () => {
             for (const snap of snapshots) {
               await wailsBridge.saveAPI(snap);
+            }
+            for (const flowSnap of affectedFlowSnapshots) {
+              await wailsBridge.saveFlow(flowSnap);
             }
             await refreshActiveProjectEntities(snapshots[0].id, activeFlow.value?.id, activeStress.value?.id);
           },
@@ -2369,6 +2483,10 @@ export const useWorkspaceStore = defineStore('workspace', () => {
         await wailsBridge.deleteAPI(projId, api.id);
         delete dirtyApiDrafts.value[dirtyApiKey(projId, api.id)];
       }
+      const affectedFlowSnapshots = await pruneDeletedApisFromFlows(
+        projId,
+        new Set(targets.map((a) => a.id)),
+      );
 
       const collapsed = uiState.value.collapsedFoldersByProject[projId];
       if (collapsed) {
@@ -2393,6 +2511,9 @@ export const useWorkspaceStore = defineStore('workspace', () => {
           async () => {
             for (const snap of snapshots) {
               await wailsBridge.saveAPI(snap);
+            }
+            for (const flowSnap of affectedFlowSnapshots) {
+              await wailsBridge.saveFlow(flowSnap);
             }
             await refreshActiveProjectEntities(snapshots[0].id, activeFlow.value?.id, activeStress.value?.id);
           },

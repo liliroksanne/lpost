@@ -7,10 +7,11 @@
 <resources>
     <string name="app_name">LPost</string>
     <string name="owner_credit">Author &amp; Sole Owner: Liliana Roksanne Diaz Maldonado</string>
-    <string name="nav_apis">APIs</string>
     <string name="nav_dashboard">Stats</string>
-    <string name="nav_flows">QA Flow</string>
-    <string name="nav_settings">Settings</string>
+    <string name="nav_apis">APIs</string>
+    <string name="nav_flows">QA</string>
+    <string name="nav_stress">Stress</string>
+    <string name="nav_settings">Config</string>
     <string name="boot_title">LPOST // MOBILE BOOT</string>
     <string name="boot_loading">Loading LPost...</string>
     <string name="boot_line_1">Starting LPost Mobile Core — Liliana Roksanne Diaz Maldonado</string>
